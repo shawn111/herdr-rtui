@@ -56,7 +56,8 @@ jobs:
             name="herdr-rtui-${TAG}-${target}"
             mkdir -p "dist/${name}"
             cp "target/${target}/release/herdr-rtui" "dist/${name}/"
-            cp README.md "dist/${name}/"
+            cp "target/${target}/release/convert-mod" "dist/${name}/"
+            cp README.md CHANGELOG.md "dist/${name}/"
             cp -r mods "dist/${name}/"
             tar -czf "dist/${name}.tar.gz" -C dist "${name}"
             rm -rf "dist/${name}"
@@ -71,6 +72,7 @@ jobs:
           tar -xzf dist/herdr-rtui-*-x86_64-unknown-linux-gnu.tar.gz -C /tmp
           /tmp/herdr-rtui-*/herdr-rtui --version
           /tmp/herdr-rtui-*/herdr-rtui --check --demo
+          /tmp/herdr-rtui-*/convert-mod --help
 
       - name: Smoke test musl binary
         run: |
