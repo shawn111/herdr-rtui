@@ -1,12 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-12
 
 ### Added
 
 - Termux (Android arm64) support: `aarch64-linux-android`
   release archive cross-built with the NDK (bionic, API 24+;
-  next release, not in v0.1.0), an Android CI check job, and
+  the prebuilt archive is the no-QuickJS JSON-mod build,
+  since rquickjs-sys has no pre-generated Android bindings),
+  an Android CI check job, and
   `scripts/install-termux.sh` for a native in-Termux build
   (`pkg install rust clang`). Config/socket paths understand
   Termux `$PREFIX`/`$TMPDIR`/`$HOME` layout.
@@ -16,7 +18,10 @@
   settings.json or `--border-style`
   (rounded|plain|heavy|double|none; invalid values reported,
   fall back to rounded); colors via theme `colors.border` /
-  `colors.border_focus`. Thanks to
+  `colors.border_focus`. Tight Zellij-density layout: single
+  separators (no double borders), panes flush to the edges,
+  and user-configurable `padding` (0|1|2, default 0) in
+  settings.json or `--padding`. Thanks to
   [Zellij](https://zellij.dev/) for the inspiration.
 
 - Windows and macOS builds in the release matrix: macOS
@@ -37,6 +42,13 @@
   links; CI snapshots every mod on each push.
 - Seven more example mods (clock, agents, monitor, help,
   theme, layout, counter), indexed in `mods/README.md`.
+- Six layout presets — Herdr, Terminals, Code, Board,
+  Pasture, and 1998 — each a layout mod plus a
+  `layouts/<name>.json` preset, snapshotted in the gallery.
+- Flowchart example mod: agent-workflow diagram in cells
+  (Prompt → Working → Blocked? → Done → Review → Ship)
+  with live stage counts, click-node detail, and a second
+  release-pipeline chart; reusable node/edge helper.
 - In-app changelog viewer: `herdr-rtui --changelog`,
   `herdr.changelog()` / `import { changelog } from "herdr"`,
   and a `mods/changelog` viewer mod. Mods can also register
@@ -50,7 +62,7 @@
   terminal record has no cwd; demo fixture in `--demo`), a
   `mods/files-diff` viewer (click select, preview/diff
   toggle), and compat `readTextFile()` through the same
-  guard. Gallery now previews 22 mods.
+  guard. Gallery now previews 23 mods.
 
 ### Changed
 
