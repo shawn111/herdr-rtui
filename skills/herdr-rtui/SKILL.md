@@ -24,6 +24,9 @@ description: Run, configure, diagnose, and write mods for herdr-rtui, the Ratatu
   Always report which mode you observed; never present demo as live.
 - Windows: no verified hc transport yet → demo mode for live data;
   mods/config/converter work. macOS: same Unix socket as Linux.
+- Termux (Android arm64): Unix, same socket/config layout;
+  `scripts/install-termux.sh` builds natively (pkg rust+clang);
+  prebuilt `aarch64-linux-android` archive from the next release.
 - Verified against upstream `hc` 0.1.23 (v0.1.0).
 
 ## Commands
@@ -60,6 +63,7 @@ scripts/test-real-hc.sh                        # real-hc end-to-end kit
 
 Socket search: `--socket`/`socket` setting > `$HC_SOCKET` >
 `$XDG_RUNTIME_DIR/herdr-core/<session>.sock` >
+`$TMPDIR/herdr-core/<session>.sock` (Termux: `$PREFIX/tmp/...`) >
 `/run/user/<uid>/herdr-core/<session>.sock` >
 `~/.local/state/herdr-core/<session>/<session>.sock`.
 Session: `--session` > `session` setting > `$HC_SESSION` > `default`.
@@ -76,7 +80,16 @@ home > defaults. Files: `settings.json`, `keys.json`,
 + `mod.json`.
 
 Applied settings keys: `theme`, `appearance`, `colors`, `layout`,
-`mod`, `session`, `socket`, `sidebar_width`, `prefix`, `hotkeys`.
+`mod`, `session`, `socket`, `sidebar_width`, `prefix`, `hotkeys`,
+`padding` (`0` default tight|`1`|`2` horizontal cells inside pane
+borders, CLI `--padding`), `border_style` (`rounded` default|`plain`|`heavy`|`double`|`none`,
+Zellij-style pane borders; CLI `--border-style`; invalid values
+reported in `--check`, fall back to rounded; colors via
+`colors.border` / `colors.border_focus`, focus defaults to accent).
+Config style follows herdr-app: snake_case settings keys, colors
+token map, scoped keys.json, themes/layouts/mods dirs; `layout`,
+`mod`, `session`, `socket`, `sidebar_width`, `prefix`, `hotkeys`,
+`border_style`, `padding` are rtui extensions in the same format.
 Recognized herdr-app keys with no cell equivalent (font, sounds, zoom,
 telemetry, …) and unknown keys are reported by `--check`, not applied
 and not silently dropped. Malformed config never crashes; that layer
@@ -118,7 +131,14 @@ export default v_flex([text(source()), table([["terminal","detail"],
   Ctrl+C/y re-copy a selection, Esc clears, Shift+drag is the
   terminal's own selection fallback. Same-cell press+release is
   a click; a drag never triggers the button under the press.
-- Examples: `mods/README.md` indexes 15 runnable mods. Verify any mod
+- Files/git: `workdir()` / `files(dir?)` / `readFile(path)` /
+  `gitStatus()` / `gitDiff(path?)` from `"herdr"` — read-only,
+  path-guarded to the selected terminal's cwd (labelled
+  process-cwd fallback; demo fixture, no disk, in `--demo`),
+  64 KiB read/diff caps. Compat `readTextFile(path)` resolves
+  through the same guard; `watchFolder` unsupported. Viewer:
+  `mods/files-diff/mod.js` (click select, `prefix+d` toggle).
+- Examples: `mods/README.md` indexes 22 runnable mods. Verify any mod
   with `herdr-rtui --check --demo --no-config --mod <path>`.
 
 ## herdr-app compat + convert-mod
