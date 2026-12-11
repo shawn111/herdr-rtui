@@ -2375,7 +2375,7 @@ mod tests {
                 .collect()
         };
         let before = texts(&w);
-        assert!(before[0].starts_with("Unreleased,"), "{before:?}");
+        assert!(before[0].starts_with(&format!("{},", crate::changelog::CURRENT_VERSION)), "{before:?}");
         assert!(
             before[1].starts_with(&format!(
                 "current={} date=",
@@ -2383,7 +2383,7 @@ mod tests {
             )),
             "{before:?}"
         );
-        assert_eq!(before[3], "picked=Unreleased");
+        assert_eq!(before[3], format!("picked={}", crate::changelog::CURRENT_VERSION));
         // Named action dispatch (button click / mod hotkey path).
         assert!(w.click("pick_current"));
         assert_eq!(
@@ -2392,7 +2392,7 @@ mod tests {
         );
         // Changelog survives a data refresh (set_data).
         assert!(w.set_data(HerdrData::default()));
-        assert!(texts(&w)[0].starts_with("Unreleased,"));
+        assert!(texts(&w)[0].starts_with(&format!("{},", crate::changelog::CURRENT_VERSION)));
         std::fs::remove_dir_all(&dir).ok();
     }
 
