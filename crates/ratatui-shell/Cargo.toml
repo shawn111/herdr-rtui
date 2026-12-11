@@ -17,6 +17,9 @@ default = ["quickjs"]
 #   cargo build --no-default-features
 # (then mods are the documented JSON-tree subset only).
 quickjs = ["dep:rquickjs"]
+# Generate QuickJS bindings at build time (needed on targets
+# without pre-generated bindings, e.g. aarch64-linux-android).
+bindgen = ["quickjs", "rquickjs/bindgen"]
 
 [dependencies.rquickjs]
 version = "0.8"
