@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>herdr-rtui — a Ratatui terminal client for herdr-core</title>
+<meta name="description" content="A fast character-cell terminal client for herdr-core, with JavaScript mods. No GPU, works over SSH.">
+<link rel="icon" href="assets/logo-icon.png">
+<style>
+  :root { --bg:#0e131f; --fg:#e8ecf4; --muted:#9aa7bd; --green:#39ff14; --cyan:#00d4ff; --card:#161e30; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; line-height:1.6; }
+  main { max-width:860px; margin:0 auto; padding:2.5rem 1.25rem 4rem; }
+  .logo { display:block; width:220px; margin:0 auto; border-radius:24px; }
+  h1 { text-align:center; font-size:2.4rem; margin:.6rem 0 0; }
+  .tag { text-align:center; color:var(--muted); margin:.4rem 0 1.6rem; }
+  .prompt { color:var(--green); }
+  .buttons { text-align:center; margin:1.4rem 0 2rem; }
+  .buttons a { display:inline-block; margin:.25rem; padding:.55rem 1.1rem; border:1px solid var(--green); border-radius:8px; color:var(--green); text-decoration:none; }
+  .buttons a.alt { border-color:var(--cyan); color:var(--cyan); }
+  .preview { width:100%; border-radius:12px; border:1px solid #26324d; }
+  h2 { margin-top:2.4rem; color:var(--cyan); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:1rem; }
+  .card { background:var(--card); border-radius:12px; padding:1rem 1.1rem; }
+  .card h3 { margin:.2rem 0 .4rem; color:var(--green); font-size:1rem; }
+  .card p { margin:0; color:var(--muted); font-size:.92rem; }
+  pre { background:#0a0f18; border:1px solid #26324d; border-radius:12px; padding:1rem; overflow-x:auto; }
+  code { color:var(--green); }
+  footer { text-align:center; color:var(--muted); margin-top:3rem; font-size:.9rem; }
+  a { color:var(--cyan); }
+</style>
+</head>
+<body>
+<main>
+  <img class="logo" src="assets/logo.png" alt="herdr-rtui logo">
+  <h1>herdr-rtui</h1>
+  <p class="tag"><span class="prompt">&gt;_</span> a Ratatui terminal client for herdr-core — character cells, no GPU, works over SSH</p>
+
+  <div class="buttons">
+    <a href="https://github.com/shawn111/herdr-rtui">GitHub</a>
+    <a class="alt" href="https://asciinema.org/a/CNOACekh3KRor9i0">Watch it run</a>
+    <a class="alt" href="https://github.com/shawn111/herdr-rtui/issues">Issues</a>
+  </div>
+
+  <a href="https://asciinema.org/a/CNOACekh3KRor9i0"><img class="preview" src="assets/preview.gif" alt="herdr-rtui preview"></a>
+
+  <h2>Why</h2>
+  <p>GPU terminal apps fall back to software rendering on headless / no-GPU
+  machines and feel slow. herdr-rtui draws character cells only — no GPUI,
+  no wgpu, no X11/Wayland. Live state stays in headless herdr-core;
+  this is a thin, fast view on it, with JavaScript mods.</p>
+
+  <h2>Features</h2>
+  <div class="grid">
+    <div class="card"><h3>JS mods</h3><p>QuickJS mods with ES imports: <code>import { terminals } from "herdr"</code>, builders from <code>"ratatui-shell"</code>, hot reload.</p></div>
+    <div class="card"><h3>PTY pane</h3><p>Select a terminal, focus its pane, read live output, submit lines back.</p></div>
+    <div class="card"><h3>Async mods</h3><p>Render-function mods, timers, <code>sleep()</code>, top-level await — bounded so a runaway mod can't hang the UI.</p></div>
+    <div class="card"><h3>Live events</h3><p>Real <code>events.subscribe</code> subscription with heartbeat and reconnect.</p></div>
+    <div class="card"><h3>Click dispatch</h3><p>Buttons are clickable; keyboard and mouse both work.</p></div>
+    <div class="card"><h3>Snapshot CI</h3><p>GitHub Actions renders a text snapshot and records an asciinema cast on every push.</p></div>
+  </div>
+
+  <h2>Run it</h2>
+  <pre><code>git clone https://github.com/shawn111/herdr-rtui
+cd herdr-rtui
+cargo run -p herdr-rtui -- --demo   # no hc needed
+cargo run -p herdr-rtui             # against a running hc</code></pre>
+
+  <h2>Write a mod</h2>
+  <pre><code>import { terminals, source } from "herdr";
+import { v_flex, paragraph, table, button } from "ratatui-shell";
+
+export default v_flex(
+  paragraph("source: " + source()),
+  table(["terminal", "detail"],
+        terminals().map(t =&gt; [t.label, t.detail])),
+  button("Refresh (r)", "refresh"),
+);</code></pre>
+
+  <h2>How this was built</h2>
+  <p>True vibe coding: one evening, a human steering by voice from a phone,
+  AIs building, tests and CI proving it runs. The full story is in the
+  <a href="https://github.com/shawn111/herdr-rtui#how-this-was-built--true-vibe-coding">README</a>.</p>
+
+  <footer>herdr-rtui · Apache-2.0 · built with Ratatui + QuickJS</footer>
+</main>
+</body>
+</html>
