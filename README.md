@@ -1,5 +1,7 @@
 # herdr-rtui
 
+<p align="center"><img src="assets/logo.png" alt="herdr-rtui logo" width="220"></p>
+
 A Ratatui terminal client for **herdr-core (`hc`)**, built for machines
 where **herdr-app is too slow**: GPUI/wgpu rendering falls back to
 software (llvmpipe) on headless / no-GPU machines. This client
@@ -13,12 +15,14 @@ Watch it run: [herdr-rtui --demo on asciinema](https://asciinema.org/a/CNOACekh3
 (recorded 2026-12-11; claim/preserve via the asciinema account link
 if it is still unlinked, otherwise it may expire)
 
-Status: **MVP scaffold, plus herdr bindings, click dispatch, and
-ES module imports for mods.**
+Status: **MVP scaffold, plus herdr bindings, click dispatch,
+ES module imports for mods, and a PTY pane.**
 It builds, tests pass, `--check` / `--snapshot` work. Mods can
 `import { terminals } from "herdr"`, import builders from
 `"ratatui-shell"` (or the `"gpui-kit"` / `"gpui-base"` aliases),
 import relative helper files, and mod buttons are mouse-clickable.
+The sidebar selects a terminal (j/k or arrows), Enter focuses its
+`pty_pane`, and typing + Enter submits a line to it.
 It has **not** been tested against a real `hc` (none on the build
 machine); the hc adapter was tested against a mock Unix socket
 speaking the documented protocol. Sidebar data is demo data unless
@@ -47,7 +51,7 @@ Needs a Rust toolchain; the default build also needs a C compiler
 (gcc/clang) because rquickjs compiles QuickJS.
 
 ```sh
-cargo run -p herdr-rtui              # TUI: q/Esc quit, r refresh, click buttons
+cargo run -p herdr-rtui              # TUI: j/k select, Enter focus pane, q quit
 cargo run -p herdr-rtui -- --check   # no TTY: probe hc, load mod, print tree
 cargo run -p herdr-rtui -- --snapshot --demo  # one frame as plain text
 cargo run -p herdr-rtui -- --demo    # force demo sidebar data
@@ -99,17 +103,22 @@ export default v_flex([
 
 Virtual modules provided by the host:
 
-- `"herdr"` — `terminals` / `machines` / `source` / `live` named
-  exports, plus a default export object with the same four. They
-  read the host's current herdr-core snapshot, refreshed on load,
-  hot reload, and refresh (key `r` or clicking a `refresh`
-  button): `terminals()` / `machines()` return
-  `[{label, detail}, ...]`, `source()` is a string, and `live()`
-  says whether the data is live or clearly-labelled demo. Each
+- `"herdr"` — `terminals` / `machines` / `source` / `live` /
+  `selected` / `focused` named exports, plus a default export
+  object with the same. They read the host's current herdr-core
+  snapshot, refreshed on load, hot reload, selection/focus
+  changes, output polls, and refresh (key `r` or clicking a
+  `refresh` button): `terminals()` returns
+  `[{label, detail, address, output}, ...]` (`output` = recent
+  output lines), `selected()` is the sidebar-selected terminal
+  address, `focused()` whether its pane has keyboard focus,
+  `source()` is a string, and `live()` says whether the data is
+  live or clearly-labelled demo. Each
   load re-evaluates the module graph in a fresh QuickJS runtime,
   so imported state never caches a stale snapshot.
 - `"ratatui-shell"` — the builders (`v_flex`, `h_flex`, `div`,
-  `text`, `paragraph`, `button`, `list`, `table`) as named exports,
+  `text`, `paragraph`, `button`, `list`, `table`, `pty_pane`) as
+  named exports,
   plus a default export object with all of them.
 - `"gpui-kit"` and `"gpui-base"` — aliases exporting the same
   builders, so mods written herdr-app style resolve here too.
@@ -134,14 +143,41 @@ record hitboxes while rendering; clicking one dispatches its
 keyboard `r`/`q` keep working.
 
 Nodes: `v_flex`, `h_flex`, `div`, `text`, `paragraph`, `button`,
-`list`, `table`. `gap`/`padding` are cells, not pixels. Unknown node
-types render as a visible placeholder instead of crashing.
+`list`, `table`, `pty_pane`. `gap`/`padding` are cells, not pixels.
+Unknown node types render as a visible placeholder instead of
+crashing.
 Not yet: async mods (no timers/async host APIs; top-level `await`
 only completes if it settles through the QuickJS job queue alone,
-otherwise it is a load error, not a hang), PTY panes, and
+otherwise it is a load error, not a hang) and
 the full gpui-shell compat adapter (style-method Proxy,
 pixel→cell normalisation) — import *names* resolve, herdr-app
 mod *bodies* are not drop-in yet.
+
+### PTY pane
+
+`pty_pane()` shows the sidebar-selected terminal's output;
+`pty_pane("t1")` and `pty_pane({terminal: "t1", scroll: 5})`
+(`scroll` = lines up from the tail) pin a terminal / scrollback
+offset. In the TUI: j/k or Up/Down select, Enter focuses the
+pane, typing edits a line buffer (shown in the status bar),
+Enter submits the line, Esc unfocuses, q quits when unfocused.
+
+How it talks to hc, honestly: this is **read polling, not attach
+streaming**. The host polls `terminal.read {terminal, lines: 100}`
+about once a second for the selected terminal and submits whole
+lines with `terminal.send {terminal, text}` (off the UI thread;
+hc may wait for a person's draft or ~3 s of quiet before
+delivering, and refuses a blocked program). That matches the
+plain-mode RPCs: `terminal.send` is paste + Enter, and
+`terminal.keys` is named keys after a quiet wait — neither is
+raw keystrokes. Raw streaming exists (`terminal.attach` on a
+framed connection, DATA frames carrying terminal bytes), but
+rendering it needs a VT emulator / cell buffer, which this
+client does not have yet; that is the honest next step for a
+true attach pane, along with resize (RESIZE frames) and
+scrollback beyond what `terminal.read` returns. In demo mode
+the pane shows clearly-labelled simulated output and submitted
+lines echo into it, so the interaction is testable offline.
 
 ## herdr-core surface: verified vs unverified
 
@@ -160,6 +196,19 @@ Verified 2026-12-11 against public master of
   `terminal.send`, `terminal.attach`, `machine.list`, `machine.exec`,
   `network.status`, `network.invite.create/list/cancel`,
   `events.subscribe`, `rpc.discover`.
+- PTY-pane methods (schema + `schema/README.md` + `docs/commands.md`,
+  re-checked 2026-12-11): `terminal.read {terminal, lines}` →
+  `{text, complete, how}`; `terminal.send {terminal, text, force?,
+  if?, wait?}` pastes then presses Enter (draft/quiet wait, refuses
+  blocked unless `force`); `terminal.keys {terminal, keys[]}` presses
+  named keys after ~3 s of quiet. `terminal.attach {terminal, cols,
+  rows, observe?, history?}` needs a framed connection (`hello`
+  with `framed: true`): frames are
+  `[channel u32 LE][kind u8][len u32 LE][payload]`, DATA (0) carries
+  raw terminal bytes, CREDIT/CLOSE/RESIZE/FOCUS/FACTS control the
+  stream, and attach returns the stream `channel`. `Terminal`
+  records carry `address` (`t7`), `name`, `status {state, ...}`,
+  `state`, `cols`/`rows`.
 - There is **no** `agents.list` / `spaces.list` RPC. `agents()`,
   `spaces()`, `terminals()`, `exec()`, `hc()` are **herdr-app mod
   APIs** (`api/herdr.d.ts`, 564 lines), and default mods
@@ -178,11 +227,12 @@ Verified 2026-12-11 against public master of
 
 Unverified / not claimed:
 
-- Exact field names inside `terminal.list` entries — not exercised
-  against a live hc. The adapter decodes defensively
-  (name/address/id/title, status/state/…) and falls back to raw JSON.
-- Framed mode / `terminal.attach` streaming, `events.subscribe`
-  payloads, invite expiry, non-admin peer rights.
+- Anything against a live hc — `terminal.list` entry decoding,
+  `terminal.read`/`terminal.send` behaviour, and the framed
+  `terminal.attach` stream are implemented/tested only against the
+  schema, a mock socket, and demo data. The adapter decodes
+  defensively and falls back to raw JSON.
+- `events.subscribe` payloads, invite expiry, non-admin peer rights.
 - Anything in the Google AI Mode proposal beyond the above
   (crate layout, compatibility claims) — treated as design input,
   not fact.
@@ -193,10 +243,11 @@ it only connects to an existing socket, with an 800 ms read timeout.
 ## Next steps (not in this MVP)
 
 1. **Live hc test** — `--check`, then fix entry decoding
-   to the real `terminal.list` shape.
-2. **PTY pane** — `terminal.attach` framed stream in a pane
-   (portable-pty/vt100-style cell buffer), so a terminal is usable,
-   not just listed.
+   to the real `terminal.list` shape; exercise the PTY pane's
+   `terminal.read` polling + `terminal.send` against a real core.
+2. **Attach streaming** — framed `terminal.attach` + a VT
+   emulator / cell buffer in the pane (raw bytes, RESIZE, true
+   keystrokes), replacing read polling.
 3. **Live mod updates** — `events.subscribe` so `herdr` data
    updates without a manual refresh; async mods.
 4. **gpui-shell compat adapter** — shared JS `ui.js` + Proxy for
