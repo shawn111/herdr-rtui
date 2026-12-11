@@ -236,6 +236,8 @@ const APPROX_METHODS: &[(&str, &str)] = &[
     ("selected", "bold when selected"),
     ("checked", "bold when checked"),
     ("disabled", "dim when disabled"),
+    ("accessibility_label", "ignored; no a11y tree in cells"),
+    ("role", "ignored; no a11y tree in cells"),
 ];
 /// Methods with no cell equivalent. Removed/commented in output.
 const UNSUPPORTED_METHODS: &[(&str, &str)] = &[
@@ -277,13 +279,21 @@ const HERDR_APIS: &[(&str, Category, &str)] = &[
     ("selected", Category::Supported, "selected terminal address"),
     ("source", Category::Supported, "snapshot source label"),
     ("live", Category::Supported, "live vs demo data"),
+    ("changelog", Category::Supported, "embedded changelog entries, newest first"),
+    ("action", Category::Supported, "named mod action for buttons/hotkeys"),
+    ("hotkey", Category::Supported, "register a mod hotkey"),
     ("shared", Category::Approximated, "in-memory, not persisted"),
     ("setShared", Category::Approximated, "in-memory, re-renders this mod"),
     ("checking", Category::Supported, "always false"),
     ("run", Category::NotSupported, "app commands do not exist in rtui; use on_click actions refresh/quit"),
     ("exec", Category::NotSupported, "mods cannot run programs in rtui"),
     ("hc", Category::NotSupported, "use terminals()/agents() snapshot data"),
-    ("readTextFile", Category::NotSupported, "no file access from rtui mods"),
+    ("readTextFile", Category::Approximated, "guarded read under workdir/config roots, 64 KiB cap, promise of text"),
+    ("workdir", Category::Supported, "selected terminal cwd (or labelled process cwd; demo fixture)"),
+    ("files", Category::Supported, "list workdir entries {name,path,is_dir,size}, read-only, capped"),
+    ("readFile", Category::Supported, "guarded text read {path,text,size,truncated}, 64 KiB cap"),
+    ("gitStatus", Category::Supported, "branch + porcelain entries for the workdir"),
+    ("gitDiff", Category::Supported, "unstaged diff lines {kind,text}, capped"),
     ("writeTextFile", Category::NotSupported, "no file access from rtui mods"),
     ("knownAgents", Category::NotSupported, "use agents()"),
     ("pickFolder", Category::NotSupported, "no file picker in a terminal client"),
@@ -501,11 +511,23 @@ pub(crate) fn convert(src: &str, input_name: &str) -> Conversion {
     let mut report = Report { findings: Vec::new() };
     let mut out_lines: Vec<String> = Vec::new();
     let mut herdr_imports: Vec<String> = Vec::new();
+    // Paren depth of a multi-line unsupported statement call
+    // being commented out (gallery mods: openOverlay({ ... })
+    // spanning lines; commenting only line 1 orphaned the rest).
+    let mut removing_depth: i32 = 0;
 
     for (idx, raw) in src.lines().enumerate() {
         let line_no = idx + 1;
         let scrubbed = scrub(raw);
         let mut line = raw.to_string();
+
+        if removing_depth > 0 {
+            removing_depth += scrubbed.matches('(').count() as i32
+                - scrubbed.matches(')').count() as i32;
+            let indent = &raw[..raw.len() - raw.trim_start().len()];
+            out_lines.push(format!("{indent}// TODO(convert-mod): {raw}"));
+            continue;
+        }
 
         // Imports.
         if scrubbed.trim_start().starts_with("import") {
@@ -548,6 +570,10 @@ pub(crate) fn convert(src: &str, input_name: &str) -> Conversion {
                             line_no,
                             "relative imports hot-reload",
                         );
+                    }
+                    m if is_node_builtin(m) => {
+                        let (cat, note) = node_builtin_note(m);
+                        report.add(cat, &format!("import from \"{m}\""), line_no, note);
                     }
                     m => {
                         report.add(
@@ -709,7 +735,11 @@ pub(crate) fn convert(src: &str, input_name: &str) -> Conversion {
                             // `void 0;` keeps statement structure
                             // (e.g. an unbraced `if (...) run(...)`)
                             // valid; a bare comment would not.
-                            let comma = if trimmed.trim_end().ends_with(',') { "," } else { ";" };
+                            removing_depth = scrubbed.matches('(').count() as i32
+                                - scrubbed.matches(')').count() as i32;
+                            let comma = if removing_depth <= 0
+                                && trimmed.trim_end().ends_with(',')
+                            { "," } else { ";" };
                             line = format!(
                                 "{}void 0{comma} // TODO(convert-mod): {call}() not supported in rtui: {}",
                                 &line[..line.len() - trimmed.len()],
@@ -741,7 +771,12 @@ pub(crate) fn convert(src: &str, input_name: &str) -> Conversion {
             } else if ["Button", "TextView", "Input", "InputState",
                        "Editor", "EditorState", "ScrollHandle",
                        "Scrollbar", "v_virtual_list", "PathBuilder",
-                       "Background"].contains(&call.as_str()) {
+                       "Background", "Popup", "HoverCard", "Popover",
+                       "Textarea", "TextareaState",
+                       "VirtualListScrollHandle", "Slider",
+                       "SliderState", "SliderTrack", "SliderThumb",
+                       "SliderIndicator", "Select", "NumberInput"]
+                .contains(&call.as_str()) {
                 report.add(
                     Category::Approximated,
                     &format!("{call}"),
@@ -763,6 +798,38 @@ pub(crate) fn convert(src: &str, input_name: &str) -> Conversion {
     Conversion {
         output: header + &out_lines.join("\n") + "\n",
         report,
+    }
+}
+
+/// Node builtins gallery mods import from sibling files. The
+/// rtui runtime resolves them to stub modules: pure helpers
+/// work approximately, file/process access degrades.
+fn is_node_builtin(m: &str) -> bool {
+    matches!(
+        m,
+        "fs" | "fs/promises" | "node:fs" | "node:fs/promises" | "path"
+            | "node:path" | "os" | "node:os" | "buffer" | "node:buffer"
+            | "crypto" | "node:crypto" | "child_process"
+            | "node:child_process" | "url" | "node:url" | "util"
+            | "node:util" | "events" | "node:events"
+    )
+}
+
+fn node_builtin_note(m: &str) -> (Category, &'static str) {
+    match m {
+        "child_process" | "node:child_process" => (
+            Category::NotSupported,
+            "mods cannot spawn processes in rtui; import resolves to a stub that throws on use",
+        ),
+        "path" | "node:path" | "url" | "node:url" | "util" | "node:util"
+        | "events" | "node:events" => (
+            Category::Approximated,
+            "pure helpers approximated by rtui stub module",
+        ),
+        _ => (
+            Category::Approximated,
+            "rtui stub module: reads degrade to empty, writes throw; no file access",
+        ),
     }
 }
 
@@ -991,4 +1058,39 @@ export default class M extends View {\n\
             "{}", conv.output);
     }
 
+    #[test]
+    fn gallery_node_imports_and_components_classified() {
+        let src = "import { Popup, Textarea } from \"gpui-base\";\n\
+            import * as fs from \"fs/promises\";\n\
+            import { spawn } from \"child_process\";\n\
+            export default div().child(Popup.new(\"t\", div()));\n";
+        let conv = convert(src, "gallery.js");
+        let text = conv.report.render_text("gallery.js");
+        assert!(text.contains("fs/promises"), "{text}");
+        assert!(conv.report.findings.iter().any(|f|
+            f.category == Category::NotSupported
+                && f.item.contains("child_process")), "{text}");
+        assert!(!conv.report.findings.iter().any(|f|
+            f.category == Category::NotSupported
+                && f.item.contains("Popup")), "{text}");
+    }
+
+    #[test]
+    fn multiline_unsupported_call_fully_commented() {
+        // Gallery mods: openOverlay({ ... }) spanning lines.
+        let src = "import { openOverlay } from \"herdr\";\n\
+            openOverlay({ mod: \"x\", props: {\n\
+              title: \"Delete?\",\n\
+            } });\n\
+            export default div().child(\"ok\");\n";
+        let conv = convert(src, "g.js");
+        assert!(conv.output.contains("void 0; // TODO(convert-mod): openOverlay()"),
+            "{}", conv.output);
+        assert!(conv.output.contains("// TODO(convert-mod):")
+            && conv.output.contains("title:"),
+            "{}", conv.output);
+        assert!(conv.output.contains("export default div()"), "{}", conv.output);
+        assert!(!conv.output.lines().any(|l| l.trim_start().starts_with("title:")),
+            "orphaned line left: {}", conv.output);
+    }
 }
