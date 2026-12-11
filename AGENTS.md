@@ -6,6 +6,8 @@ Guidance for coding agents working in this repo.
 
 - Every change needs an **issue first, then a PR**. No direct push to `main`.
 - Branch from `main`, open a PR referencing the issue (`refs #N`), merge only after CI is green.
+- **Squash merge**: one PR = one commit on `main`, for tracing.
+- Keep each PR **small and meaningful**: one purpose, clear title and body (why + evidence), no bundling unrelated changes into a large PR. Split big work into sequential small PRs.
 - Before closing an issue, comment **how and why** it was done, with evidence (tests, CI runs, snapshots). Do not close by commit message alone.
 - Batch related files into one PR; keep PRs reviewable.
 
