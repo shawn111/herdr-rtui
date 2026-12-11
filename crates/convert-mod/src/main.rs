@@ -176,6 +176,19 @@ const APPROX_METHODS: &[(&str, &str)] = &[
     ("pl", "pixels -> cell padding"),
     ("pr", "pixels -> cell padding"),
     ("m", "margin ignored in cell layout"),
+    ("mt", "margin ignored in cell layout"),
+    ("mb", "margin ignored in cell layout"),
+    ("ml", "margin ignored in cell layout"),
+    ("mr", "margin ignored in cell layout"),
+    ("flex", "flex container; direction from v_flex/h_flex"),
+    ("border_t", "cell border box"),
+    ("border_b", "cell border box"),
+    ("border_l", "cell border box"),
+    ("border_r", "cell border box"),
+    ("overflow_y_scrollbar", "cells clip; no scrollbar"),
+    ("overflow_x_scrollbar", "cells clip; no scrollbar"),
+    ("overflow_scroll", "cells clip"),
+    ("spin", "no animation in cells; static"),
     ("mx", "margin ignored in cell layout"),
     ("my", "margin ignored in cell layout"),
     ("flex_1", "flex weight 3"),
@@ -309,6 +322,12 @@ const BUILTIN_METHODS: &[&str] = &[
     "get", "set", "has", "delete", "add", "clear", "notify", "spawn",
     "sleep", "timer", "after", "every", "render", "init", "update",
     "close", "focus", "release", "set_props", "cancel", "is_done",
+    "stop_propagation", "focus_handle", "isArray", "on", "value",
+    "set_value", "set_selected_range", "blur", "getItem", "setItem",
+    "removeItem", "scroll_to_item", "scroll_to", "offset",
+    "viewport_size", "vertical", "horizontal", "move_to", "line_to",
+    "build", "add_polygon", "linear_gradient", "checkerboard",
+    "paint_path", "fill", "stroke",
 ];
 
 fn is_ident_start(c: char) -> bool {
@@ -319,7 +338,9 @@ fn is_ident(c: char) -> bool {
 }
 
 /// Blank out string/comment contents for detection, preserving
-/// length and line structure.
+/// byte length and line structure (indices into the scrubbed
+/// line are used to edit the original, so a multi-byte char in
+/// a string must blank to the same number of bytes).
 fn scrub(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
@@ -329,14 +350,14 @@ fn scrub(line: &str) -> String {
             Some(q) => {
                 if c == '\\' {
                     out.push(' ');
-                    if chars.next().is_some() {
-                        out.push(' ');
+                    if let Some(n) = chars.next() {
+                        out.extend(std::iter::repeat_n(' ', n.len_utf8()));
                     }
                 } else if c == q {
                     quote = None;
                     out.push(c);
                 } else {
-                    out.push(' ');
+                    out.extend(std::iter::repeat_n(' ', c.len_utf8()));
                 }
             }
             None => {
@@ -345,8 +366,8 @@ fn scrub(line: &str) -> String {
                     out.push(c);
                 } else if c == '/' && chars.peek() == Some(&'/') {
                     out.push_str("//");
-                    for _ in chars.by_ref() {
-                        out.push(' ');
+                    for c in chars.by_ref() {
+                        out.extend(std::iter::repeat_n(' ', c.len_utf8()));
                     }
                     break;
                 } else {
@@ -360,6 +381,11 @@ fn scrub(line: &str) -> String {
 
 /// Method calls `.name(` in a scrubbed line: (name, byte index of '.').
 fn method_calls(line: &str) -> Vec<(String, usize)> {
+    // Char vector for scanning, but returned indices are byte
+    // indices (removals use replace_range on the original line;
+    // unicode before a removal must not shift it).
+    let byte_of: Vec<usize> = line.char_indices().map(|(i, _)| i)
+        .chain([line.len()]).collect();
     let bytes: Vec<char> = line.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -374,7 +400,7 @@ fn method_calls(line: &str) -> Vec<(String, usize)> {
                 // receiver check: this.foo() is the mod's own method
                 let before: String = bytes[..i].iter().collect();
                 if !before.trim_end().ends_with("this") {
-                    out.push((bytes[start..j].iter().collect(), i));
+                    out.push((bytes[start..j].iter().collect(), byte_of[i]));
                 }
             }
             i = j;
@@ -615,25 +641,52 @@ pub(crate) fn convert(src: &str, input_name: &str) -> Conversion {
         }
         // Apply removals right-to-left. A line that becomes only
         // a chain fragment is commented out instead.
+        // Drop removals nested inside another removal (e.g.
+        // .opacity() inside .hover((s) => s.opacity(0.88))):
+        // removing the inner span first would shift the outer
+        // span and corrupt the line.
+        let all_removals = removals.clone();
+        removals.retain(|(s, e, _)| {
+            !all_removals.iter().any(|(os, oe, _)| {
+                os <= s && e <= oe && (os, oe) != (s, e)
+            })
+        });
         removals.sort_by(|a, b| b.0.cmp(&a.0));
+        // Apply all removals against original byte indices first;
+        // appending TODO comments between removals would shift
+        // indices and corrupt the line (found converting the
+        // shipped confirm/picker/prompt mods).
+        let mut removed: Vec<String> = Vec::new();
+        let mut commented_out = false;
         for (start, end, method) in &removals {
             let trimmed = line.trim_start();
             if trimmed.starts_with(&format!(".{method}("))
                 && line[*end..].trim().is_empty()
+                && removals.len() == 1
             {
                 line = format!(
                     "{}// TODO(convert-mod): .{method}() not supported in rtui: {}",
                     &line[..line.len() - trimmed.len()],
                     trimmed
                 );
+                commented_out = true;
                 break;
             }
             line.replace_range(*start..*end, "");
-            line.push_str(&format!(
-                " // TODO(convert-mod): .{method}() removed (not supported)"
-            ));
+            removed.push(method.clone());
+        }
+        if !commented_out {
+            for method in removed.iter().rev() {
+                line.push_str(&format!(
+                    " // TODO(convert-mod): .{method}() removed (not supported)"
+                ));
+            }
         }
 
+        if scrubbed.contains("localStorage.") {
+            report.add(Category::Approximated, "localStorage", line_no,
+                "in-memory per session; not persisted across restarts");
+        }
         // Bare herdr API / builder calls.
         for call in bare_calls(&scrubbed) {
             if let Some((_, cat, note)) =
@@ -653,8 +706,12 @@ pub(crate) fn convert(src: &str, input_name: &str) -> Conversion {
                             || trimmed.starts_with(&format!("await {call}("))
                             || trimmed.starts_with(&format!("return {call}("));
                         if starts_call && !trimmed.starts_with("//") {
+                            // `void 0;` keeps statement structure
+                            // (e.g. an unbraced `if (...) run(...)`)
+                            // valid; a bare comment would not.
+                            let comma = if trimmed.trim_end().ends_with(',') { "," } else { ";" };
                             line = format!(
-                                "{}// TODO(convert-mod): {call}() not supported in rtui: {}",
+                                "{}void 0{comma} // TODO(convert-mod): {call}() not supported in rtui: {}",
                                 &line[..line.len() - trimmed.len()],
                                 trimmed
                             );
@@ -678,7 +735,13 @@ pub(crate) fn convert(src: &str, input_name: &str) -> Conversion {
                     line_no,
                     "text placeholder in cells",
                 );
-            } else if call == "Button" || call == "TextView" {
+            } else if call == "localStorage" {
+                report.add(Category::Approximated, "localStorage", line_no,
+                    "in-memory per session; not persisted across restarts");
+            } else if ["Button", "TextView", "Input", "InputState",
+                       "Editor", "EditorState", "ScrollHandle",
+                       "Scrollbar", "v_virtual_list", "PathBuilder",
+                       "Background"].contains(&call.as_str()) {
                 report.add(
                     Category::Approximated,
                     &format!("{call}"),
@@ -888,4 +951,44 @@ export default class M extends View {\n\
         assert!(text.contains("left-pad"), "{text}");
         assert!(text.contains(".frobnicate()"), "{text}");
     }
+    #[test]
+    fn shipped_mod_components_are_approximated_not_unsupported() {
+        // Patterns from herdr-app defaults/mods: InputState/Input,
+        // ScrollHandle, localStorage, cx.stop_propagation/focus_handle.
+        let src = "import { InputState, Input, ScrollHandle } from \"gpui-base\";\n\
+            const input = InputState.new({ placeholder: \"x\" });\n\
+            input.on(\"change\", () => localStorage.setItem(\"k\", input.value()));\n\
+            const scroll = ScrollHandle.new(); scroll.scroll_to_item(1);\n\
+            export default div().flex().border_t(1).overflow_y_scrollbar()\
+              .on_click((_e, cx) => cx.stop_propagation())\
+              .child(Input.new(input));\n";
+        let conv = convert(src, "shipped.js");
+        let text = conv.report.render_text("shipped.js");
+        assert!(text.contains("localStorage"), "{text}");
+        for bad in [".on()", ".value()", ".flex()", ".border_t()",
+                    ".stop_propagation()", ".scroll_to_item()"] {
+            assert!(!conv.report.findings.iter().any(|f|
+                f.category == Category::NotSupported && f.item == bad),
+                "{bad} must not be unsupported: {text}");
+        }
+    }
+
+    #[test]
+    fn removals_do_not_corrupt_unicode_or_nested_chains() {
+        // From shipped confirm/agents/picker mods: nested
+        // .hover((s) => s.opacity(..)) plus multi-byte chars
+        // before a removal used to corrupt the converted line.
+        let src = "import { run } from \"herdr\";\n            export default div().child(\"Go to… └\")\
+            .rounded(5).cursor_pointer()\
+            .hover((s) => s.opacity(0.88))\
+            .on_click(() => {}).child(\"Esc\");\n\
+            if (x)\n              run(\"tab.close\");\n";
+        let conv = convert(src, "u.js");
+        assert!(conv.output.contains(".on_click(() => {}).child(\"Esc\");"),
+            "{}", conv.output);
+        assert!(!conv.output.contains(".rounded(5)"), "{}", conv.output);
+        assert!(conv.output.contains("void 0; // TODO(convert-mod): run()"),
+            "{}", conv.output);
+    }
+
 }
