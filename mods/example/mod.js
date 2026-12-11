@@ -42,12 +42,12 @@ export default v_flex([
   pty_pane({ weight: 5 }),
   h_flex(
     [button("Refresh (r)", "refresh"), button("Quit (q)", "quit")],
-    { gap: 2 }
+    { gap: 1 }
   ),
   list(
     [
       "test against a real hc",
     ],
-    { title: " next ", weight: 4 }
+    { title: " next ", weight: 2 }
   ),
-], { gap: 1 });
+]);
