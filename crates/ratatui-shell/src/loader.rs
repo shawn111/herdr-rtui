@@ -49,18 +49,92 @@
 //! extractor is brace-based, so no `{`/`}` in strings in that mode,
 //! and imports are not available there).
 //!
-//! Each load runs in a fresh QuickJS runtime, so module state never
-//! caches stale `herdr` data across a host refresh (`set_data`
-//! re-evaluates the whole module graph). There are no async host
-//! APIs or timers: top-level `await` only completes if it settles
-//! through the QuickJS job queue alone (e.g. `await
-//! Promise.resolve()`); a mod still pending after that is reported
-//! as a load error rather than hanging. Async mods remain a later
-//! step.
+//! ASYNC MODS — export a render *function* instead of a tree:
+//!
+//! ```js
+//! import { terminals } from "herdr";
+//! import { v_flex, text, list } from "ratatui-shell";
+//! let ticks = 0;
+//! setInterval(() => { ticks++; }, 1000);
+//! export default function render() {
+//!   return v_flex([text("ticks: " + ticks),
+//!                  list(terminals().map(t => t.label))]);
+//! }
+//! ```
+//!
+//! (`export function render() { ... }` works too, and `render` may
+//! be `async`.) The host keeps that mod's QuickJS runtime alive:
+//! module state and timers survive host refreshes (`set_data`
+//! swaps the `herdr` snapshot and re-renders; it does not
+//! re-evaluate the module). Timers are host-driven —
+//! `setTimeout` / `setInterval` / `clearTimeout` /
+//! `clearInterval`, plus a `sleep(ms)` helper (global, and a
+//! `"ratatui-shell"` export) — and only fire when the host ticks
+//! ([`ModWatcher::tick`] / `poll`, which the TUI loop calls every
+//! frame). Promise/microtask jobs are pumped on the same tick, so
+//! top-level `await sleep(100)` and `await` in timer callbacks /
+//! async `render` work: the mod shows a `mod loading…` placeholder
+//! until it first settles. Bounds: at most 64 live timers per mod,
+//! `setInterval` is clamped to at least 50 ms, missed interval
+//! beats are skipped (no catch-up burst), at most 256 timer
+//! firings and 1000 promise jobs per tick, and each JS entry
+//! (load / tick / render) is interrupt-bounded so a runaway
+//! callback cannot hang the host. A timer or render error keeps
+//! the last good tree and lands in `last_error`; an interval
+//! whose callback throws is cancelled.
+//!
+//! Static-tree mods keep the old semantics: `set_data`
+//! re-evaluates the whole module graph in a fresh runtime, so
+//! their tree always reflects the latest snapshot (and any timers
+//! a static mod sets are discarded on refresh — use a render
+//! function for stateful/async mods). Hot reload always starts a
+//! fresh runtime, resetting state and timers. One-shot loads
+//! (`--check` / `--snapshot`) evaluate once and never wait for
+//! timers: a render-function mod shows its first render, a mod
+//! still awaiting a timer shows the loading placeholder.
 
 use crate::{HerdrData, UiNode};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+#[cfg(feature = "quickjs")]
+use std::time::Instant;
+
+/// How a loaded mod produces its tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModKind {
+    /// Default export is a tree. Host refresh re-evaluates the
+    /// module so the tree reflects the latest snapshot.
+    Static,
+    /// Default (or named `render`) export is a function. The
+    /// runtime stays alive; state/timers survive refresh, and
+    /// the host re-renders on timer ticks and data changes.
+    Render,
+    /// Module is still evaluating (top-level `await` on a timer).
+    /// A loading placeholder is shown until it settles.
+    Pending,
+}
+
+/// A loaded mod: tree + hot-reload deps + (QuickJS builds) the
+/// live session, kept so timers/state survive between ticks.
+struct LoadedMod {
+    node: UiNode,
+    deps: Vec<PathBuf>,
+    kind: ModKind,
+    #[cfg(feature = "quickjs")]
+    session: Option<ModSession>,
+}
+
+impl LoadedMod {
+    fn statik(node: UiNode, deps: Vec<PathBuf>) -> Self {
+        LoadedMod {
+            node,
+            deps,
+            kind: ModKind::Static,
+            #[cfg(feature = "quickjs")]
+            session: None,
+        }
+    }
+}
 
 pub fn parse_mod_source(src: &str) -> Result<UiNode, String> {
     parse_mod_source_with(src, &HerdrData::default())
@@ -82,19 +156,29 @@ fn parse_tracked(
     data: &HerdrData,
     entry: Option<&Path>,
 ) -> Result<(UiNode, Vec<PathBuf>), String> {
+    // One-shot: the session (if any) is dropped, so timers never
+    // fire and nothing waits — --check / --snapshot stay prompt.
+    load_session_tracked(src, data, entry).map(|loaded| (loaded.node, loaded.deps))
+}
+
+fn load_session_tracked(
+    src: &str,
+    data: &HerdrData,
+    entry: Option<&Path>,
+) -> Result<LoadedMod, String> {
     #[cfg(feature = "quickjs")]
-    match parse_with_quickjs(src, data, entry) {
-        Ok(done) => return Ok(done),
+    match ModSession::load(src, data, entry) {
+        Ok(loaded) => return Ok(loaded),
         Err(js_err) => {
-            // Import-using mods get the JS/module error as-is: the
-            // JSON-tree fallback would only mask it. Plain mods
-            // still fall back, keeping the JS error visible if the
-            // fallback fails too.
-            if has_imports(src) {
+            // Import-using and async/render-function mods get the
+            // JS/module error as-is: the JSON-tree fallback would
+            // only mask it. Plain mods still fall back, keeping
+            // the JS error visible if the fallback fails too.
+            if has_imports(src) || looks_like_js_program(src) {
                 return Err(js_err);
             }
             return parse_json_tree(src)
-                .map(|node| (node, entry_deps(entry)))
+                .map(|node| LoadedMod::statik(node, entry_deps(entry)))
                 .map_err(|json_err| format!("{js_err}; fallback: {json_err}"));
         }
     }
@@ -108,8 +192,31 @@ fn parse_tracked(
                     .into(),
             );
         }
-        parse_json_tree(src).map(|node| (node, entry_deps(entry)))
+        parse_json_tree(src).map(|node| LoadedMod::statik(node, entry_deps(entry)))
     }
+}
+
+/// Cheap scan for JS-program mods (render functions, timers,
+/// top-level await). Only used to decide error reporting, never
+/// to decide whether code runs — QuickJS parses the real thing.
+#[cfg(feature = "quickjs")]
+fn looks_like_js_program(src: &str) -> bool {
+    if src.contains("setTimeout(")
+        || src.contains("setInterval(")
+        || src.contains("export default ()")
+        || src.contains("export default async")
+    {
+        return true;
+    }
+    src.lines().any(|line| {
+        let t = line.trim_start();
+        false
+            || t.starts_with("export default function")
+            || t.starts_with("export default async")
+            || t.starts_with("export function render")
+            || t.starts_with("export async function render")
+            || t.starts_with("await ")
+    })
 }
 
 fn entry_deps(entry: Option<&Path>) -> Vec<PathBuf> {
@@ -172,6 +279,15 @@ globalThis.pty_pane = (arg, o={}) => {
           focused: !!d.focused && !!term && (term.address || term.label) === d.selected,
           ...rest};
 };
+"#;
+
+/// The `herdr` global, (re-)built from `globalThis.__herdr_data`.
+/// Re-evaluated on host refresh for render-function mods, so
+/// `herdr.terminals()` and the `"herdr"` module (which delegates
+/// to this global at call time) see the new snapshot without
+/// re-evaluating the mod.
+#[cfg(feature = "quickjs")]
+const HERDR_GLOBAL: &str = r#"
 globalThis.herdr = (() => {
   const d = globalThis.__herdr_data || {};
   const copy = rows => (rows || []).map(r => ({
@@ -186,6 +302,131 @@ globalThis.herdr = (() => {
     live: () => !!d.live,
     selected: () => d.selected ?? null,
     focused: () => !!d.focused,
+  };
+})();
+"#;
+
+/// Host-driven timers + render extraction, injected before the
+/// mod runs. The clock is virtual (`__rtui_now`, ms since load):
+/// the host advances it on each tick, so timers only fire when
+/// the host ticks and tests can advance time deterministically.
+/// Bounds: 64 live timers, interval >= 50 ms, 256 firings/tick,
+/// missed interval beats skipped, throwing interval cancelled.
+#[cfg(feature = "quickjs")]
+const ASYNC_RUNTIME: &str = r#"
+globalThis.__rtui_now = 0;
+globalThis.__rtui_module = { done: false, error: null, ns: null };
+globalThis.__rtui_render_state = null;
+(() => {
+  const timers = new Map();
+  let nextId = 1;
+  const MAX_TIMERS = 64, MIN_INTERVAL = 50, MAX_FIRINGS = 256;
+  const schedule = (cb, delay, interval, args) => {
+    if (typeof cb !== "function")
+      throw new TypeError("setTimeout/setInterval: callback must be a function");
+    if (timers.size >= MAX_TIMERS)
+      throw new Error("mod: too many timers (max " + MAX_TIMERS + " live)");
+    let d = Number(delay);
+    if (!Number.isFinite(d) || d < 0) d = 0;
+    d = Math.min(d, 2147483647);
+    if (interval) d = Math.max(d, MIN_INTERVAL);
+    const id = nextId++;
+    timers.set(id, { due: globalThis.__rtui_now + d,
+                     interval: interval ? d : null, cb, args });
+    return id;
+  };
+  globalThis.setTimeout = (cb, delay, ...args) => schedule(cb, delay, false, args);
+  globalThis.setInterval = (cb, delay, ...args) => schedule(cb, delay, true, args);
+  globalThis.clearTimeout = (id) => { timers.delete(id); };
+  globalThis.clearInterval = (id) => { timers.delete(id); };
+  globalThis.sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  if (typeof globalThis.queueMicrotask !== "function")
+    globalThis.queueMicrotask = (cb) => { Promise.resolve().then(cb); };
+  const errText = (e) => String(e) + ((e && e.stack) ? "\n" + e.stack : "");
+  globalThis.__rtui_fire_due = (now) => {
+    globalThis.__rtui_now = now;
+    let fired = 0, firstError = null;
+    while (fired < MAX_FIRINGS) {
+      let best = null, bestId = null;
+      for (const [id, t] of timers) {
+        if (t.due <= now && (best === null || t.due < best.due ||
+            (t.due === best.due && id < bestId))) { best = t; bestId = id; }
+      }
+      if (best === null) break;
+      if (best.interval === null) timers.delete(bestId);
+      else best.due = now + best.interval; // skip missed beats
+      fired++;
+      try { best.cb(...best.args); }
+      catch (e) {
+        if (firstError === null) firstError = errText(e);
+        timers.delete(bestId); // a throwing interval is cancelled
+      }
+    }
+    return JSON.stringify({ fired, error: firstError, timers: timers.size });
+  };
+  globalThis.__rtui_status = () => {
+    let nextDue = null;
+    for (const t of timers.values())
+      if (nextDue === null || t.due < nextDue) nextDue = t.due;
+    const rs = globalThis.__rtui_render_state;
+    return JSON.stringify({
+      module_done: !!globalThis.__rtui_module.done,
+      module_error: globalThis.__rtui_module.error,
+      render_pending: !!rs && !rs.done,
+      render_done: !!rs && rs.done,
+      timers: timers.size,
+      next_due: nextDue,
+      now: globalThis.__rtui_now,
+    });
+  };
+  // Extract the current tree as a JSON envelope:
+  // {tree, kind} | {pending, kind} | {error}. A render function
+  // is called; an async render is started once and its result
+  // collected on a later extract (host ticks in between).
+  globalThis.__rtui_extract = () => {
+    try {
+      const m = globalThis.__rtui_module;
+      if (m.error) return JSON.stringify({ error: m.error });
+      if (!m.done) return JSON.stringify({ pending: true, kind: "pending" });
+      const rs = globalThis.__rtui_render_state;
+      if (rs) {
+        if (!rs.done) return JSON.stringify({ pending: true, kind: "render" });
+        globalThis.__rtui_render_state = null;
+        if (rs.error) return JSON.stringify({ error: rs.error });
+        return JSON.stringify({ tree: rs.json, kind: "render" });
+      }
+      const ns = m.ns || {};
+      const cand = ns.default !== undefined ? ns.default
+        : ns.render !== undefined ? ns.render : ns.tree;
+      if (cand === undefined)
+        return JSON.stringify({ error: "mod: JS error: mod has no default export" });
+      if (typeof cand === "function") {
+        const result = cand();
+        if (result && typeof result.then === "function") {
+          const state = { done: false, error: null, json: null };
+          globalThis.__rtui_render_state = state;
+          result.then(
+            (v) => { state.done = true;
+                     try { state.json = JSON.stringify(v); }
+                     catch (e) { state.error = "mod: JS error: " + errText(e); }
+                     if (state.json === undefined && !state.error)
+                       state.error = "mod: JS error: render() returned undefined"; },
+            (e) => { state.done = true;
+                     state.error = "mod: JS error: " + errText(e); });
+          return JSON.stringify({ pending: true, kind: "render" });
+        }
+        const json = JSON.stringify(result);
+        if (json === undefined)
+          return JSON.stringify({ error: "mod: JS error: render() returned undefined" });
+        return JSON.stringify({ tree: json, kind: "render" });
+      }
+      const json = JSON.stringify(cand);
+      if (json === undefined)
+        return JSON.stringify({ error: "mod: JS error: default export is not a tree" });
+      return JSON.stringify({ tree: json, kind: "static" });
+    } catch (e) {
+      return JSON.stringify({ error: "mod: JS error: " + errText(e) });
+    }
   };
 })();
 "#;
@@ -217,7 +458,8 @@ export const button = globalThis.button;
 export const list = globalThis.list;
 export const table = globalThis.table;
 export const pty_pane = globalThis.pty_pane;
-export default { v_flex, h_flex, div, text, paragraph, button, list, table, pty_pane };
+export const sleep = globalThis.sleep;
+export default { v_flex, h_flex, div, text, paragraph, button, list, table, pty_pane, sleep };
 "#;
 
 #[cfg(feature = "quickjs")]
@@ -320,80 +562,360 @@ impl rquickjs::loader::Loader for ModLoader {
     }
 }
 
+/// JS entry budgets: a runaway mod (infinite loop in a timer or
+/// render) is interrupted instead of hanging the host.
 #[cfg(feature = "quickjs")]
-fn parse_with_quickjs(
-    src: &str,
-    data: &HerdrData,
-    entry: Option<&Path>,
-) -> Result<(UiNode, Vec<PathBuf>), String> {
-    use rquickjs::CatchResultExt;
+const LOAD_BUDGET: Duration = Duration::from_millis(1000);
+#[cfg(feature = "quickjs")]
+const TICK_BUDGET: Duration = Duration::from_millis(250);
+/// Promise jobs pumped per tick/load before yielding to the host.
+#[cfg(feature = "quickjs")]
+const MAX_JOBS: usize = 1000;
 
-    let runtime = rquickjs::Runtime::new().map_err(|e| format!("mod: quickjs: {e}"))?;
-    let loaded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    runtime.set_loader(
-        ModResolver,
-        ModLoader { loaded: loaded.clone() },
-    );
-    let context = rquickjs::Context::full(&runtime).map_err(|e| format!("mod: quickjs: {e}"))?;
-    let data_json = serde_json::to_string(data).map_err(|e| format!("mod: herdr data: {e}"))?;
-    // Entry module name is its (canonical) file path, so relative
-    // imports resolve from its directory. Bare source strings get a
-    // placeholder name in the current directory.
-    let entry_name = match entry {
-        Some(p) => std::fs::canonicalize(p)
-            .unwrap_or_else(|_| p.to_path_buf())
-            .to_string_lossy()
-            .into_owned(),
-        None => "mod.js".to_string(),
-    };
-    let json: String = context
-        .with(|ctx| -> Result<String, String> {
+#[cfg(feature = "quickjs")]
+#[derive(serde::Deserialize)]
+struct ExtractEnvelope {
+    #[serde(default)]
+    tree: Option<String>,
+    #[serde(default)]
+    pending: bool,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[cfg(feature = "quickjs")]
+#[derive(serde::Deserialize)]
+struct StatusEnvelope {
+    module_done: bool,
+    #[serde(default)]
+    module_error: Option<String>,
+    #[serde(default)]
+    render_done: bool,
+    timers: usize,
+    #[serde(default)]
+    next_due: Option<u64>,
+}
+
+#[cfg(feature = "quickjs")]
+#[derive(serde::Deserialize)]
+struct FireEnvelope {
+    fired: u32,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// A live QuickJS runtime for one mod. Kept by [`ModWatcher`] so
+/// render-function mods retain state and timers between ticks;
+/// dropped (with its timers) on hot reload / static refresh.
+/// Field order matters: context drops before runtime.
+#[cfg(feature = "quickjs")]
+struct ModSession {
+    context: rquickjs::Context,
+    runtime: rquickjs::Runtime,
+    loaded: std::rc::Rc<std::cell::RefCell<Vec<PathBuf>>>,
+    deadline: std::rc::Rc<std::cell::Cell<Option<Instant>>>,
+    /// Virtual clock (ms since load), advanced by host ticks.
+    now_ms: u64,
+    last_real: Instant,
+    kind: ModKind,
+    module_done: bool,
+    /// Set after an interrupt (runaway JS): no further JS entry
+    /// until hot reload replaces the session.
+    poisoned: Option<String>,
+    timers: usize,
+    next_due_ms: Option<u64>,
+}
+
+#[cfg(feature = "quickjs")]
+impl ModSession {
+    fn load(
+        src: &str,
+        data: &HerdrData,
+        entry: Option<&Path>,
+    ) -> Result<LoadedMod, String> {
+        use rquickjs::CatchResultExt;
+
+        let runtime =
+            rquickjs::Runtime::new().map_err(|e| format!("mod: quickjs: {e}"))?;
+        let deadline = std::rc::Rc::new(std::cell::Cell::new(None));
+        let handler_deadline = deadline.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || {
+            handler_deadline
+                .get()
+                .map(|d| Instant::now() >= d)
+                .unwrap_or(false)
+        })));
+        let loaded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        runtime.set_loader(
+            ModResolver,
+            ModLoader { loaded: loaded.clone() },
+        );
+        let context =
+            rquickjs::Context::full(&runtime).map_err(|e| format!("mod: quickjs: {e}"))?;
+        let mut session = ModSession {
+            context,
+            runtime,
+            loaded,
+            deadline,
+            now_ms: 0,
+            last_real: Instant::now(),
+            kind: ModKind::Pending,
+            module_done: false,
+            poisoned: None,
+            timers: 0,
+            next_due_ms: None,
+        };
+        let data_json =
+            serde_json::to_string(data).map_err(|e| format!("mod: herdr data: {e}"))?;
+        // Entry module name is its (canonical) file path, so
+        // relative imports resolve from its directory. Bare source
+        // strings get a placeholder name in the current directory.
+        let entry_name = match entry {
+            Some(p) => std::fs::canonicalize(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .to_string_lossy()
+                .into_owned(),
+            None => "mod.js".to_string(),
+        };
+        session.set_deadline(LOAD_BUDGET);
+        session.eval_unit(&format!("globalThis.__herdr_data = {data_json};"))?;
+        session.eval_unit(PRELUDE)?;
+        session.eval_unit(ASYNC_RUNTIME)?;
+        session.eval_unit(HERDR_GLOBAL)?;
+        session.context.with(|ctx| -> Result<(), String> {
             let fail = |e: rquickjs::CaughtError| format!("mod: JS error: {e}");
-            ctx.eval::<(), _>(format!("globalThis.__herdr_data = {data_json};").as_str())
-                .catch(&ctx)
-                .map_err(fail)?;
-            ctx.eval::<(), _>(PRELUDE).catch(&ctx).map_err(fail)?;
-            let module = rquickjs::Module::declare(ctx.clone(), entry_name.as_str(), src)
-                .catch(&ctx)
-                .map_err(fail)?;
+            let module =
+                rquickjs::Module::declare(ctx.clone(), entry_name.as_str(), src)
+                    .catch(&ctx)
+                    .map_err(fail)?;
             let (module, promise) = module.eval().catch(&ctx).map_err(fail)?;
-            // Drives the job queue; a mod still pending after that
-            // (top-level await on something that never settles) is a
-            // load error, not a hang.
-            promise.finish::<()>().catch(&ctx).map_err(|e| match e {
-                rquickjs::CaughtError::Error(rquickjs::Error::WouldBlock) => {
-                    "mod: JS error: module did not finish evaluating \
-                     (top-level await / async mods are not supported yet)"
-                        .to_string()
-                }
-                other => fail(other),
-            })?;
             let ns = module.namespace().catch(&ctx).map_err(fail)?;
-            let tree: rquickjs::Value = ns.get("default").catch(&ctx).map_err(fail)?;
-            let tree = if tree.is_undefined() {
-                // Pre-module mods sometimes used `export const tree`.
-                ns.get("tree").catch(&ctx).map_err(fail)?
-            } else {
-                tree
-            };
-            if tree.is_undefined() {
-                return Err("mod: JS error: mod has no default export".into());
-            }
-            ctx.globals().set("__tree", tree).catch(&ctx).map_err(fail)?;
-            ctx.eval::<String, _>("JSON.stringify(globalThis.__tree)")
+            ctx.globals().set("__rtui_ns", ns).catch(&ctx).map_err(fail)?;
+            ctx.globals()
+                .set("__rtui_promise", promise)
                 .catch(&ctx)
-                .map_err(fail)
+                .map_err(fail)?;
+            ctx.eval::<(), _>(
+                "globalThis.__rtui_module = { done: false, error: null, \
+                 ns: globalThis.__rtui_ns }; \
+                 globalThis.__rtui_promise.then( \
+                   () => { globalThis.__rtui_module.done = true; }, \
+                   (e) => { globalThis.__rtui_module.done = true; \
+                            globalThis.__rtui_module.error = \
+                              'mod: JS error: ' + String(e) + ((e && e.stack) ? '\\n' + e.stack : ''); });",
+            )
+            .catch(&ctx)
+            .map_err(fail)?;
+            Ok(())
+        })?;
+        let (_jobs, job_error) = session.pump_jobs();
+        if let Some(e) = job_error {
+            return Err(e);
+        }
+        let (node, kind, pending) = session.extract()?;
+        session.kind = kind;
+        session.refresh_status_cache();
+        let node = match (node, pending) {
+            (Some(node), _) => node,
+            (None, _) => {
+                // Still awaiting something. If no timer/job can
+                // ever settle it, that is a load error, not a hang
+                // or an eternal placeholder.
+                if session.timers == 0 && !session.runtime.is_job_pending() {
+                    return Err(
+                        "mod: JS error: module did not finish evaluating \
+                         (top-level await / async render never settles; \
+                         no timers pending)"
+                            .into(),
+                    );
+                }
+                crate::text("mod loading…")
+            }
+        };
+        let mut deps = entry_deps(entry);
+        for p in session.loaded.borrow().iter() {
+            if !deps.contains(p) {
+                deps.push(p.clone());
+            }
+        }
+        Ok(LoadedMod {
+            node,
+            deps,
+            kind,
+            session: Some(session),
         })
-        .map_err(|e| e)?;
-    let node: UiNode =
-        serde_json::from_str(&json).map_err(|e| format!("mod: JS tree is not a UiNode: {e}"))?;
-    let mut deps = entry_deps(entry);
-    for p in loaded.borrow().iter() {
-        if !deps.contains(p) {
-            deps.push(p.clone());
+    }
+
+    fn set_deadline(&self, budget: Duration) {
+        self.deadline.set(Some(Instant::now() + budget));
+    }
+
+    fn eval_unit(&self, code: &str) -> Result<(), String> {
+        use rquickjs::CatchResultExt;
+        self.context.with(|ctx| {
+            ctx.eval::<(), _>(code)
+                .catch(&ctx)
+                .map_err(|e| format!("mod: JS error: {e}"))
+        })
+    }
+
+    fn eval_string(&self, code: &str) -> Result<String, String> {
+        use rquickjs::CatchResultExt;
+        self.context.with(|ctx| {
+            ctx.eval::<String, _>(code)
+                .catch(&ctx)
+                .map_err(|e| format!("mod: JS error: {e}"))
+        })
+    }
+
+    /// Pump the QuickJS job queue (promise/microtask jobs),
+    /// bounded. Returns (jobs run, first error).
+    fn pump_jobs(&self) -> (usize, Option<String>) {
+        self.set_deadline(TICK_BUDGET);
+        let mut ran = 0;
+        while ran < MAX_JOBS {
+            match self.runtime.execute_pending_job() {
+                Ok(true) => ran += 1,
+                Ok(false) => break,
+                Err(e) => return (ran, Some(format!("mod: JS error: {e}"))),
+            }
+        }
+        (ran, None)
+    }
+
+    fn status(&self) -> Result<StatusEnvelope, String> {
+        let json = self.eval_string("globalThis.__rtui_status()")?;
+        serde_json::from_str(&json).map_err(|e| format!("mod: status: {e}"))
+    }
+
+    fn refresh_status_cache(&mut self) {
+        if let Ok(st) = self.status() {
+            self.module_done = st.module_done;
+            self.timers = st.timers;
+            self.next_due_ms = st.next_due;
         }
     }
-    Ok((node, deps))
+
+    /// Extract the current tree. `(None, kind, true)` means the
+    /// mod/render is still pending on a timer or promise.
+    fn extract(&self) -> Result<(Option<UiNode>, ModKind, bool), String> {
+        self.set_deadline(TICK_BUDGET);
+        let json = self.eval_string("globalThis.__rtui_extract()")?;
+        let env: ExtractEnvelope =
+            serde_json::from_str(&json).map_err(|e| format!("mod: extract: {e}"))?;
+        if let Some(e) = env.error {
+            return Err(e);
+        }
+        let kind = match env.kind.as_deref() {
+            Some("render") => ModKind::Render,
+            Some("static") => ModKind::Static,
+            _ => ModKind::Pending,
+        };
+        if env.pending {
+            return Ok((None, kind, true));
+        }
+        let tree = env
+            .tree
+            .ok_or_else(|| "mod: JS error: mod produced no tree".to_string())?;
+        let node: UiNode = serde_json::from_str(&tree)
+            .map_err(|e| format!("mod: JS tree is not a UiNode: {e}"))?;
+        Ok((Some(node), kind, false))
+    }
+
+    /// Advance the virtual clock, fire due timers, pump promise
+    /// jobs, and re-render if anything could have changed.
+    /// Returns (new tree if produced, error if any). On error the
+    /// caller keeps the last good tree.
+    fn tick_after(&mut self, elapsed: Duration) -> (Option<UiNode>, Option<String>) {
+        if let Some(e) = &self.poisoned {
+            return (None, Some(e.clone()));
+        }
+        self.now_ms = self
+            .now_ms
+            .saturating_add(elapsed.as_millis().min(u64::MAX as u128) as u64);
+        self.last_real = Instant::now();
+        let was_module_done = self.module_done;
+        self.set_deadline(TICK_BUDGET);
+        let fire_json =
+            match self.eval_string(&format!("globalThis.__rtui_fire_due({})", self.now_ms)) {
+                Ok(j) => j,
+                Err(e) => {
+                    // Only an interrupt (runaway callback) can fail
+                    // here; poison the session so the host does not
+                    // re-enter it every frame. Hot reload recovers.
+                    self.poisoned = Some(e.clone());
+                    self.timers = 0;
+                    self.next_due_ms = None;
+                    return (None, Some(e));
+                }
+            };
+        let fire: FireEnvelope = match serde_json::from_str(&fire_json) {
+            Ok(f) => f,
+            Err(e) => return (None, Some(format!("mod: timers: {e}"))),
+        };
+        let (jobs, job_error) = self.pump_jobs();
+        self.refresh_status_cache();
+        if let Some(e) = fire.error {
+            // Timer threw: keep last good tree this tick (the
+            // interval, if any, was already cancelled in JS).
+            return (None, Some(format!("mod: JS error: {e}")));
+        }
+        if let Some(e) = job_error {
+            return (None, Some(e));
+        }
+        let status = match self.status() {
+            Ok(s) => s,
+            Err(e) => return (None, Some(e)),
+        };
+        if let Some(e) = status.module_error {
+            return (None, Some(e));
+        }
+        let need_extract = fire.fired > 0
+            || jobs > 0
+            || status.render_done
+            || (status.module_done && !was_module_done);
+        if !need_extract {
+            return (None, None);
+        }
+        match self.extract() {
+            Ok((node, kind, _pending)) => {
+                if kind != ModKind::Pending {
+                    self.kind = kind;
+                }
+                self.refresh_status_cache();
+                (node, None)
+            }
+            Err(e) => (None, Some(e)),
+        }
+    }
+
+    /// Swap the `herdr` snapshot and re-render, preserving module
+    /// state and timers (render-function / pending mods only;
+    /// static mods are re-evaluated by the watcher instead).
+    fn set_data(&mut self, data: &HerdrData) -> Result<Option<UiNode>, String> {
+        if let Some(e) = &self.poisoned {
+            return Err(e.clone());
+        }
+        let data_json =
+            serde_json::to_string(data).map_err(|e| format!("mod: herdr data: {e}"))?;
+        self.set_deadline(TICK_BUDGET);
+        self.eval_unit(&format!("globalThis.__herdr_data = {data_json};"))?;
+        self.eval_unit(HERDR_GLOBAL)?;
+        if !self.module_done {
+            // Still loading; render will see the new data when it
+            // settles on a later tick.
+            self.refresh_status_cache();
+            return Ok(None);
+        }
+        let (node, kind, _pending) = self.extract()?;
+        if kind != ModKind::Pending {
+            self.kind = kind;
+        }
+        self.refresh_status_cache();
+        Ok(node)
+    }
 }
 
 pub fn load_mod(path: &Path) -> Result<UiNode, String> {
@@ -401,13 +923,13 @@ pub fn load_mod(path: &Path) -> Result<UiNode, String> {
 }
 
 pub fn load_mod_with(path: &Path, data: &HerdrData) -> Result<UiNode, String> {
-    load_mod_tracked(path, data).map(|(node, _deps)| node)
+    load_mod_tracked(path, data).map(|loaded| loaded.node)
 }
 
-fn load_mod_tracked(path: &Path, data: &HerdrData) -> Result<(UiNode, Vec<PathBuf>), String> {
+fn load_mod_tracked(path: &Path, data: &HerdrData) -> Result<LoadedMod, String> {
     let src = std::fs::read_to_string(path)
         .map_err(|e| format!("mod: cannot read {}: {e}", path.display()))?;
-    parse_tracked(&src, data, Some(path))
+    load_session_tracked(&src, data, Some(path))
 }
 
 fn mtime(path: &Path) -> Option<SystemTime> {
@@ -415,9 +937,10 @@ fn mtime(path: &Path) -> Option<SystemTime> {
 }
 
 /// Watches one mod file plus every file it imports (relative
-/// imports). Call `poll()` each frame/tick; it reloads only when a
-/// watched file's mtime changes, and keeps the last good tree on
-/// error.
+/// imports). Call `poll()` each frame/tick: it hot-reloads when a
+/// watched file's mtime changes, otherwise it ticks the mod's
+/// timers/promise jobs (async mods) with real elapsed time. The
+/// last good tree is kept on any error.
 pub struct ModWatcher {
     pub path: PathBuf,
     pub node: UiNode,
@@ -427,6 +950,9 @@ pub struct ModWatcher {
     /// mtime last seen for each.
     seen: Vec<(PathBuf, Option<SystemTime>)>,
     data: HerdrData,
+    kind: ModKind,
+    #[cfg(feature = "quickjs")]
+    session: Option<ModSession>,
 }
 
 impl ModWatcher {
@@ -435,14 +961,17 @@ impl ModWatcher {
     }
 
     pub fn new_with(path: PathBuf, data: HerdrData) -> Result<Self, String> {
-        let (node, deps) = load_mod_tracked(&path, &data)?;
+        let loaded = load_mod_tracked(&path, &data)?;
         Ok(ModWatcher {
-            seen: watch_list(&path, &deps),
+            seen: watch_list(&path, &loaded.deps),
             path,
-            node,
+            node: loaded.node,
             reloads: 0,
             last_error: None,
             data,
+            kind: loaded.kind,
+            #[cfg(feature = "quickjs")]
+            session: loaded.session,
         })
     }
 
@@ -451,11 +980,65 @@ impl ModWatcher {
         self.seen.iter().map(|(p, _)| p.clone()).collect()
     }
 
-    /// Replace the `herdr` snapshot data and re-evaluate the mod
-    /// with it (host refresh). Keeps the last good tree on error.
-    /// Returns true if the tree was re-evaluated successfully.
+    /// Static tree, render function, or still loading (async).
+    pub fn kind(&self) -> ModKind {
+        self.kind
+    }
+
+    /// Live timers in the mod (0 for JSON/static one-shot mods).
+    pub fn timer_count(&self) -> usize {
+        #[cfg(feature = "quickjs")]
+        {
+            self.session.as_ref().map(|s| s.timers).unwrap_or(0)
+        }
+        #[cfg(not(feature = "quickjs"))]
+        {
+            0
+        }
+    }
+
+    /// Time until the next timer fires, if any — hosts can cap
+    /// their event-poll timeout with this so timers fire on time
+    /// without busy-looping.
+    pub fn next_timer_in(&self) -> Option<Duration> {
+        #[cfg(feature = "quickjs")]
+        {
+            let session = self.session.as_ref()?;
+            let due = session.next_due_ms?;
+            Some(Duration::from_millis(due.saturating_sub(session.now_ms)))
+        }
+        #[cfg(not(feature = "quickjs"))]
+        {
+            None
+        }
+    }
+
+    /// Replace the `herdr` snapshot data (host refresh). Static
+    /// mods are re-evaluated so their tree reflects the new data;
+    /// render-function/pending mods keep state and timers, swap
+    /// the snapshot, and re-render. Keeps the last good tree on
+    /// error. Returns true on success.
     pub fn set_data(&mut self, data: HerdrData) -> bool {
         self.data = data;
+        #[cfg(feature = "quickjs")]
+        if self.kind != ModKind::Static {
+            if let Some(session) = &mut self.session {
+                return match session.set_data(&self.data.clone()) {
+                    Ok(node) => {
+                        self.kind = session.kind;
+                        if let Some(node) = node {
+                            self.node = node;
+                        }
+                        self.last_error = None;
+                        true
+                    }
+                    Err(e) => {
+                        self.last_error = Some(e);
+                        false
+                    }
+                };
+            }
+        }
         self.reload()
     }
 
@@ -463,28 +1046,108 @@ impl ModWatcher {
         &self.data
     }
 
-    /// Returns true if the tree was reloaded.
+    /// Hot-reload if a watched file changed, else tick timers
+    /// with real elapsed time. Returns true if the tree changed
+    /// (reloaded or re-rendered).
     pub fn poll(&mut self) -> bool {
         let changed = self
             .seen
             .iter()
             .any(|(p, seen)| mtime(p) != *seen);
-        if !changed {
-            return false;
+        if changed {
+            return self.reload();
         }
-        self.reload()
+        self.tick()
+    }
+
+    /// Tick timers/promise jobs with real elapsed time since the
+    /// last tick. Returns true if the tree changed.
+    pub fn tick(&mut self) -> bool {
+        #[cfg(feature = "quickjs")]
+        {
+            let elapsed = self
+                .session
+                .as_ref()
+                .map(|s| s.last_real.elapsed())
+                .unwrap_or_default();
+            self.tick_after(elapsed)
+        }
+        #[cfg(not(feature = "quickjs"))]
+        {
+            false
+        }
+    }
+
+    /// Tick timers/promise jobs, advancing the mod's virtual
+    /// clock by `elapsed` (deterministic; hosts normally use
+    /// `tick`/`poll`). Timer/render errors keep the last good
+    /// tree and land in `last_error`. Returns true if the tree
+    /// changed.
+    pub fn tick_after(&mut self, elapsed: Duration) -> bool {
+        #[cfg(feature = "quickjs")]
+        {
+            let Some(session) = &mut self.session else {
+                return false;
+            };
+            if session.timers == 0 && session.module_done {
+                // Still advance the clock so later-scheduled
+                // timers (e.g. from set_data render) are relative
+                // to now, but skip JS entry when nothing can fire
+                // and no promise is outstanding. Async renders in
+                // flight have a timer or pending jobs; check jobs.
+                if !session.runtime.is_job_pending() {
+                    session.now_ms = session
+                        .now_ms
+                        .saturating_add(elapsed.as_millis() as u64);
+                    session.last_real = Instant::now();
+                    return false;
+                }
+            }
+            let (node, error) = session.tick_after(elapsed);
+            self.kind = session.kind;
+            match error {
+                Some(e) => {
+                    self.last_error = Some(e);
+                    false
+                }
+                None => match node {
+                    Some(node) if node != self.node => {
+                        self.node = node;
+                        self.last_error = None;
+                        true
+                    }
+                    Some(_) => {
+                        self.last_error = None;
+                        false
+                    }
+                    None => false,
+                },
+            }
+        }
+        #[cfg(not(feature = "quickjs"))]
+        {
+            let _ = elapsed;
+            false
+        }
     }
 
     fn reload(&mut self) -> bool {
         match load_mod_tracked(&self.path, &self.data) {
-            Ok((node, deps)) => {
-                self.node = node;
+            Ok(loaded) => {
+                self.node = loaded.node;
+                self.kind = loaded.kind;
+                #[cfg(feature = "quickjs")]
+                {
+                    self.session = loaded.session;
+                }
                 self.reloads += 1;
                 self.last_error = None;
-                self.seen = watch_list(&self.path, &deps);
+                self.seen = watch_list(&self.path, &loaded.deps);
                 true
             }
             Err(e) => {
+                // Keep last good tree AND its live session, so a
+                // broken edit does not kill running timers.
                 self.last_error = Some(e);
                 // Record current mtimes so the same broken state is
                 // not retried every tick; the next edit (to the mod
@@ -860,4 +1523,258 @@ mod tests {
         assert_eq!(w.reloads, 1);
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[cfg(feature = "quickjs")]
+    fn async_watcher(tag: &str, src: &str) -> (PathBuf, ModWatcher) {
+        let dir = temp_dir(tag);
+        let p = dir.join("mod.js");
+        std::fs::write(&p, src).unwrap();
+        let w = ModWatcher::new(p).unwrap();
+        (dir, w)
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn interval_timer_rerenders_render_function() {
+        let (dir, mut w) = async_watcher(
+            "async-interval",
+            "import { text } from \"ratatui-shell\";\n\
+             let ticks = 0;\n\
+             setInterval(() => { ticks++; }, 100);\n\
+             export default function render() { return text('ticks: ' + ticks); }",
+        );
+        assert_eq!(w.kind(), ModKind::Render);
+        assert_eq!(w.node.text.as_deref(), Some("ticks: 0"));
+        assert_eq!(w.timer_count(), 1);
+        assert_eq!(w.next_timer_in(), Some(Duration::from_millis(100)));
+        assert!(!w.tick_after(Duration::from_millis(99)));
+        assert_eq!(w.node.text.as_deref(), Some("ticks: 0"));
+        assert!(w.tick_after(Duration::from_millis(1)));
+        assert_eq!(w.node.text.as_deref(), Some("ticks: 1"));
+        // Missed beats are skipped, not burst-fired.
+        assert!(w.tick_after(Duration::from_millis(1000)));
+        assert_eq!(w.node.text.as_deref(), Some("ticks: 2"));
+        assert!(w.last_error.is_none(), "{:?}", w.last_error);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn timeout_once_clear_and_args() {
+        let (dir, mut w) = async_watcher(
+            "async-clear",
+            "let n = 0, msg = 'waiting';\n\
+             const id = setInterval(() => { n++; }, 100);\n\
+             setTimeout((m) => { msg = m; clearInterval(id); }, 250, 'done');\n\
+             const cancelled = setTimeout(() => { msg = 'should not happen'; }, 300);\n\
+             clearTimeout(cancelled);\n\
+             export default () => text(msg + ' n=' + n);",
+        );
+        assert_eq!(w.node.text.as_deref(), Some("waiting n=0"));
+        assert!(w.tick_after(Duration::from_millis(100)));
+        assert_eq!(w.node.text.as_deref(), Some("waiting n=1"));
+        assert!(w.tick_after(Duration::from_millis(100)));
+        assert_eq!(w.node.text.as_deref(), Some("waiting n=2"));
+        // t=300: timeout (due 250) fires first and clears the
+        // interval before its t=300 beat.
+        assert!(w.tick_after(Duration::from_millis(100)));
+        assert_eq!(w.node.text.as_deref(), Some("done n=2"));
+        assert_eq!(w.timer_count(), 0);
+        assert!(!w.tick_after(Duration::from_millis(1000)));
+        assert_eq!(w.node.text.as_deref(), Some("done n=2"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn timer_error_keeps_last_good_and_cancels_interval() {
+        let (dir, mut w) = async_watcher(
+            "async-timer-error",
+            "let n = 0;\n\
+             setInterval(() => { n++; if (n === 2) throw new Error('boom'); }, 100);\n\
+             export default () => text('n=' + n);",
+        );
+        assert!(w.tick_after(Duration::from_millis(100)));
+        assert_eq!(w.node.text.as_deref(), Some("n=1"));
+        assert!(!w.tick_after(Duration::from_millis(100)));
+        assert_eq!(w.node.text.as_deref(), Some("n=1"), "last good tree kept");
+        assert!(
+            w.last_error.as_deref().unwrap_or("").contains("boom"),
+            "{:?}",
+            w.last_error
+        );
+        assert_eq!(w.timer_count(), 0, "throwing interval cancelled");
+        assert!(!w.tick_after(Duration::from_millis(1000)));
+        assert_eq!(w.node.text.as_deref(), Some("n=1"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn render_error_keeps_last_good() {
+        let (dir, mut w) = async_watcher(
+            "async-render-error",
+            "let bad = false;\n\
+             setTimeout(() => { bad = true; }, 100);\n\
+             export function render() {\n\
+               if (bad) throw new Error('render boom');\n\
+               return text('ok');\n\
+             }",
+        );
+        assert_eq!(w.kind(), ModKind::Render);
+        assert_eq!(w.node.text.as_deref(), Some("ok"));
+        assert!(!w.tick_after(Duration::from_millis(100)));
+        assert_eq!(w.node.text.as_deref(), Some("ok"));
+        assert!(
+            w.last_error.as_deref().unwrap_or("").contains("render boom"),
+            "{:?}",
+            w.last_error
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn top_level_await_sleep_and_async_render() {
+        // Top-level await on a timer: placeholder first, tree on tick.
+        let (dir, mut w) = async_watcher(
+            "async-tla",
+            "import { sleep, text } from \"ratatui-shell\";\n\
+             await sleep(100);\n\
+             export default text('awake');",
+        );
+        assert_eq!(w.kind(), ModKind::Pending);
+        assert_eq!(w.node.text.as_deref(), Some("mod loading…"));
+        assert!(w.tick_after(Duration::from_millis(100)));
+        assert_eq!(w.node.text.as_deref(), Some("awake"));
+        assert_eq!(w.kind(), ModKind::Static);
+        std::fs::remove_dir_all(&dir).ok();
+
+        // Async render function.
+        let (dir, mut w) = async_watcher(
+            "async-render",
+            "export default async function render() {\n\
+               await sleep(50);\n\
+               return text('async render');\n\
+             }",
+        );
+        assert_eq!(w.node.text.as_deref(), Some("mod loading…"));
+        assert!(w.tick_after(Duration::from_millis(50)));
+        assert_eq!(w.node.text.as_deref(), Some("async render"));
+        assert_eq!(w.kind(), ModKind::Render);
+        std::fs::remove_dir_all(&dir).ok();
+
+        // One-shot parse never waits: placeholder, promptly.
+        let n = parse_mod_source(
+            "await sleep(60000); export default text('never in check');",
+        )
+        .unwrap();
+        assert_eq!(n.text.as_deref(), Some("mod loading…"));
+        // Await that can never settle (no timers) is an error.
+        let e = parse_mod_source(
+            "await new Promise(() => {}); export default text('x');",
+        )
+        .unwrap_err();
+        assert!(e.contains("never settles"), "{e}");
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn promise_jobs_pumped_on_tick() {
+        let (dir, mut w) = async_watcher(
+            "async-jobs",
+            "let n = 0;\n\
+             setTimeout(() => { Promise.resolve().then(() => { n = 42; }); }, 100);\n\
+             export default () => text('n=' + n);",
+        );
+        assert!(w.tick_after(Duration::from_millis(100)));
+        assert_eq!(w.node.text.as_deref(), Some("n=42"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn set_data_preserves_render_mod_state_and_timers() {
+        let dir = temp_dir("async-set-data");
+        let p = dir.join("mod.js");
+        std::fs::write(
+            &p,
+            "import { terminals } from \"herdr\";\n\
+             import { text } from \"ratatui-shell\";\n\
+             let ticks = 0;\n\
+             setInterval(() => { ticks++; }, 100);\n\
+             export default function render() {\n\
+               const first = terminals()[0]?.label ?? 'none';\n\
+               return text('ticks=' + ticks + ' first=' + first);\n\
+             }",
+        )
+        .unwrap();
+        let mut w = ModWatcher::new(p).unwrap();
+        assert_eq!(w.node.text.as_deref(), Some("ticks=0 first=none"));
+        assert!(w.tick_after(Duration::from_millis(100)));
+        assert_eq!(w.node.text.as_deref(), Some("ticks=1 first=none"));
+        // Refresh: new snapshot, state + timer survive (no reload).
+        let data = HerdrData {
+            terminals: vec![crate::HerdrEntry::new("t9", "working")],
+            ..Default::default()
+        };
+        assert!(w.set_data(data));
+        assert_eq!(w.node.text.as_deref(), Some("ticks=1 first=t9"));
+        assert_eq!(w.reloads, 0);
+        assert_eq!(w.timer_count(), 1);
+        assert!(w.tick_after(Duration::from_millis(100)));
+        assert_eq!(w.node.text.as_deref(), Some("ticks=2 first=t9"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn timer_bounds_enforced() {
+        // Interval clamped to >= 50 ms.
+        let (dir, mut w) = async_watcher(
+            "async-clamp",
+            "let n = 0;\n\
+             setInterval(() => { n++; }, 1);\n\
+             export default () => text('n=' + n);",
+        );
+        assert!(!w.tick_after(Duration::from_millis(49)));
+        assert!(w.tick_after(Duration::from_millis(1)));
+        assert_eq!(w.node.text.as_deref(), Some("n=1"));
+        std::fs::remove_dir_all(&dir).ok();
+
+        // At most 64 live timers.
+        let e = parse_mod_source(
+            "for (let i = 0; i < 65; i++) setTimeout(() => {}, 1000);\n\
+             export default () => text('x');",
+        )
+        .unwrap_err();
+        assert!(e.contains("too many timers"), "{e}");
+
+        // Non-function callback is a clear error.
+        let e = parse_mod_source(
+            "setTimeout('nope', 10); export default () => text('x');",
+        )
+        .unwrap_err();
+        assert!(e.contains("callback"), "{e}");
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn runaway_timer_callback_is_interrupted() {
+        let (dir, mut w) = async_watcher(
+            "async-runaway",
+            "setTimeout(() => { while (true) {} }, 100);\n\
+             export default () => text('alive');",
+        );
+        assert_eq!(w.node.text.as_deref(), Some("alive"));
+        // Interrupt budget bounds this tick; last good tree kept.
+        assert!(!w.tick_after(Duration::from_millis(100)));
+        assert_eq!(w.node.text.as_deref(), Some("alive"));
+        assert!(w.last_error.is_some(), "interrupt should surface");
+        // Poisoned session: further ticks do not re-enter JS.
+        assert!(!w.tick_after(Duration::from_millis(100)));
+        assert_eq!(w.node.text.as_deref(), Some("alive"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
 }

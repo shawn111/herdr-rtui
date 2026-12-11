@@ -9,7 +9,9 @@
 //! (`padding`, `gap`) are interpreted as terminal cells here.
 //!
 //! Mod format (see `loader`): a `mod.js` ES module default-exporting
-//! a tree, evaluated by QuickJS (rquickjs, default feature). Mods
+//! a tree — or a render function for async/stateful mods, with
+//! host-driven `setTimeout`/`setInterval` timers — evaluated by
+//! QuickJS (rquickjs, default feature). Mods
 //! can `import { terminals } from "herdr"` and
 //! `import { v_flex, text } from "ratatui-shell"` (aliases
 //! `"gpui-kit"` / `"gpui-base"`), import relative `./helper.js`
@@ -239,6 +241,7 @@ pub fn table(rows: Vec<Vec<String>>) -> UiNode {
 }
 
 pub use loader::{
-    load_mod, load_mod_with, parse_mod_source, parse_mod_source_with, ModWatcher,
+    load_mod, load_mod_with, parse_mod_source, parse_mod_source_with, ModKind,
+    ModWatcher,
 };
 pub use render::{action_at, render, render_with_hitboxes, Hitbox};
