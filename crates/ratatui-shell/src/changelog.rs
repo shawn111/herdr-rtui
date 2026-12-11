@@ -246,9 +246,12 @@ First release notes.
     fn embedded_changelog_has_current_release() {
         let entries = entries();
         assert!(entries.len() >= 2, "{entries:?}");
-        assert_eq!(entries[0].version, CURRENT_VERSION);
-        assert!(entries[0].current);
-        assert!(entries[0].date.is_some());
+        // An Unreleased section may sit above the current
+        // release; it is never the current entry.
+        if entries[0].version == "Unreleased" {
+            assert!(!entries[0].current);
+            assert!(entries[0].date.is_none());
+        }
         let current: Vec<_> = entries.iter().filter(|e| e.current).collect();
         assert_eq!(current.len(), 1, "exactly one current entry");
         assert_eq!(current[0].version, CURRENT_VERSION);

@@ -122,6 +122,221 @@ impl PaneStyle {
     }
 }
 
+/// Which sides of a node's area sit flush against an enclosing
+/// pane border, so a bordered node can grow one cell into that
+/// border and share the line instead of drawing a second one
+/// beside it (Zellij-style connected frames).
+#[derive(Debug, Clone, Copy, Default)]
+struct Flush {
+    top: bool,
+    bottom: bool,
+    left: bool,
+    right: bool,
+}
+
+impl Flush {
+    const ALL: Flush = Flush { top: true, bottom: true, left: true, right: true };
+}
+
+/// Grow `area` one cell into each flush side, clamped to `limit`
+/// (the enclosing frame), so the node's border coincides with
+/// the frame border on those sides.
+fn expand_flush(area: Rect, flush: Flush, limit: Rect) -> Rect {
+    let mut r = area;
+    if flush.left && r.x > limit.x {
+        r.x -= 1;
+        r.width += 1;
+    }
+    if flush.top && r.y > limit.y {
+        r.y -= 1;
+        r.height += 1;
+    }
+    if flush.right && r.x + r.width < limit.x + limit.width {
+        r.width += 1;
+    }
+    if flush.bottom && r.y + r.height < limit.y + limit.height {
+        r.height += 1;
+    }
+    r
+}
+
+/// Does this node draw a pane border of its own (given the host
+/// border style)? Borderless (`none`) panes never share lines.
+fn is_bordered(node: &UiNode, pane: &PaneStyle) -> bool {
+    if pane.border.border_type().is_none() {
+        return false;
+    }
+    match node.kind.as_str() {
+        "pty_pane" => true,
+        "div" => node.title.is_some() || node.padding > 0,
+        "list" | "table" => node.title.is_some(),
+        _ => false,
+    }
+}
+
+// Border-glyph connectivity, for junction merging. Bits:
+const CONN_N: u8 = 1;
+const CONN_E: u8 = 2;
+const CONN_S: u8 = 4;
+const CONN_W: u8 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlyphFamily {
+    Light,
+    Heavy,
+    Double,
+}
+
+/// (family, connections, rounded corner) for a border glyph.
+fn glyph_info(c: char) -> Option<(GlyphFamily, u8, bool)> {
+    use GlyphFamily::*;
+    let (fam, conn, rounded) = match c {
+        '─' => (Light, CONN_E | CONN_W, false),
+        '│' => (Light, CONN_N | CONN_S, false),
+        '┌' => (Light, CONN_E | CONN_S, false),
+        '┐' => (Light, CONN_W | CONN_S, false),
+        '└' => (Light, CONN_E | CONN_N, false),
+        '┘' => (Light, CONN_W | CONN_N, false),
+        '╭' => (Light, CONN_E | CONN_S, true),
+        '╮' => (Light, CONN_W | CONN_S, true),
+        '╰' => (Light, CONN_E | CONN_N, true),
+        '╯' => (Light, CONN_W | CONN_N, true),
+        '├' => (Light, CONN_N | CONN_E | CONN_S, false),
+        '┤' => (Light, CONN_N | CONN_W | CONN_S, false),
+        '┬' => (Light, CONN_E | CONN_W | CONN_S, false),
+        '┴' => (Light, CONN_E | CONN_W | CONN_N, false),
+        '┼' => (Light, CONN_N | CONN_E | CONN_S | CONN_W, false),
+        '━' => (Heavy, CONN_E | CONN_W, false),
+        '┃' => (Heavy, CONN_N | CONN_S, false),
+        '┏' => (Heavy, CONN_E | CONN_S, false),
+        '┓' => (Heavy, CONN_W | CONN_S, false),
+        '┗' => (Heavy, CONN_E | CONN_N, false),
+        '┛' => (Heavy, CONN_W | CONN_N, false),
+        '┣' => (Heavy, CONN_N | CONN_E | CONN_S, false),
+        '┫' => (Heavy, CONN_N | CONN_W | CONN_S, false),
+        '┳' => (Heavy, CONN_E | CONN_W | CONN_S, false),
+        '┻' => (Heavy, CONN_E | CONN_W | CONN_N, false),
+        '╋' => (Heavy, CONN_N | CONN_E | CONN_S | CONN_W, false),
+        '═' => (Double, CONN_E | CONN_W, false),
+        '║' => (Double, CONN_N | CONN_S, false),
+        '╔' => (Double, CONN_E | CONN_S, false),
+        '╗' => (Double, CONN_W | CONN_S, false),
+        '╚' => (Double, CONN_E | CONN_N, false),
+        '╝' => (Double, CONN_W | CONN_N, false),
+        '╠' => (Double, CONN_N | CONN_E | CONN_S, false),
+        '╣' => (Double, CONN_N | CONN_W | CONN_S, false),
+        '╦' => (Double, CONN_E | CONN_W | CONN_S, false),
+        '╩' => (Double, CONN_E | CONN_W | CONN_N, false),
+        '╬' => (Double, CONN_N | CONN_E | CONN_S | CONN_W, false),
+        _ => return None,
+    };
+    Some((fam, conn, rounded))
+}
+
+fn glyph_for(fam: GlyphFamily, conn: u8, rounded: bool) -> Option<char> {
+    use GlyphFamily::*;
+    Some(match (fam, conn) {
+        (Light, c) if c == CONN_E | CONN_W => '─',
+        (Light, c) if c == CONN_N | CONN_S => '│',
+        (Light, c) if c == CONN_E | CONN_S => if rounded { '╭' } else { '┌' },
+        (Light, c) if c == CONN_W | CONN_S => if rounded { '╮' } else { '┐' },
+        (Light, c) if c == CONN_E | CONN_N => if rounded { '╰' } else { '└' },
+        (Light, c) if c == CONN_W | CONN_N => if rounded { '╯' } else { '┘' },
+        (Light, c) if c == CONN_N | CONN_E | CONN_S => '├',
+        (Light, c) if c == CONN_N | CONN_W | CONN_S => '┤',
+        (Light, c) if c == CONN_E | CONN_W | CONN_S => '┬',
+        (Light, c) if c == CONN_E | CONN_W | CONN_N => '┴',
+        (Light, c) if c == CONN_N | CONN_E | CONN_S | CONN_W => '┼',
+        (Heavy, c) if c == CONN_E | CONN_W => '━',
+        (Heavy, c) if c == CONN_N | CONN_S => '┃',
+        (Heavy, c) if c == CONN_E | CONN_S => '┏',
+        (Heavy, c) if c == CONN_W | CONN_S => '┓',
+        (Heavy, c) if c == CONN_E | CONN_N => '┗',
+        (Heavy, c) if c == CONN_W | CONN_N => '┛',
+        (Heavy, c) if c == CONN_N | CONN_E | CONN_S => '┣',
+        (Heavy, c) if c == CONN_N | CONN_W | CONN_S => '┫',
+        (Heavy, c) if c == CONN_E | CONN_W | CONN_S => '┳',
+        (Heavy, c) if c == CONN_E | CONN_W | CONN_N => '┻',
+        (Heavy, c) if c == CONN_N | CONN_E | CONN_S | CONN_W => '╋',
+        (Double, c) if c == CONN_E | CONN_W => '═',
+        (Double, c) if c == CONN_N | CONN_S => '║',
+        (Double, c) if c == CONN_E | CONN_S => '╔',
+        (Double, c) if c == CONN_W | CONN_S => '╗',
+        (Double, c) if c == CONN_E | CONN_N => '╚',
+        (Double, c) if c == CONN_W | CONN_N => '╝',
+        (Double, c) if c == CONN_N | CONN_E | CONN_S => '╠',
+        (Double, c) if c == CONN_N | CONN_W | CONN_S => '╣',
+        (Double, c) if c == CONN_E | CONN_W | CONN_S => '╦',
+        (Double, c) if c == CONN_E | CONN_W | CONN_N => '╩',
+        (Double, c) if c == CONN_N | CONN_E | CONN_S | CONN_W => '╬',
+        _ => return None,
+    })
+}
+
+/// Merge adjacent pane borders into connected frames: where a
+/// border glyph's neighbours connect into it, redraw it as the
+/// proper tee/cross junction (`├┤┬┴┼`, heavy/double variants).
+/// Rounded corners stay rounded; parallel double lines (a
+/// neighbour that does not connect toward the cell) are left
+/// alone. Styles/colors of the cell are preserved. This is what
+/// turns separately-drawn pane boxes that share a border line
+/// into one Zellij-style frame.
+pub fn merge_border_junctions(buffer: &mut ratatui::buffer::Buffer, area: Rect) {
+    let area = area.intersection(buffer.area);
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    // Snapshot symbols first so merges don't cascade by scan order.
+    let symbols: Vec<Vec<char>> = (0..area.height)
+        .map(|y| {
+            (0..area.width)
+                .map(|x| {
+                    buffer[(area.x + x, area.y + y)]
+                        .symbol()
+                        .chars()
+                        .next()
+                        .unwrap_or(' ')
+                })
+                .collect()
+        })
+        .collect();
+    let conn_at = |x: i32, y: i32| -> u8 {
+        if x < 0 || y < 0 || x >= area.width as i32 || y >= area.height as i32 {
+            return 0;
+        }
+        glyph_info(symbols[y as usize][x as usize])
+            .map(|(_, c, _)| c)
+            .unwrap_or(0)
+    };
+    for y in 0..area.height {
+        for x in 0..area.width {
+            let Some((fam, own, rounded)) = glyph_info(symbols[y as usize][x as usize])
+            else {
+                continue;
+            };
+            let (xi, yi) = (x as i32, y as i32);
+            let mut want = own;
+            if conn_at(xi, yi - 1) & CONN_S != 0 {
+                want |= CONN_N;
+            }
+            if conn_at(xi, yi + 1) & CONN_N != 0 {
+                want |= CONN_S;
+            }
+            if conn_at(xi - 1, yi) & CONN_E != 0 {
+                want |= CONN_W;
+            }
+            if conn_at(xi + 1, yi) & CONN_W != 0 {
+                want |= CONN_E;
+            }
+            if want != own {
+                if let Some(g) = glyph_for(fam, want, rounded) {
+                    buffer[(area.x + x, area.y + y)].set_symbol(&g.to_string());
+                }
+            }
+        }
+    }
+}
+
 /// A clickable region recorded while rendering a button.
 /// `rect` is the visible label area (one row high), `action` is the
 /// button's `on_click` name, e.g. `"refresh"` or `"quit"`.
@@ -200,6 +415,9 @@ pub fn render_with_hitboxes(frame: &mut Frame, area: Rect, node: &UiNode, hitbox
 
 /// Like [`render_with_hitboxes`], with host pane styling
 /// (border line style + focused accent / unfocused dim).
+/// Adjacent bordered panes with `gap: 0` share one border line
+/// with tee junctions, Zellij-style; `gap > 0` keeps the
+/// authored spacing and separate boxes.
 pub fn render_styled(
     frame: &mut Frame,
     area: Rect,
@@ -207,26 +425,75 @@ pub fn render_styled(
     hitboxes: &mut Vec<Hitbox>,
     pane: &PaneStyle,
 ) {
+    render_node(frame, area, node, hitboxes, pane, Flush::default(), area);
+    merge_border_junctions(frame.buffer_mut(), area);
+}
+
+/// Like [`render_styled`], but `inner` is the content area of an
+/// already-drawn bordered frame at `frame_area`: bordered panes
+/// flush to the frame edges share the frame's border lines
+/// (junctions merged over the whole frame), so the mod panel
+/// reads as one connected Zellij-style frame instead of boxes
+/// nested inside a box. Caller: draw the frame block first,
+/// pass its inner area (un-padded; host `padding > 0` wants the
+/// plain [`render_styled`] instead, padding is deliberate air).
+pub fn render_styled_in_frame(
+    frame: &mut Frame,
+    inner: Rect,
+    frame_area: Rect,
+    node: &UiNode,
+    hitboxes: &mut Vec<Hitbox>,
+    pane: &PaneStyle,
+) {
+    render_node(frame, inner, node, hitboxes, pane, Flush::ALL, frame_area);
+    merge_border_junctions(frame.buffer_mut(), frame_area);
+}
+
+fn render_node(
+    frame: &mut Frame,
+    area: Rect,
+    node: &UiNode,
+    hitboxes: &mut Vec<Hitbox>,
+    pane: &PaneStyle,
+    flush: Flush,
+    limit: Rect,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     match node.kind.as_str() {
-        "v_flex" => flex(frame, area, node, Direction::Vertical, hitboxes, pane),
-        "h_flex" => flex(frame, area, node, Direction::Horizontal, hitboxes, pane),
+        "v_flex" => flex(frame, area, node, Direction::Vertical, hitboxes, pane, flush, limit),
+        "h_flex" => flex(frame, area, node, Direction::Horizontal, hitboxes, pane, flush, limit),
         "div" => {
-            let inner = if node.title.is_some() || node.padding > 0 {
+            let (inner, child_flush) = if node.title.is_some() || node.padding > 0 {
+                let bordered = is_bordered(node, pane);
+                let rect = if bordered { expand_flush(area, flush, limit) } else { area };
                 let block = pane
                     .block(node.title.as_deref().unwrap_or_default(), node.focused)
                     .style(node_style(node));
-                let inner = block.inner(area);
-                frame.render_widget(block, area);
+                let inner = block.inner(rect);
+                frame.render_widget(block, rect);
                 // Tight: horizontal padding only, 0 vertical.
                 // A mod's explicit padding and the host padding
                 // combine as a minimum, not a sum.
-                inner.inner(Margin {
-                    horizontal: node.padding.max(pane.padding.min(2)),
-                    vertical: 0,
-                })
+                let pad = node.padding.max(pane.padding.min(2));
+                let inner = inner.inner(Margin { horizontal: pad, vertical: 0 });
+                // Children share this div's border lines where
+                // they sit flush against them — except under a
+                // title (the child's top border would overwrite
+                // the title row) and across padding (deliberate
+                // air breaks the connection).
+                let child_flush = if bordered {
+                    Flush {
+                        top: node.title.is_none(),
+                        bottom: true,
+                        left: pad == 0,
+                        right: pad == 0,
+                    }
+                } else {
+                    Flush::default()
+                };
+                (inner, child_flush)
             } else {
                 if node.bg.is_some() {
                     frame.render_widget(
@@ -234,9 +501,9 @@ pub fn render_styled(
                         area,
                     );
                 }
-                area
+                (area, flush)
             };
-            flex(frame, inner, node, Direction::Vertical, hitboxes, pane);
+            flex(frame, inner, node, Direction::Vertical, hitboxes, pane, child_flush, limit);
         }
         "text" | "paragraph" => {
             frame.render_widget(
@@ -275,9 +542,10 @@ pub fn render_styled(
             let list = List::new(items).style(node_style(node));
             match &node.title {
                 Some(t) => {
+                    let rect = if is_bordered(node, pane) { expand_flush(area, flush, limit) } else { area };
                     let block = pane.block(t, node.focused);
-                    let inner = pane.inner_area(&block, area);
-                    frame.render_widget(block, area);
+                    let inner = pane.inner_area(&block, rect);
+                    frame.render_widget(block, rect);
                     frame.render_widget(list, inner);
                 }
                 None => frame.render_widget(list, area),
@@ -296,9 +564,10 @@ pub fn render_styled(
             let table = Table::new(body, widths).header(header);
             match &node.title {
                 Some(t) => {
+                    let rect = if is_bordered(node, pane) { expand_flush(area, flush, limit) } else { area };
                     let block = pane.block(t, node.focused);
-                    let inner = pane.inner_area(&block, area);
-                    frame.render_widget(block, area);
+                    let inner = pane.inner_area(&block, rect);
+                    frame.render_widget(block, rect);
                     frame.render_widget(table, inner);
                 }
                 None => frame.render_widget(table, area),
@@ -309,9 +578,14 @@ pub fn render_styled(
             let title = node.title.clone().unwrap_or_else(|| {
                 format!(" pty: {term}{} ", if node.focused { " [focused: type, Enter send, Esc unfocus]" } else { "" })
             });
+            let rect = if is_bordered(node, pane) {
+                expand_flush(area, flush, limit)
+            } else {
+                area
+            };
             let block = pane.block(&title, node.focused);
-            let inner = pane.inner_area(&block, area);
-            frame.render_widget(block, area);
+            let inner = pane.inner_area(&block, rect);
+            frame.render_widget(block, rect);
             if inner.width == 0 || inner.height == 0 {
                 return;
             }
@@ -341,7 +615,16 @@ pub fn render_styled(
     }
 }
 
-fn flex(frame: &mut Frame, area: Rect, node: &UiNode, dir: Direction, hitboxes: &mut Vec<Hitbox>, pane: &PaneStyle) {
+fn flex(
+    frame: &mut Frame,
+    area: Rect,
+    node: &UiNode,
+    dir: Direction,
+    hitboxes: &mut Vec<Hitbox>,
+    pane: &PaneStyle,
+    flush: Flush,
+    limit: Rect,
+) {
     if node.children.is_empty() {
         if let Some(t) = &node.text {
             frame.render_widget(
@@ -363,15 +646,56 @@ fn flex(frame: &mut Frame, area: Rect, node: &UiNode, dir: Direction, hitboxes: 
         .constraints(constraints)
         .spacing(node.gap)
         .split(area);
-    for (child, chunk) in node.children.iter().zip(chunks.iter()) {
-        render_styled(frame, *chunk, child, hitboxes, pane);
+    let last = node.children.len() - 1;
+    for (i, (child, chunk)) in node.children.iter().zip(chunks.iter()).enumerate() {
+        let mut chunk = *chunk;
+        // Connected frames: with no gap, a bordered pane grows
+        // one cell over its bordered neighbour's border, so the
+        // two panes share that line (junctions merged after the
+        // frame) instead of stacking two border rows/columns.
+        // `gap > 0` is authored spacing: separate boxes, as before.
+        if node.gap == 0
+            && i > 0
+            && is_bordered(child, pane)
+            && is_bordered(&node.children[i - 1], pane)
+        {
+            match dir {
+                Direction::Vertical if chunk.y > limit.y => {
+                    chunk.y -= 1;
+                    chunk.height += 1;
+                }
+                Direction::Horizontal if chunk.x > limit.x => {
+                    chunk.x -= 1;
+                    chunk.width += 1;
+                }
+                _ => {}
+            }
+        }
+        // Flush sides pass through along the cross axis; along
+        // the flex axis only the first/last child touches the
+        // enclosing border.
+        let child_flush = match dir {
+            Direction::Vertical => Flush {
+                top: flush.top && i == 0,
+                bottom: flush.bottom && i == last,
+                left: flush.left,
+                right: flush.right,
+            },
+            Direction::Horizontal => Flush {
+                top: flush.top,
+                bottom: flush.bottom,
+                left: flush.left && i == 0,
+                right: flush.right && i == last,
+            },
+        };
+        render_node(frame, chunk, child, hitboxes, pane, child_flush, limit);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{button, list, pty_pane, table, text, v_flex};
+    use crate::{button, div, h_flex, list, pty_pane, table, text, v_flex};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -557,5 +881,127 @@ mod tests {
         let buf = buffer_text(&term);
         assert!(buf.contains("no output yet"), "{buf}");
         assert!(buf.contains("focused"), "{buf}");
+    }
+
+    fn titled(title: &str, body: &str) -> UiNode {
+        div(vec![text(body)]).title(title)
+    }
+
+    #[test]
+    fn stacked_panes_share_border_with_tee_junctions() {
+        // Zellij-style connected frame: two panes stacked with
+        // gap 0 share ONE border row, tees at both ends, rounded
+        // outer corners — no ╰╯/╭╮ double row.
+        let tree = v_flex(vec![titled("top", "aaa"), titled("bottom", "bbb")]);
+        let mut term = Terminal::new(TestBackend::new(20, 8)).unwrap();
+        term.draw(|f| render(f, f.area(), &tree)).unwrap();
+        let buf = buffer_text(&term);
+        let lines: Vec<&str> = buf.lines().collect();
+        assert!(lines[0].starts_with("╭ top "), "{buf}");
+        assert!(lines[0].ends_with('╮'), "{buf}");
+        let shared: Vec<&&str> = lines.iter().filter(|l| l.contains("bottom")).collect();
+        assert_eq!(shared.len(), 1, "{buf}");
+        assert!(shared[0].starts_with("├ bottom "), "{buf}");
+        assert!(shared[0].ends_with('┤'), "{buf}");
+        assert!(!buf.contains('╰') || lines[7].starts_with('╰'), "{buf}");
+        assert_eq!(lines.iter().filter(|l| l.starts_with('╰')).count(), 1, "{buf}");
+        assert!(lines[7].ends_with('╯'), "{buf}");
+        assert!(buf.contains("aaa") && buf.contains("bbb"), "{buf}");
+    }
+
+    #[test]
+    fn side_by_side_panes_share_border_with_tee_junctions() {
+        let tree = h_flex(vec![titled("left", "aaa"), titled("right", "bbb")]);
+        let mut term = Terminal::new(TestBackend::new(30, 5)).unwrap();
+        term.draw(|f| render(f, f.area(), &tree)).unwrap();
+        let buf = buffer_text(&term);
+        let lines: Vec<&str> = buf.lines().collect();
+        assert!(lines[0].contains('┬'), "top tee: {buf}");
+        assert!(lines[4].contains('┴'), "bottom tee: {buf}");
+        // One shared vertical line, not ││.
+        assert!(!buf.contains("││"), "{buf}");
+        assert!(buf.contains("aaa") && buf.contains("bbb"), "{buf}");
+    }
+
+    #[test]
+    fn gap_keeps_separate_boxes_and_none_has_no_junctions() {
+        // gap > 0 is authored spacing: boxes stay separate.
+        let tree = v_flex(vec![titled("top", "aaa"), titled("bottom", "bbb")]).gap(1);
+        let mut term = Terminal::new(TestBackend::new(20, 9)).unwrap();
+        term.draw(|f| render(f, f.area(), &tree)).unwrap();
+        let buf = buffer_text(&term);
+        assert!(buf.contains('╰') && buf.contains('╭'), "{buf}");
+        assert!(!buf.contains('├') && !buf.contains('┤'), "{buf}");
+        // border_style none: no box glyphs at all, titles remain.
+        let pane = PaneStyle { border: BorderStyle::None, ..Default::default() };
+        let tree = v_flex(vec![titled("top", "aaa"), titled("bottom", "bbb")]);
+        let mut term = Terminal::new(TestBackend::new(20, 8)).unwrap();
+        term.draw(|f| render_styled(f, f.area(), &tree, &mut Vec::new(), &pane)).unwrap();
+        let buf = buffer_text(&term);
+        assert!(!buf.chars().any(|c| "╭╮╰╯│─├┤┬┴┼".contains(c)), "{buf}");
+        assert!(buf.contains("top") && buf.contains("bottom"), "{buf}");
+    }
+
+    #[test]
+    fn junction_families_follow_border_style() {
+        for (style, tee_l, tee_r, corner) in [
+            (BorderStyle::Plain, '├', '┤', '┌'),
+            (BorderStyle::Heavy, '┣', '┫', '┏'),
+            (BorderStyle::Double, '╠', '╣', '╔'),
+        ] {
+            let pane = PaneStyle { border: style, ..Default::default() };
+            let tree = v_flex(vec![titled("top", "aaa"), titled("bottom", "bbb")]);
+            let mut term = Terminal::new(TestBackend::new(20, 8)).unwrap();
+            term.draw(|f| render_styled(f, f.area(), &tree, &mut Vec::new(), &pane)).unwrap();
+            let buf = buffer_text(&term);
+            assert!(buf.contains(tee_l) && buf.contains(tee_r), "{style:?}: {buf}");
+            assert!(buf.lines().next().unwrap().starts_with(corner), "{style:?}: {buf}");
+        }
+    }
+
+    #[test]
+    fn panes_flush_to_frame_share_frame_borders() {
+        // Host frame + inner panes: inner pane borders coincide
+        // with the frame's left/right/bottom lines (├ ┤ ┴),
+        // instead of nesting a second box inside the first.
+        let pane = PaneStyle::default();
+        let tree = v_flex(vec![
+            text("header"),
+            titled("inner", "body"),
+        ]);
+        let mut term = Terminal::new(TestBackend::new(24, 8)).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            let block = pane.block("frame", true);
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            render_styled_in_frame(f, inner, area, &tree, &mut Vec::new(), &pane);
+        })
+        .unwrap();
+        let buf = buffer_text(&term);
+        let lines: Vec<&str> = buf.lines().collect();
+        assert!(lines[0].starts_with("╭ frame "), "{buf}");
+        assert!(lines.iter().any(|l| l.starts_with("├ inner ") && l.ends_with('┤')), "{buf}");
+        assert!(lines[7].starts_with('╰') && lines[7].ends_with('╯'), "{buf}");
+        assert!(!buf.contains("││"), "no double verticals: {buf}");
+        assert!(buf.contains("header") && buf.contains("body"), "{buf}");
+    }
+
+    #[test]
+    fn merge_junctions_leaves_parallel_lines_alone() {
+        let mut buffer = ratatui::buffer::Buffer::with_lines([
+            "││  ──",
+            "││     ",
+            "       ",
+            "╭─╮    ",
+            "│ │    ",
+        ]);
+        let area = buffer.area;
+        merge_border_junctions(&mut buffer, area);
+        let text: Vec<String> = (0..5)
+            .map(|y| (0..7).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        assert_eq!(text[0].trim_end(), "││  ──", "parallel lines untouched");
+        assert_eq!(text[3], "╭─╮    ", "rounded corners kept");
     }
 }

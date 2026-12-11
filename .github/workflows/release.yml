@@ -36,15 +36,17 @@ jobs:
             target: x86_64-unknown-linux-musl
             archive: tar.gz
             musl: true
-          # macOS runners build natively: macos-latest is arm64,
-          # macos-13 is the last Intel image. QuickJS (rquickjs)
-          # compiles C, so each target builds on its own OS.
+          # macOS: macos-latest is arm64. Intel x86_64 is
+          # cross-compiled on macos-latest (macos-13 Intel image
+          # is deprecated and queues indefinitely); clang
+          # -arch x86_64 handles the QuickJS C compile.
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
-          - os: macos-13
+          - os: macos-latest
             target: x86_64-apple-darwin
             archive: tar.gz
+            cross: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
@@ -80,7 +82,7 @@ jobs:
       - name: Test
         # musl test binaries would run on the same runner, but the
         # gnu leg already covers the suite; keep musl build-only.
-        if: ${{ !matrix.musl && !matrix.android }}
+        if: ${{ !matrix.musl && !matrix.android && !matrix.cross }}
         run: cargo test --workspace --target ${{ matrix.target }}
 
       - name: Set up NDK clang (Android/Termux)
@@ -105,6 +107,16 @@ jobs:
         if: matrix.android
         run: sudo apt-get update && sudo apt-get install -y libclang-dev
 
+      - name: Set up cross clang (Intel macOS on arm64 runner)
+        if: matrix.cross
+        shell: bash
+        run: |
+          echo "CC_x86_64_apple_darwin=clang -arch x86_64" >> "$GITHUB_ENV"
+          echo "CXX_x86_64_apple_darwin=clang++ -arch x86_64" >> "$GITHUB_ENV"
+          echo "AR_x86_64_apple_darwin=ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CFLAGS_x86_64_apple_darwin=-arch x86_64" >> "$GITHUB_ENV"
+
       - name: Build release
         shell: bash
         run: |
@@ -115,7 +127,7 @@ jobs:
           fi
 
       - name: Smoke test native binary
-        if: ${{ !matrix.android }}
+        if: ${{ !matrix.android && !matrix.cross }}
         shell: bash
         run: |
           set -euo pipefail

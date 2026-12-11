@@ -8,7 +8,10 @@
 //! plain-mode RPC; see hc.rs). Mouse: click mod buttons
 //! ("refresh" / "quit" actions); left-drag selects text over
 //! the rendered frame and copies it on release via OSC 52
-//! (Ctrl+C / y re-copy a selection, Esc clears it). Mod file
+//! (Ctrl+C / y re-copy a selection, Esc clears it). Dragging a
+//! pane separator resizes instead (sidebar width / main split,
+//! persisted to settings.json; [ ] and { } are the keyboard
+//! fallback). Mod file
 //! hot-reloads; mods read
 //! the current snapshot via the `herdr` global / "herdr" module.
 //! Async mods (render-function export + setTimeout/setInterval)
@@ -35,7 +38,7 @@ use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::layout::Margin;
-use ratatui::widgets::{Block, Borders, List, Paragraph};
+use ratatui::widgets::{List, Paragraph};
 use ratatui::{Frame, Terminal};
 use ratatui_shell::{HerdrData, HerdrEntry, Hitbox, ModWatcher, PaneStyle};
 use std::io::{Stdout, Write as _};
@@ -82,6 +85,10 @@ CONFIG:
   --padding <0|1|2> horizontal cells inside pane borders
                     (default 0, tight Zellij-style; 0 vertical,
                     0 outer margin); or "padding" in settings.json
+  --no-tab-bar      hide the Zellij-style top tab bar
+                    (or "show_tab_bar": false in settings.json)
+  --no-status-bar   hide the bottom mode/help status bar
+                    (or "show_status_bar": false in settings.json)
   --no-config       ignore config files
 
 DIAGNOSTICS:
@@ -101,7 +108,9 @@ Enter submits a line, Esc unfocus, r refresh, q/Esc quit when
 unfocused. Mouse click mod buttons; left-drag selects text
 and copies on release (OSC 52), Ctrl+C/y re-copy a selection,
 Esc clears it. Shift+drag uses your terminal's own selection
-where supported. Mod hot-reloads on save.
+where supported. Drag a pane separator to resize (sidebar /
+main split, saved to settings.json); [ ] and { } resize from
+the keyboard. Mod hot-reloads on save.
 
 EXAMPLES:
   herdr-rtui --demo
@@ -218,6 +227,8 @@ fn parse_args() -> Result<Option<Args>, String> {
                 a.overrides.socket =
                     Some(PathBuf::from(it.next().ok_or("--socket needs a path")?));
             }
+            "--no-tab-bar" => a.overrides.show_tab_bar = Some(false),
+            "--no-status-bar" => a.overrides.show_status_bar = Some(false),
             "--no-config" => a.overrides.no_config = true,
             other => return Err(format!("unknown argument: {other}\n\n{}", usage())),
         }
@@ -587,6 +598,220 @@ fn color(hex: &str) -> Color {
     Color::Reset
 }
 
+/// Live pane layout the user can resize with the mouse or
+/// `[` `]` / `{` `}`. Seeded from config; changes persist
+/// back to settings.json (see Config::persist_layout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LayoutState {
+    sidebar_width: u16,
+    /// Percent of main height for the mod pane; 100 = no
+    /// split, 20..=80 = mod over terminal-output pane.
+    main_split: u16,
+}
+
+impl LayoutState {
+    fn from_cfg(cfg: &config::Config) -> Self {
+        LayoutState { sidebar_width: cfg.sidebar_width, main_split: cfg.main_split }
+    }
+}
+
+/// Sidebar drag clamp: at least 16 cells, at most 60% of the
+/// frame width (tiny frames keep the 16-cell floor).
+fn clamp_sidebar_width(width: u16, frame_width: u16) -> u16 {
+    let max = ((frame_width as u32 * 60) / 100) as u16;
+    width.clamp(16, max.max(16))
+}
+
+/// Split drag clamp: the mod pane keeps 20..=80% of the main
+/// height while a split exists (100 = closed, keyboard only).
+fn clamp_main_split(pct: u16) -> u16 {
+    pct.clamp(20, 80)
+}
+
+/// `{` / `}` step: 5% at a time; `{` from closed opens at
+/// 80%, `}` past 80% closes the split (back to 100).
+fn step_main_split(current: u16, grow: bool) -> u16 {
+    if grow {
+        if current >= 80 { 100 } else { clamp_main_split(current + 5) }
+    } else if current >= 100 {
+        80
+    } else {
+        clamp_main_split(current.saturating_sub(5))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeKind {
+    Sidebar,
+    Split,
+}
+
+/// Pane rectangles for one frame, shared by draw() and the
+/// mouse hit-test so they can never disagree.
+#[derive(Debug, Clone, Copy)]
+struct Geometry {
+    tab_bar: ratatui::layout::Rect,
+    status_bar: ratatui::layout::Rect,
+    pane_area: ratatui::layout::Rect,
+    sidebar: ratatui::layout::Rect,
+    /// Mod pane (top of the main area when split).
+    main: ratatui::layout::Rect,
+    /// Terminal-output pane under the mod pane, when split.
+    output: Option<ratatui::layout::Rect>,
+}
+
+fn pane_geometry(
+    area: ratatui::layout::Rect,
+    cfg: &config::Config,
+    layout: &LayoutState,
+) -> Geometry {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(if cfg.show_tab_bar { 1 } else { 0 }),
+            Constraint::Min(1),
+            Constraint::Length(if cfg.show_status_bar { 1 } else { 0 }),
+        ])
+        .split(area);
+    let pane_area = rows[1];
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(if cfg.sidebar_visible {
+            [
+                Constraint::Length(clamp_sidebar_width(layout.sidebar_width, area.width)),
+                Constraint::Min(1),
+            ]
+        } else {
+            [Constraint::Length(0), Constraint::Min(1)]
+        })
+        .split(pane_area);
+    // Connected frame: the mod pane overlaps the sidebar's
+    // right border by one column, sharing that line.
+    let bordered = cfg.border_style.border_type().is_some();
+    let main_full = if bordered && cfg.sidebar_visible && cols[1].x > pane_area.x {
+        ratatui::layout::Rect { x: cols[1].x - 1, width: cols[1].width + 1, ..cols[1] }
+    } else {
+        cols[1]
+    };
+    let (main, output) = if layout.main_split < 100 && main_full.height >= 6 {
+        let top_h = ((main_full.height as u32 * clamp_main_split(layout.main_split) as u32)
+            / 100) as u16;
+        let top_h = top_h.clamp(3, main_full.height - 3);
+        let main = ratatui::layout::Rect { height: top_h, ..main_full };
+        // Output pane overlaps the mod pane's bottom border by
+        // one row when bordered, so they share that line too.
+        let overlap = if bordered { 1 } else { 0 };
+        let output = ratatui::layout::Rect {
+            y: main_full.y + top_h - overlap,
+            height: main_full.height - top_h + overlap,
+            ..main_full
+        };
+        (main, Some(output))
+    } else {
+        (main_full, None)
+    };
+    Geometry {
+        tab_bar: rows[0],
+        status_bar: rows[2],
+        pane_area,
+        sidebar: cols[0],
+        main,
+        output,
+    }
+}
+
+/// Which separator (if any) is under (x, y)? One cell of
+/// tolerance either side of the shared border line, so the
+/// border is easy to grab; presses elsewhere keep their old
+/// meaning (click / text select).
+fn resize_hit(geo: &Geometry, cfg: &config::Config, x: u16, y: u16) -> Option<ResizeKind> {
+    let near = |a: u16, b: u16| a.abs_diff(b) <= 1;
+    if let Some(output) = geo.output {
+        if near(y, output.y) && x >= geo.main.x && x < geo.main.x + geo.main.width {
+            return Some(ResizeKind::Split);
+        }
+    }
+    if cfg.sidebar_visible && geo.sidebar.width > 0 {
+        let sep = geo.sidebar.x + geo.sidebar.width - 1;
+        if near(x, sep) && y >= geo.pane_area.y && y < geo.pane_area.y + geo.pane_area.height {
+            return Some(ResizeKind::Sidebar);
+        }
+    }
+    None
+}
+
+/// Apply a resize drag position to the layout (live).
+fn apply_resize_drag(
+    layout: &mut LayoutState,
+    kind: ResizeKind,
+    geo: &Geometry,
+    frame: ratatui::layout::Rect,
+    x: u16,
+    y: u16,
+) {
+    match kind {
+        ResizeKind::Sidebar => {
+            layout.sidebar_width =
+                clamp_sidebar_width(x.saturating_sub(geo.pane_area.x) + 1, frame.width);
+        }
+        ResizeKind::Split => {
+            let total = geo.main.height + geo.output.map(|o| o.height).unwrap_or(0);
+            let total = total.saturating_sub(1).max(1); // shared border row
+            let top = y.saturating_sub(geo.main.y) + 1;
+            layout.main_split =
+                clamp_main_split(((top as u32 * 100) / total as u32) as u16);
+        }
+    }
+}
+
+/// Zellij-style top tab bar: brand, rounded active tab
+/// (`╭ main ╮`, accent-filled), dim inactive tabs, live/demo
+/// marker at the right. Tabs are chrome labels for the one
+/// surface rtui has today (sidebar + mod panel), not yet
+/// switchable workspaces — the guide says so.
+fn draw_tab_bar(f: &mut Frame, area: ratatui::layout::Rect, snap: &hc::Snapshot, cfg: &config::Config) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let chrome = color(&cfg.palette.chrome);
+    let accent = color(&cfg.palette.accent);
+    let dim = Style::default().fg(color(&cfg.palette.dim)).bg(chrome);
+    let mut spans = vec![
+        Span::styled(
+            " herdr-rtui  ",
+            Style::default().fg(accent).bg(chrome).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("╭", Style::default().fg(accent).bg(chrome)),
+        Span::styled(
+            " main ",
+            Style::default()
+                .fg(color(&cfg.palette.background))
+                .bg(accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("╮", Style::default().fg(accent).bg(chrome)),
+    ];
+    for tab in ["terminals", "mods", "layouts"] {
+        spans.push(Span::styled(format!("  {tab} "), dim));
+    }
+    let right = if snap.live { "● hc live " } else { "○ demo " };
+    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    let pad = (area.width as usize).saturating_sub(used + right.chars().count());
+    spans.push(Span::styled(" ".repeat(pad), Style::default().bg(chrome)));
+    spans.push(Span::styled(
+        right,
+        if snap.live {
+            Style::default().fg(accent).bg(chrome).add_modifier(Modifier::BOLD)
+        } else {
+            dim
+        },
+    ));
+    f.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(chrome)),
+        area,
+    );
+}
+
 fn draw(
     f: &mut Frame,
     snap: &hc::Snapshot,
@@ -597,20 +822,22 @@ fn draw(
     events_label: &str,
     cfg: &config::Config,
     selection: Option<&Selection>,
+    layout: &LayoutState,
 ) {
     hitboxes.clear();
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
-        .split(f.area());
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(if cfg.sidebar_visible {
-            [Constraint::Length(cfg.sidebar_width), Constraint::Min(1)]
-        } else {
-            [Constraint::Length(0), Constraint::Min(1)]
-        })
-        .split(rows[0]);
+    // Zellij-style chrome: tab bar (top), connected pane frame
+    // (middle), mode/help status bar (bottom). Each bar is
+    // user-configurable (show_tab_bar / show_status_bar).
+    // Rectangles come from pane_geometry, shared with the
+    // mouse-resize hit-test.
+    let geo = pane_geometry(f.area(), cfg, layout);
+    if cfg.show_tab_bar {
+        draw_tab_bar(f, geo.tab_bar, snap, cfg);
+    }
+    let pane_area = geo.pane_area;
+    let cols = [geo.sidebar, geo.main];
+    let bordered = cfg.border_style.border_type().is_some();
+    let mod_area = geo.main;
 
     let mut items: Vec<Line> = snap
         .terminals
@@ -663,61 +890,131 @@ fn draw(
         .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.chrome)));
     f.render_widget(sidebar, sidebar_inner);
 
-    // Tight, Zellij-like: the mod pane has no side/bottom
-    // border of its own (the sidebar's right border is the
-    // single separator, inner mod panes sit flush to the
-    // edges); only a top border carries the title + focus
-    // accent. No outer margin, no double borders.
-    let main_block = Block::default()
-        .borders(if cfg.border_style.border_type().is_some() {
-            Borders::TOP
-        } else {
-            Borders::NONE
-        })
-        .border_type(cfg.border_style.border_type().unwrap_or(ratatui::widgets::BorderType::Plain))
-        .border_style(pane.border_style(app.focused))
-        .title_style(pane.border_style(app.focused))
-        .title(format!(" mod: {} ", watcher.path.display()))
+    // The mod pane is a full frame sharing the sidebar border;
+    // bordered mod panes flush to its edges share its lines too
+    // (render_styled_in_frame), so the whole surface is one
+    // connected frame with tee junctions, no double borders and
+    // no wasted margin. Host padding > 0 is deliberate air and
+    // breaks the flush connection on the padded sides.
+    let main_block = pane
+        .block(&format!("mod: {}", watcher.path.display()), app.focused)
         .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.background)));
-    let inner = main_block.inner(cols[1]).inner(Margin {
-        horizontal: cfg.padding.min(2),
-        vertical: 0,
-    });
-    f.render_widget(main_block, cols[1]);
-    ratatui_shell::render_styled(f, inner, &watcher.node, hitboxes, &pane);
+    let inner = main_block.inner(mod_area);
+    f.render_widget(main_block, mod_area);
+    if bordered && cfg.padding == 0 {
+        ratatui_shell::render_styled_in_frame(f, inner, mod_area, &watcher.node, hitboxes, &pane);
+    } else {
+        let inner = inner.inner(Margin {
+            horizontal: cfg.padding.min(2),
+            vertical: 0,
+        });
+        ratatui_shell::render_styled(f, inner, &watcher.node, hitboxes, &pane);
+    }
+    // Split main area: terminal-output pane under the mod
+    // pane, sharing its bottom border line. Drag that line
+    // (or `{` / `}`) to resize; `}` past 80% closes it.
+    if let Some(output_area) = geo.output {
+        let term = snap.terminals.get(app.selected);
+        let title = match term {
+            Some(t) => format!("output: {}", t.label),
+            None => "output".to_string(),
+        };
+        let block = pane
+            .block(&title, false)
+            .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.background)));
+        let inner = block.inner(output_area);
+        f.render_widget(block, output_area);
+        let lines: Vec<Line> = term
+            .map(|t| {
+                let keep = inner.height as usize;
+                let start = t.output.len().saturating_sub(keep);
+                t.output[start..].iter().map(|l| Line::from(l.clone())).collect()
+            })
+            .unwrap_or_default();
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+    // Sidebar/mod shared column (and any other touching
+    // borders) become proper ┬/┴/├/┤ junctions.
+    ratatui_shell::merge_border_junctions(f.buffer_mut(), pane_area);
 
-    let keys = if app.focused {
-        format!("input> {}_ | Enter send, Esc unfocus", app.input)
-    } else {
-        "j/k select, Enter focus pane, q quit, r refresh, click buttons, drag copy".to_string()
-    };
-    let timers = if watcher.timer_count() > 0 {
-        format!(" | timers: {}", watcher.timer_count())
-    } else {
-        String::new()
-    };
-    let status = format!(
-        "{} | {} | mod reloads: {}{}{}{} | {}",
-        snap.source,
-        events_label,
-        watcher.reloads,
-        timers,
-        last_action.map(|a| format!(" | action: {a}")).unwrap_or_default(),
-        watcher
-            .last_error
-            .as_ref()
-            .map(|e| format!(" | mod error: {e}"))
-            .unwrap_or_default(),
-        keys
-    );
-    f.render_widget(
-        Paragraph::new(status).style(
-            Style::default()
-                .fg(color(&cfg.palette.background))
-                .bg(color(&cfg.palette.accent)),
-        ),
-        rows[1],
-    );
+    if cfg.show_status_bar {
+        // Bottom status/help bar, Zellij-style: mode pill first
+        // (NORMAL / PANE), then key hints and terminal count,
+        // then source/events/reloads/action/error detail.
+        let chrome = color(&cfg.palette.chrome);
+        let (mode, hints) = if app.focused {
+            let input: String = {
+                let chars: Vec<char> = app.input.chars().collect();
+                if chars.len() > 24 {
+                    format!("…{}", chars[chars.len() - 24..].iter().collect::<String>())
+                } else {
+                    app.input.clone()
+                }
+            };
+            (
+                "PANE ",
+                format!(" input> {input}_ · Enter send · Esc unfocus "),
+            )
+        } else {
+            (
+                "NORMAL ",
+                " j/k select · Enter focus · Esc · q quit ".to_string(),
+            )
+        };
+        let timers = if watcher.timer_count() > 0 {
+            format!(" · timers {}", watcher.timer_count())
+        } else {
+            String::new()
+        };
+        let source = if snap.live {
+            snap.source.as_str()
+        } else {
+            "demo data"
+        };
+        let detail = format!(
+            "│ {}{}{} · reloads {} · {}{}",
+            last_action.map(|a| format!("{a} · ")).unwrap_or_default(),
+            watcher
+                .last_error
+                .as_ref()
+                .map(|e| format!("mod error: {e} · "))
+                .unwrap_or_default(),
+            events_label,
+            watcher.reloads,
+            source,
+            timers,
+        );
+        let count = format!(
+            "│ {} terminal{} ",
+            snap.terminals.len(),
+            if snap.terminals.len() == 1 { "" } else { "s" }
+        );
+        let line = Line::from(vec![
+            Span::styled(
+                mode,
+                Style::default()
+                    .fg(color(&cfg.palette.background))
+                    .bg(color(&cfg.palette.accent))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                hints,
+                Style::default().fg(color(&cfg.palette.foreground)).bg(chrome),
+            ),
+            Span::styled(
+                count,
+                Style::default().fg(color(&cfg.palette.foreground)).bg(chrome),
+            ),
+            Span::styled(
+                detail,
+                Style::default().fg(color(&cfg.palette.dim)).bg(chrome),
+            ),
+        ]);
+        f.render_widget(
+            Paragraph::new(line).style(Style::default().bg(chrome)),
+            geo.status_bar,
+        );
+    }
     if let Some(sel) = selection.filter(|s| s.is_drag()) {
         highlight_selection(f.buffer_mut(), sel);
     }
@@ -735,7 +1032,7 @@ fn snapshot(args: &Args) -> Result<(), String> {
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
     let mut hitboxes = Vec::new();
     terminal
-        .draw(|f| draw(f, &snap, &watcher, &mut hitboxes, None, &app, events_label(&snap, None), &args.cfg, None))
+        .draw(|f| draw(f, &snap, &watcher, &mut hitboxes, None, &app, events_label(&snap, None), &args.cfg, None, &LayoutState::from_cfg(&args.cfg)))
         .map_err(|e| e.to_string())?;
     let buffer = terminal.backend().buffer().clone();
     for y in 0..buffer.area.height {
@@ -805,6 +1102,10 @@ fn run_tui(mut args: Args) -> Result<(), String> {
     let mut prefix_pending = false;
     // Mouse text selection (drag to select, copy on release).
     let mut selection: Option<Selection> = None;
+    // Mouse/keyboard pane resize (issue #22): live layout,
+    // seeded from config, persisted on release / keypress.
+    let mut layout = LayoutState::from_cfg(&args.cfg);
+    let mut resize_drag: Option<ResizeKind> = None;
     // Last rendered frame, captured in the draw closure, for
     // selection text extraction (see copy_selection).
     let mut last_frame: Option<ratatui::buffer::Buffer> = None;
@@ -876,6 +1177,16 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                 }
             }};
         }
+        // Persist a finished resize; status says where it
+        // landed, or that it is session-only and why.
+        macro_rules! persist_layout {
+            ($what:expr) => {{
+                last_action = Some(match args.cfg.persist_layout(layout.sidebar_width, layout.main_split) {
+                    Ok(path) => format!("{} (saved to {})", $what, path.display()),
+                    Err(e) => format!("{} (session only: {e})", $what),
+                });
+            }};
+        }
         ensure_feed!();
         loop {
             watcher.poll();
@@ -920,6 +1231,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                         events_label(&snap, feed_state.as_deref()),
                         &args.cfg,
                         selection.as_ref(),
+                        &layout,
                     );
                     last_frame = Some(f.buffer_mut().clone());
                 })
@@ -1072,7 +1384,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         keys.sort();
                                         keys.dedup();
                                         last_action = Some(format!(
-                                            "keys: q quit, r refresh, j/k select, Enter focus{}",
+                                            "keys: q quit, r refresh, j/k select, Enter focus, [ ] sidebar, {{ }} split{}",
                                             if keys.is_empty() {
                                                 String::new()
                                             } else {
@@ -1168,6 +1480,31 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         watcher.set_data(herdr_data(&snap, &app, &args.cfg));
                                     }
                                 }
+                                // Keyboard resize fallback:
+                                // [ ] sidebar, { } main split.
+                                KeyCode::Char('[') | KeyCode::Char(']') => {
+                                    let frame_w = last_frame
+                                        .as_ref()
+                                        .map(|b| b.area.width)
+                                        .unwrap_or(100);
+                                    let delta: i32 = if key.code == KeyCode::Char(']') { 2 } else { -2 };
+                                    layout.sidebar_width = clamp_sidebar_width(
+                                        (layout.sidebar_width as i32 + delta).max(0) as u16,
+                                        frame_w,
+                                    );
+                                    persist_layout!(format!("sidebar {}", layout.sidebar_width));
+                                }
+                                KeyCode::Char('{') | KeyCode::Char('}') => {
+                                    layout.main_split = step_main_split(
+                                        layout.main_split,
+                                        key.code == KeyCode::Char('}'),
+                                    );
+                                    persist_layout!(if layout.main_split >= 100 {
+                                        "split closed".to_string()
+                                    } else {
+                                        format!("split {}%", layout.main_split)
+                                    });
+                                }
                                 _ => {}
                             }
                         }
@@ -1178,18 +1515,63 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                         // release, so a drag starting on a
                         // button never triggers it.
                         MouseEventKind::Down(MouseButton::Left) => {
-                            selection = Some(Selection {
-                                anchor: (mouse.column, mouse.row),
-                                head: (mouse.column, mouse.row),
-                            });
+                            // Separator grab wins over click /
+                            // text-select: drag-resize instead.
+                            let frame = last_frame
+                                .as_ref()
+                                .map(|b| b.area)
+                                .unwrap_or(ratatui::layout::Rect::new(0, 0, 100, 30));
+                            let geo = pane_geometry(frame, &args.cfg, &layout);
+                            match resize_hit(&geo, &args.cfg, mouse.column, mouse.row) {
+                                Some(kind) => {
+                                    resize_drag = Some(kind);
+                                    selection = None;
+                                }
+                                None => {
+                                    selection = Some(Selection {
+                                        anchor: (mouse.column, mouse.row),
+                                        head: (mouse.column, mouse.row),
+                                    });
+                                }
+                            }
                         }
                         MouseEventKind::Drag(MouseButton::Left) => {
-                            if let Some(sel) = &mut selection {
+                            if let Some(kind) = resize_drag {
+                                let frame = last_frame
+                                    .as_ref()
+                                    .map(|b| b.area)
+                                    .unwrap_or(ratatui::layout::Rect::new(0, 0, 100, 30));
+                                let geo = pane_geometry(frame, &args.cfg, &layout);
+                                apply_resize_drag(
+                                    &mut layout, kind, &geo, frame,
+                                    mouse.column, mouse.row,
+                                );
+                                last_action = Some(match kind {
+                                    ResizeKind::Sidebar => {
+                                        format!("sidebar {} — release to save", layout.sidebar_width)
+                                    }
+                                    ResizeKind::Split => {
+                                        format!("split {}% — release to save", layout.main_split)
+                                    }
+                                });
+                            } else if let Some(sel) = &mut selection {
                                 sel.head = (mouse.column, mouse.row);
                             }
                         }
                         MouseEventKind::Up(MouseButton::Left) => {
-                            if let Some(mut sel) = selection {
+                            if let Some(kind) = resize_drag.take() {
+                                // Release ends the resize and
+                                // persists it; never a click,
+                                // never a text selection.
+                                persist_layout!(match kind {
+                                    ResizeKind::Sidebar => {
+                                        format!("sidebar {}", layout.sidebar_width)
+                                    }
+                                    ResizeKind::Split => {
+                                        format!("split {}%", layout.main_split)
+                                    }
+                                });
+                            } else if let Some(mut sel) = selection {
                                 sel.head = (mouse.column, mouse.row);
                                 if sel.is_drag() {
                                     // Keep the highlight; copy now.
@@ -1231,6 +1613,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                     Event::Resize(_, _) => {
                         // Coordinates no longer match the frame.
                         selection = None;
+                        resize_drag = None;
                     }
                     _ => {}
                 }
@@ -1354,7 +1737,11 @@ mod tests {
         assert!(md.starts_with("# Changelog"));
                 assert!(md.contains(&format!("## {VERSION}")));
         let entries = ratatui_shell::changelog::entries();
-        assert_eq!(entries[0].version, VERSION);
+        // Unreleased may precede the current release entry.
+        assert!(
+            entries[0].version == VERSION || entries[0].version == "Unreleased",
+            "{entries:?}"
+        );
         assert!(entries.iter().any(|e| e.current && e.version == VERSION));
     }
 
@@ -1449,6 +1836,82 @@ mod tests {
     }
 
     #[test]
+    fn zellij_chrome_tab_status_and_connected_frame() {
+        // Issue #21: tab bar on top, NORMAL status/help bar at
+        // the bottom, sidebar+mod+inner panes one connected
+        // frame with tee junctions and no double borders.
+        let snap = hc::demo_snapshot("demo data (--demo)");
+        // JSON-tree mod so this also runs in no-QuickJS builds:
+        // header text, then two bordered panes stacked gap-0.
+        let mod_path = std::env::temp_dir().join(format!(
+            "herdr-rtui-zellij-chrome-test-{}.js",
+            std::process::id()
+        ));
+        std::fs::write(
+            &mod_path,
+            r#"export default {"type":"v_flex","children":[
+              {"type":"text","text":"header"},
+              {"type":"div","title":" inner ","children":[{"type":"text","text":"body"}]},
+              {"type":"list","title":" next ","items":["test"]}
+            ]};"#,
+        )
+        .unwrap();
+        let watcher = ModWatcher::new_with(mod_path, HerdrData::default()).unwrap();
+        let draw_text = |cfg: &config::Config, app: &App| -> String {
+            let mut term =
+                Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            let mut hitboxes = Vec::new();
+            term.draw(|f| {
+                draw(f, &snap, &watcher, &mut hitboxes, None, app, "events: demo", cfg, None, &LayoutState::from_cfg(cfg))
+            })
+            .unwrap();
+            let buf = term.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let cfg = config::Config::default();
+        let text = draw_text(&cfg, &App::default());
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].contains("╭ main ╮"), "tab bar: {}", lines[0]);
+        assert!(lines[0].contains("terminals") && lines[0].contains("mods"), "{}", lines[0]);
+        assert!(lines[1].contains('┬'), "sidebar/mod top junction: {}", lines[1]);
+        assert!(lines[28].contains('┴'), "bottom junction: {}", lines[28]);
+        assert!(text.contains('├') && text.contains('┤'), "inner pane tees:\n{text}");
+        assert!(!text.contains("││"), "no double verticals:\n{text}");
+        assert!(lines[29].starts_with("NORMAL"), "status bar: {}", lines[29]);
+        assert!(lines[29].contains("j/k select"), "{}", lines[29]);
+        assert!(lines[29].contains("3 terminals"), "{}", lines[29]);
+        // Focused: mode pill flips to PANE with input hints.
+        let app = App { selected: 0, focused: true, input: "ls".into() };
+        let text = draw_text(&cfg, &app);
+        assert!(text.lines().last().unwrap().starts_with("PANE"), "{text}");
+        assert!(text.contains("input> ls_"), "{text}");
+        // Bars off: frame fills the height, no chrome rows.
+        let cfg = config::Config {
+            show_tab_bar: false,
+            show_status_bar: false,
+            ..config::Config::default()
+        };
+        let text = draw_text(&cfg, &App::default());
+        assert!(!text.contains("╭ main ╮") && !text.contains("NORMAL"), "{text}");
+        assert!(text.lines().next().unwrap().starts_with('╭'), "{text}");
+        // Borderless still draws chrome + titles, no pane glyphs.
+        let cfg = config::Config {
+            border_style: ratatui_shell::BorderStyle::None,
+            ..config::Config::default()
+        };
+        let text = draw_text(&cfg, &App::default());
+        assert!(text.contains("NORMAL") && text.contains("terminals (DEMO)"), "{text}");
+        assert!(!text.contains('┬') && !text.contains('├'), "{text}");
+    }
+
+    #[test]
     fn herdr_data_carries_selection_and_output() {
         let snap = hc::demo_snapshot("test");
         let mut app = App::default();
@@ -1460,6 +1923,71 @@ mod tests {
         assert_eq!(data.terminals[0].address, "t1");
         assert!(!data.terminals[0].output.is_empty());
     }
+    #[test]
+    fn resize_hit_test_and_clamps() {
+        let cfg = config::Config::default();
+        let frame = ratatui::layout::Rect::new(0, 0, 100, 30);
+        let layout = LayoutState { sidebar_width: 28, main_split: 100 };
+        let geo = pane_geometry(frame, &cfg, &layout);
+        // Shared sidebar/mod border is column 27; +-1 grabs it.
+        for x in [26, 27, 28] {
+            assert_eq!(resize_hit(&geo, &cfg, x, 10), Some(ResizeKind::Sidebar), "x={x}");
+        }
+        assert_eq!(resize_hit(&geo, &cfg, 25, 10), None, "outside tolerance: select/click");
+        assert_eq!(resize_hit(&geo, &cfg, 60, 10), None);
+        assert_eq!(resize_hit(&geo, &cfg, 27, 0), None, "tab bar row is not a separator");
+        assert_eq!(resize_hit(&geo, &cfg, 27, 29), None, "status bar row neither");
+        // Sidebar clamp: floor 16, cap 60% of frame.
+        assert_eq!(clamp_sidebar_width(4, 100), 16);
+        assert_eq!(clamp_sidebar_width(34, 100), 34);
+        assert_eq!(clamp_sidebar_width(90, 100), 60);
+        assert_eq!(clamp_sidebar_width(90, 40), 24);
+        assert_eq!(clamp_sidebar_width(90, 20), 16, "tiny frame keeps floor");
+        // Dragging the separator moves the width live, clamped.
+        let mut layout = layout;
+        apply_resize_drag(&mut layout, ResizeKind::Sidebar, &geo, frame, 39, 10);
+        assert_eq!(layout.sidebar_width, 40);
+        apply_resize_drag(&mut layout, ResizeKind::Sidebar, &geo, frame, 99, 10);
+        assert_eq!(layout.sidebar_width, 60);
+        apply_resize_drag(&mut layout, ResizeKind::Sidebar, &geo, frame, 0, 10);
+        assert_eq!(layout.sidebar_width, 16);
+    }
+
+    #[test]
+    fn split_geometry_hit_and_ratio() {
+        let cfg = config::Config::default();
+        let frame = ratatui::layout::Rect::new(0, 0, 100, 30);
+        // Closed split: no output pane, no horizontal separator.
+        let layout = LayoutState { sidebar_width: 28, main_split: 100 };
+        assert!(pane_geometry(frame, &cfg, &layout).output.is_none());
+        // 50% split of the 28-row pane area: separator at row 15.
+        let layout = LayoutState { sidebar_width: 28, main_split: 50 };
+        let geo = pane_geometry(frame, &cfg, &layout);
+        let output = geo.output.expect("split output pane");
+        assert_eq!(geo.main.height + output.height - 1, geo.pane_area.height, "shared border row");
+        for y in [output.y - 1, output.y, output.y + 1] {
+            assert_eq!(resize_hit(&geo, &cfg, 60, y), Some(ResizeKind::Split), "y={y}");
+        }
+        assert_eq!(resize_hit(&geo, &cfg, 60, output.y + 3), None);
+        assert_eq!(resize_hit(&geo, &cfg, 10, output.y), None, "over sidebar: not the split");
+        // Drag ratio follows the pointer, clamped 20..=80.
+        let mut layout = layout;
+        apply_resize_drag(&mut layout, ResizeKind::Split, &geo, frame, 60, geo.main.y + 6);
+        assert_eq!(layout.main_split, 25);
+        apply_resize_drag(&mut layout, ResizeKind::Split, &geo, frame, 60, 28);
+        assert_eq!(layout.main_split, 80);
+        apply_resize_drag(&mut layout, ResizeKind::Split, &geo, frame, 60, geo.main.y);
+        assert_eq!(layout.main_split, 20);
+        // Keyboard stepping opens/closes.
+        assert_eq!(step_main_split(100, false), 80);
+        assert_eq!(step_main_split(80, false), 75);
+        assert_eq!(step_main_split(22, false), 20);
+        assert_eq!(step_main_split(75, true), 80);
+        assert_eq!(step_main_split(80, true), 100);
+        assert_eq!(clamp_main_split(5), 20);
+        assert_eq!(clamp_main_split(95), 80);
+    }
+
 }
 
 fn main() {
@@ -1482,4 +2010,5 @@ fn main() {
         eprintln!("herdr-rtui: {e}");
         std::process::exit(1);
     }
+
 }

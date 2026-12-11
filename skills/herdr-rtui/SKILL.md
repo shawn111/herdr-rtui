@@ -26,7 +26,8 @@ description: Run, configure, diagnose, and write mods for herdr-rtui, the Ratatu
   mods/config/converter work. macOS: same Unix socket as Linux.
 - Termux (Android arm64): Unix, same socket/config layout;
   `scripts/install-termux.sh` builds natively (pkg rust+clang);
-  prebuilt `aarch64-linux-android` archive from the next release.
+  prebuilt `aarch64-linux-android` archive from v0.2.0 is the
+  no-QuickJS (JSON-mod) build; native build for full JS mods.
 - Verified against upstream `hc` 0.1.23 (v0.1.0).
 
 ## Commands
@@ -43,7 +44,9 @@ convert-mod <input.js> [-o out.js] [--report file] [--json]
 ```
 
 Config flags: `--config <file>`, `--app-home <path>`, `--theme <name>`,
-`--session <name>`, `--socket <path>`, `--no-config`.
+`--session <name>`, `--socket <path>`, `--border-style <s>`,
+`--padding <0|1|2>`, `--no-tab-bar`, `--no-status-bar`, `--no-config`.
+Current release: v0.2.0 (`herdr-rtui --version`).
 Exit codes: herdr-rtui `0` ok, `1` runtime/mod error, `2` bad argument.
 convert-mod `0` nothing unsupported, `2` unsupported findings, `1` error.
 `--check`/`--snapshot` terminate promptly; timers are never waited on.
@@ -85,11 +88,15 @@ Applied settings keys: `theme`, `appearance`, `colors`, `layout`,
 borders, CLI `--padding`), `border_style` (`rounded` default|`plain`|`heavy`|`double`|`none`,
 Zellij-style pane borders; CLI `--border-style`; invalid values
 reported in `--check`, fall back to rounded; colors via
-`colors.border` / `colors.border_focus`, focus defaults to accent).
+`colors.border` / `colors.border_focus`, focus defaults to accent),
+`show_tab_bar` / `show_status_bar` (Zellij-style top tab bar /
+bottom mode-help bar, default true; CLI `--no-tab-bar` /
+`--no-status-bar`). Adjacent panes share border lines with tee
+junctions (`├┤┬┴┼`) when gap/padding are 0.
 Config style follows herdr-app: snake_case settings keys, colors
 token map, scoped keys.json, themes/layouts/mods dirs; `layout`,
 `mod`, `session`, `socket`, `sidebar_width`, `prefix`, `hotkeys`,
-`border_style`, `padding` are rtui extensions in the same format.
+`border_style`, `padding`, `show_tab_bar`, `show_status_bar` are rtui extensions in the same format.
 Recognized herdr-app keys with no cell equivalent (font, sounds, zoom,
 telemetry, …) and unknown keys are reported by `--check`, not applied
 and not silently dropped. Malformed config never crashes; that layer
@@ -138,7 +145,7 @@ export default v_flex([text(source()), table([["terminal","detail"],
   64 KiB read/diff caps. Compat `readTextFile(path)` resolves
   through the same guard; `watchFolder` unsupported. Viewer:
   `mods/files-diff/mod.js` (click select, `prefix+d` toggle).
-- Examples: `mods/README.md` indexes 22 runnable mods. Verify any mod
+- Examples: `mods/README.md` indexes 23 runnable mods. Verify any mod
   with `herdr-rtui --check --demo --no-config --mod <path>`.
 
 ## herdr-app compat + convert-mod

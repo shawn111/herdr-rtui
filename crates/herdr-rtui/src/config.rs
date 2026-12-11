@@ -42,7 +42,8 @@
 //! `~/.config/herdr-rtui`) > herdr-app home > built-in defaults.
 //! The rtui home uses the same file names/format, plus rtui-only
 //! settings keys (`mod`, `layout`, `session`, `socket`,
-//! `sidebar_width`, `border_style`, `padding`, `hotkeys` enable/disable/remap). Unknown keys
+//! `sidebar_width`, `border_style`, `padding`, `show_tab_bar`,
+//! `show_status_bar`, `hotkeys` enable/disable/remap). Unknown keys
 //! are ignored and reported, never fatal; malformed files are
 //! reported and that layer falls back to defaults.
 
@@ -338,12 +339,26 @@ pub struct Config {
     pub palette: Palette,
     pub sidebar_width: u16,
     pub sidebar_visible: bool,
+    /// Main-area split (rtui extension): percent of the main
+    /// pane height given to the mod pane; 100 (default) = no
+    /// split, 20..=80 = mod pane over a terminal-output pane.
+    /// Drag the separator or use `{` / `}` to change it.
+    pub main_split: u16,
+    /// Where mouse/keyboard resize persists `sidebar_width` /
+    /// `main_split`: the `--config` file if given, else the
+    /// rtui-home settings.json. None under `--no-config`
+    /// (resize is session-only then).
+    pub persist_path: Option<PathBuf>,
     /// Pane border line style (Zellij-inspired; default rounded).
     pub border_style: BorderStyle,
     /// Horizontal pane padding in cells, 0..=2 (rtui
     /// extension). Default 0: tight, Zellij-like, no outer
     /// margin and no vertical padding.
     pub padding: u16,
+    /// Zellij-style top tab bar (rtui extension). Default true.
+    pub show_tab_bar: bool,
+    /// Bottom mode/help status bar (rtui extension). Default true.
+    pub show_status_bar: bool,
     /// Default mod path from config/discovery, if any.
     pub default_mod: Option<PathBuf>,
     pub session: Option<String>,
@@ -368,8 +383,12 @@ impl Default for Config {
             palette: Palette::default(),
             sidebar_width: 28,
             sidebar_visible: true,
+            main_split: 100,
+            persist_path: None,
             border_style: BorderStyle::Rounded,
             padding: 0,
+            show_tab_bar: true,
+            show_status_bar: true,
             default_mod: None,
             session: None,
             socket: None,
@@ -392,6 +411,8 @@ pub struct Overrides {
     pub theme: Option<String>,
     pub border_style: Option<String>,
     pub padding: Option<String>,
+    pub show_tab_bar: Option<bool>,
+    pub show_status_bar: Option<bool>,
     pub session: Option<String>,
     pub socket: Option<PathBuf>,
     pub no_config: bool,
@@ -463,6 +484,7 @@ fn rtui_home_from(over: &Overrides, get: &dyn Fn(&str) -> Option<String>) -> Pat
 const APPLIED_KEYS: &[&str] = &[
     "theme", "appearance", "colors", "layout", "mod", "session", "socket",
     "sidebar_width", "hotkeys", "prefix", "border_style", "padding",
+    "show_tab_bar", "show_status_bar", "main_split",
 ];
 const RECOGNIZED_KEYS: &[&str] = &[
     "zoom", "sounds", "core", "wsl", "font", "font_size", "font_weight",
@@ -553,6 +575,7 @@ impl Config {
         };
         if over.no_config {
             cfg.report.sources.push("(--no-config)".into());
+            cfg.persist_path = None;
             cfg.apply_cli(over);
             return cfg;
         }
@@ -576,6 +599,11 @@ impl Config {
                 None => {}
             }
         }
+        cfg.persist_path = Some(
+            over.config_file
+                .clone()
+                .unwrap_or_else(|| cfg.rtui_home.join("settings.json")),
+        );
         cfg.apply_settings(&settings);
         // keys.json: same layering, merged per section+chord.
         let mut keys = Map::new();
@@ -626,6 +654,12 @@ impl Config {
         if let Some(p) = &over.padding {
             self.set_padding(p, "cli");
         }
+        if let Some(b) = over.show_tab_bar {
+            self.set_show_bar("show_tab_bar", b, "cli");
+        }
+        if let Some(b) = over.show_status_bar {
+            self.set_show_bar("show_status_bar", b, "cli");
+        }
         if let Some(s) = &over.session {
             self.session = Some(s.clone());
         }
@@ -671,6 +705,17 @@ impl Config {
                 ));
             }
         }
+    }
+
+    /// `show_tab_bar` / `show_status_bar`: Zellij-style chrome
+    /// toggles, default true. Non-boolean values are reported
+    /// in apply_settings and fall back to true, never fatal.
+    fn set_show_bar(&mut self, key: &str, value: bool, source: &str) {
+        match key {
+            "show_tab_bar" => self.show_tab_bar = value,
+            _ => self.show_status_bar = value,
+        }
+        self.report.applied.push(format!("{key}={value} ({source})"));
     }
 
     fn set_theme(&mut self, name: &str, appearance: Option<&str>) {
@@ -823,8 +868,34 @@ impl Config {
                 }
             }
         }
+        for key in ["show_tab_bar", "show_status_bar"] {
+            if let Some(v) = settings.get(key) {
+                match v.as_bool() {
+                    Some(b) => self.set_show_bar(key, b, "settings"),
+                    None => {
+                        self.set_show_bar(key, true, "settings");
+                        self.report
+                            .errors
+                            .push(format!("{key} must be a boolean (true|false); falling back to true"));
+                    }
+                }
+            }
+        }
         if let Some(w) = settings.get("sidebar_width").and_then(|v| v.as_u64()) {
             self.sidebar_width = (w as u16).clamp(12, 60);
+        }
+        if let Some(v) = settings.get("main_split") {
+            match v.as_u64() {
+                // 100 = no split; a split clamps to 20..=80.
+                Some(100) => self.main_split = 100,
+                Some(p) => {
+                    self.main_split = (p as u16).clamp(20, 80);
+                }
+                None => self
+                    .report
+                    .errors
+                    .push("main_split must be a number (20-80 or 100); falling back to 100".into()),
+            }
         }
         if let Some(p) = settings.get("prefix").and_then(|v| v.as_str()) {
             match parse_chord(p) {
@@ -972,6 +1043,36 @@ impl Config {
         (out, notes)
     }
 
+    /// Persist a mouse/keyboard resize: merge `sidebar_width`
+    /// and `main_split` into the settings file at
+    /// `persist_path`, preserving every other key. Err (with a
+    /// human reason) when there is no writable config path —
+    /// the caller keeps the resize for the session only.
+    pub fn persist_layout(&self, sidebar_width: u16, main_split: u16) -> Result<PathBuf, String> {
+        let path = self
+            .persist_path
+            .clone()
+            .ok_or_else(|| "no config file (--no-config)".to_string())?;
+        let mut map = match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(Value::Object(map)) => map,
+                _ => return Err(format!("{} is not a JSON object", path.display())),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        map.insert("sidebar_width".into(), Value::from(sidebar_width));
+        map.insert("main_split".into(), Value::from(main_split));
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let text = serde_json::to_string_pretty(&Value::Object(map))
+            .map_err(|e| e.to_string())?;
+        std::fs::write(&path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(path)
+    }
+
     pub fn print_report(&self) {
         println!("config: app home {}", self.app_home.display());
         println!("config: rtui home {}", self.rtui_home.display());
@@ -984,9 +1085,13 @@ impl Config {
         );
         println!("config: prefix {}", self.prefix.describe());
         println!(
-            "config: border_style {} padding {} border {} focus {}",
+            "config: border_style {} padding {} show_tab_bar {} show_status_bar {} sidebar_width {} main_split {} border {} focus {}",
             self.border_style.name(),
             self.padding,
+            self.show_tab_bar,
+            self.show_status_bar,
+            self.sidebar_width,
+            self.main_split,
             self.palette.border,
             self.palette.focus
         );
@@ -1162,6 +1267,43 @@ mod tests {
     }
 
     #[test]
+    fn show_bars_config_cli_and_default() {
+        // Zellij-style chrome on by default.
+        assert!(Config::default().show_tab_bar);
+        assert!(Config::default().show_status_bar);
+        let app = tmp("bars-app");
+        let rtui = tmp("bars-rtui");
+        write(
+            &rtui.join("settings.json"),
+            r#"{"show_tab_bar":false,"show_status_bar":false}"#,
+        );
+        let over = Overrides { app_home: Some(app.clone()), rtui_home: Some(rtui.clone()), ..Default::default() };
+        let cfg = Config::load(&over);
+        assert!(!cfg.show_tab_bar && !cfg.show_status_bar);
+        assert!(cfg.report.applied.iter().any(|a| a.contains("show_tab_bar=false")), "{:?}", cfg.report.applied);
+        assert!(cfg.report.applied.iter().any(|a| a.contains("show_status_bar=false")));
+        assert!(!cfg.report.unknown.contains(&"show_tab_bar".to_string()));
+        assert!(!cfg.report.unknown.contains(&"show_status_bar".to_string()));
+        // CLI wins over settings.
+        let over = Overrides { show_tab_bar: Some(true), ..over };
+        let cfg = Config::load(&over);
+        assert!(cfg.show_tab_bar && !cfg.show_status_bar);
+        // Non-boolean: reported, falls back to true.
+        write(&rtui.join("settings.json"), r#"{"show_tab_bar":"yes"}"#);
+        let cfg = Config::load(&Overrides {
+            app_home: Some(app),
+            rtui_home: Some(rtui),
+            ..Default::default()
+        });
+        assert!(cfg.show_tab_bar);
+        assert!(
+            cfg.report.errors.iter().any(|e| e.contains("show_tab_bar")),
+            "{:?}",
+            cfg.report.errors
+        );
+    }
+
+    #[test]
     fn malformed_config_falls_back() {
         let app = tmp("bad-app");
         let rtui = tmp("bad-rtui");
@@ -1268,5 +1410,36 @@ mod tests {
             app_home_from(&over, &get),
             PathBuf::from("/data/data/com.termux/files/home/.config/herdr-app")
         );
+    }
+
+    #[test]
+    fn main_split_and_persist_layout() {
+        let app = tmp("split-app");
+        let rtui = tmp("split-rtui");
+        write(&rtui.join("settings.json"), r#"{"theme":"moss","main_split":65}"#);
+        let over = Overrides { app_home: Some(app.clone()), rtui_home: Some(rtui.clone()), ..Default::default() };
+        let cfg = Config::load(&over);
+        assert_eq!(cfg.main_split, 65);
+        assert!(!cfg.report.unknown.contains(&"main_split".to_string()));
+        assert_eq!(cfg.persist_path, Some(rtui.join("settings.json")));
+        // Persist merges, preserving other keys.
+        let path = cfg.persist_layout(34, 50).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["sidebar_width"], 34);
+        assert_eq!(v["main_split"], 50);
+        assert_eq!(v["theme"], "moss", "other keys preserved: {text}");
+        // Reload sees the persisted layout.
+        let cfg = Config::load(&over);
+        assert_eq!((cfg.sidebar_width, cfg.main_split), (34, 50));
+        // Out-of-range split clamps; 100 means no split.
+        write(&rtui.join("settings.json"), r#"{"main_split":95}"#);
+        assert_eq!(Config::load(&over).main_split, 80);
+        write(&rtui.join("settings.json"), r#"{"main_split":100}"#);
+        assert_eq!(Config::load(&over).main_split, 100);
+        // --no-config: session-only, persist refuses with reason.
+        let over = Overrides { no_config: true, ..over };
+        let cfg = Config::load(&over);
+        assert!(cfg.persist_layout(30, 100).is_err());
     }
 }

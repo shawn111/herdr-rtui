@@ -17,6 +17,8 @@
   "padding": 0,
   "prefix": "ctrl+b",
   "session": "default",
+  "show_status_bar": true,
+  "show_tab_bar": true,
   "sidebar_width": 28,
   "sounds": {
     "enabled": true
