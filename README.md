@@ -15,6 +15,11 @@ Watch it run: [herdr-rtui --demo on asciinema](https://asciinema.org/a/CNOACekh3
 (recorded 2026-12-11; claim/preserve via the asciinema account link
 if it is still unlinked, otherwise it may expire)
 
+**Documentation:** [user guide](docs/user-guide.md) (install, config,
+keys, mods, troubleshooting) · agent skill: `herdr-rtui --skill`
+([skills/herdr-rtui/SKILL.md](skills/herdr-rtui/SKILL.md)) ·
+`herdr-rtui --help` for grouped flags and examples.
+
 Status: **MVP scaffold, plus herdr bindings, click dispatch,
 ES module imports for mods, a PTY pane, async mods
 (render-function export + host-driven timers), live updates
@@ -81,6 +86,29 @@ cargo run -p convert-mod -- mods/example-convert/input.js -o /tmp/converted.js
 cargo run -p herdr-rtui -- --mod mods/legacy-hotkeys/mod.js  # ctrl+b prefix keys
 cargo test
 ```
+
+### Downloads
+
+Prebuilt archives on the
+[releases page](https://github.com/shawn111/herdr-rtui/releases)
+(each contains `herdr-rtui`, `convert-mod`, README, CHANGELOG,
+and `mods/`; verify with `SHA256SUMS.txt`):
+
+| Platform | Archive |
+| --- | --- |
+| Linux x86_64 (glibc) | `herdr-rtui-<tag>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux x86_64 (musl, static) | `herdr-rtui-<tag>-x86_64-unknown-linux-musl.tar.gz` |
+| macOS Apple Silicon | `herdr-rtui-<tag>-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `herdr-rtui-<tag>-x86_64-apple-darwin.tar.gz` |
+| Windows x86_64 | `herdr-rtui-<tag>-x86_64-pc-windows-msvc.zip` |
+
+Platform notes, honestly: macOS talks to `hc` over the same Unix
+socket as Linux. On Windows there is no verified `hc` transport
+yet (named pipe / TCP unverified), so the Windows build runs in
+clearly-labelled demo mode until that lands — mods, config, and
+the converter all work. Config home on Windows is
+`%USERPROFILE%\.config\herdr-app` / `herdr-rtui`, matching
+herdr-app's `~/.config` layout on every OS.
 
 Compiler-free / smallest build (JSON-tree mods only):
 
@@ -267,6 +295,12 @@ no-ops them. Try it on `mods/example-convert/input.js` (a
 fixture with findings in every group; exit 2) or on
 `mods/example-compat/mod.js`.
 
+Tested against the real thing: all 24 mods shipped in
+herdr-app's `defaults/mods/` load and snapshot in rtui, and
+their converted outputs load too — matrix, top unsupported
+APIs, and gallery/layout notes in
+[docs/compat-test-report.md](docs/compat-test-report.md).
+
 ### Async mods
 
 Export a render *function* instead of a tree, and the host keeps
@@ -328,6 +362,10 @@ fetch, no async hc calls from mods) — timers and promises only.
 offset. In the TUI: j/k or Up/Down select, Enter focuses the
 pane, typing edits a line buffer (shown in the status bar),
 Enter submits the line, Esc unfocuses, q quits when unfocused.
+Mouse: click mod buttons; left-drag selects text over the frame
+and copies on release via OSC 52 (`copied N chars` in the status
+bar; Ctrl+C/y re-copy a selection, Esc clears it; Shift+drag is
+your terminal's own selection fallback where OSC 52 is off).
 
 How it talks to hc, honestly: this is **read polling, not attach
 streaming**. The host polls `terminal.read {terminal, lines: 100}`
