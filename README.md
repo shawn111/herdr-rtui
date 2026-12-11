@@ -152,3 +152,62 @@ it only connects to an existing socket, with an 800 ms read timeout.
    in the MVP. Herd membership (`network.*`) is the leading
    discovery/transport candidate for a human+bot chat mod; Gitea
    issue/Runner coordination is a separate mod/service on top.
+
+## How this was built — true vibe coding
+
+This project was not planned in a doc. It happened in one evening
+of talking, mostly by voice from a phone, on 2026-12-11.
+
+It started in a chat about AI swarms: Gitea issues as a task board,
+Gitea Runner starting agents ("Kitty Runner" was a typo — voice
+typing is part of the process), how to avoid annoying agent noise,
+labelling live chat and cleaning it up when an agent is done, and
+whether a Herdr-app mod could be an intranet P2P chat for humans
+and bots together.
+
+Then the real constraint landed: **herdr-app is too slow in my VM.**
+2 cores, 8 GB, no GPU, RHEL 8. I had already rebuilt herdr-app for
+glibc 2.28 (herdrdev/herdr-app#1634), so it would start — it just
+wasn't pleasant to use. A GPU app on software rendering is the
+wrong shape for that machine.
+
+So instead of forking herdr-app, I took a Google AI Mode
+conversation I'd been having — "is it possible build an herdr-tui
+built also support mod but just for ratatui", "I like 1+3",
+"could we create ratatui-shell", "or a whole new project?" — and
+dropped the link into the chat: *instead herdr-app, how about this?*
+
+From there it was pure vibe coding, in the honest sense:
+
+- I said "scaffold the herdr-rtui MVP for me", and Muse
+  (Meta's personal agent) checked what herdr-core actually exposes
+  before building on a guess, then scaffolded this workspace:
+  ratatui-shell, the TUI, QuickJS mods with hot reload, an hc
+  adapter with clearly-labelled demo fallback, and unit tests.
+- I said "create a repo for it" — public. The GitHub connector
+  couldn't create it (403), so it was created through my browser
+  as shawn111, and the files were uploaded the same way, directory
+  by directory, because connector push was blocked too. Even
+  `.gitignore` had to be recreated in the web editor. Nothing about
+  that was clean; it worked anyway.
+- I said "also build GitHub action to unit test" — so CI runs
+  `cargo build` + `cargo test` on every push. First run: green.
+- I said "use GitHub action to do for it and take snapshot maybe
+  with asciinema" — so `--snapshot` was added, and a second
+  workflow records the real TUI with asciinema and uploads
+  `snapshot.txt`, `check.txt`, and `herdr-rtui.cast` as an artifact.
+  First snapshot run: green in 38s.
+- And then: "update the readme about how we built the project.
+  For me it is a true vibe coding." So this section exists.
+
+No roadmap meeting, no spec, no pretending the AI-generated parts
+were hand-crafted line by line. A human with a slow VM and a
+direction, talking to AIs, steering, correcting typos and wrong
+turns ("Heather Cole" was herdr-core's herd invite, not a person),
+insisting on tests and a snapshot so it had to prove itself in CI.
+
+What it is not, yet: tested against a real `hc` on my VM. That is
+the next step, and it may break assumptions in the adapter. The
+vibe got it built; verification is what will make it real.
+
+— Shawn (shawn111), 2026-12-11
