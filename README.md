@@ -24,6 +24,9 @@ mods/example/mod.js     real-JS example mod (builder globals)
 mods/example-json/      JSON-tree mod (no-JS-engine builds)
 .github/workflows/test.yml  CI: build + unit tests + --check smoke,
                         both default and --no-default-features
+.github/workflows/snapshot.yml  CI: --snapshot text frame +
+                        asciinema recording of the TUI, uploaded
+                        as the herdr-rtui-snapshot artifact
 ```
 
 ## Build & run
@@ -34,6 +37,7 @@ Needs a Rust toolchain; the default build also needs a C compiler
 ```sh
 cargo run -p herdr-rtui              # TUI: q/Esc quit, r refresh
 cargo run -p herdr-rtui -- --check   # no TTY: probe hc, load mod, print tree
+cargo run -p herdr-rtui -- --snapshot --demo  # one frame as plain text
 cargo run -p herdr-rtui -- --demo    # force demo sidebar data
 cargo run -p herdr-rtui -- --mod mods/example-json/mod.js
 cargo test
