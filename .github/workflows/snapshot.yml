@@ -43,6 +43,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Asciinema recording of the TUI
+        env:
+          SHELL: /bin/bash
+          TERM: xterm-256color
         run: |
           # asciinema gives the TUI a real PTY. Feed it `q` after a
           # couple of seconds so it draws a few frames, then quits.
