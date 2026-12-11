@@ -40,7 +40,7 @@ from the same release (`sha256sum -c SHA256SUMS.txt` on Linux/macOS).
 | macOS Apple Silicon | `herdr-rtui-<tag>-aarch64-apple-darwin.tar.gz` | M-series Macs |
 | macOS Intel | `herdr-rtui-<tag>-x86_64-apple-darwin.tar.gz` | Intel Macs |
 | Windows x86_64 | `herdr-rtui-<tag>-x86_64-pc-windows-msvc.zip` | `herdr-rtui.exe` + `convert-mod.exe`; see Windows note below |
-| Android arm64 (Termux) | `herdr-rtui-<tag>-aarch64-linux-android.tar.gz` | Next release (not in v0.1.0); or build natively, see Termux below |
+| Android arm64 (Termux) | `herdr-rtui-<tag>-aarch64-linux-android.tar.gz` | From v0.2.0, no-QuickJS (JSON-mod) build; or build natively for full JS, see Termux below |
 
 ```sh
 tar -xzf herdr-rtui-<tag>-x86_64-unknown-linux-musl.tar.gz
@@ -85,7 +85,7 @@ cargo build --no-default-features -p herdr-rtui
 
 Two ways in:
 
-1. **Prebuilt archive** (next release; not in v0.1.0):
+1. **Prebuilt archive** (from v0.2.0):
    `herdr-rtui-<tag>-aarch64-linux-android.tar.gz`, cross-built in
    CI with the Android NDK (bionic libc, API 24+ — Termux's
    minimum); it is the no-QuickJS (JSON-mod) build because
