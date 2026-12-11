@@ -82,6 +82,10 @@ pub struct Snapshot {
     pub machines: Vec<Entry>,
     /// Socket that answered, for terminal.read/send. None in demo.
     pub socket: Option<PathBuf>,
+    /// Socket paths tried and what happened, for `--check`.
+    pub diagnostic: Vec<String>,
+    /// True when demo is because no hc answered (not `--demo`).
+    pub hc_missing: bool,
 }
 
 #[allow(dead_code)]
@@ -652,7 +656,24 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
             cwd: None,
         }],
         socket: None,
+        diagnostic: vec![reason.to_string()],
+        hc_missing: false,
     }
+}
+
+/// Demo snapshot for "hc did not answer": the reason and the
+/// remedy ride in `source` so tab/status bars cannot show a
+/// bare, unexplained "demo".
+fn missing_hc_snapshot(diagnostic: Vec<String>, any_socket_existed: bool) -> Snapshot {
+    let reason = if any_socket_existed {
+        "hc socket found but not answering — start/restart hc or set HC_SOCKET"
+    } else {
+        "hc not found — start hc or set HC_SOCKET"
+    };
+    let mut snap = demo_snapshot(reason);
+    snap.diagnostic = diagnostic;
+    snap.hc_missing = true;
+    snap
 }
 
 /// Live hc if a socket answers, otherwise clearly-labelled demo data.
@@ -668,36 +689,55 @@ pub fn snapshot_with(
     session_override: Option<&str>,
 ) -> Snapshot {
     if force_demo {
-        return demo_snapshot("--demo");
+        let mut snap = demo_snapshot("--demo: hc socket not probed");
+        snap.diagnostic = vec!["--demo: hc socket not probed".into()];
+        return snap;
     }
     #[cfg(unix)]
-    for path in socket_candidates_with(socket_override, session_override) {
-        if path.exists() {
+    {
+        // Try every candidate: a stale socket file at an early
+        // path must not hide a live core at a later one.
+        let mut diagnostic = Vec::new();
+        let mut any_existed = false;
+        for path in socket_candidates_with(socket_override, session_override) {
+            if !path.exists() {
+                diagnostic.push(format!("{} — not found", path.display()));
+                continue;
+            }
+            any_existed = true;
             match rpc_over_socket(&path) {
                 Ok((terminals, machines)) => {
+                    diagnostic.push(format!("{} — connected", path.display()));
                     return Snapshot {
                         source: format!("hc connected ({})", path.display()),
                         live: true,
                         terminals,
                         machines,
                         socket: Some(path.clone()),
+                        diagnostic,
+                        hc_missing: false,
                     };
                 }
-                Err(e) => return demo_snapshot(&format!("hc socket {} failed: {e}", path.display())),
+                Err(e) => diagnostic
+                    .push(format!("{} — exists but failed: {e}", path.display())),
             }
         }
-    }
-    #[cfg(unix)]
-    {
-        demo_snapshot("no hc socket found")
+        if diagnostic.is_empty() {
+            diagnostic.push("no socket candidates (no HOME/XDG_RUNTIME_DIR/TMPDIR)".into());
+        }
+        missing_hc_snapshot(diagnostic, any_existed)
     }
     #[cfg(not(unix))]
     {
         let _ = (socket_override, session_override);
-        demo_snapshot(
+        let mut snap = demo_snapshot(
             "hc transport is a Unix socket; no Windows transport \
              verified yet, demo only on this platform",
-        )
+        );
+        snap.diagnostic =
+            vec!["Windows: no verified hc transport yet".into()];
+        snap.hc_missing = true;
+        snap
     }
 }
 
@@ -711,6 +751,20 @@ mod tests {
         assert!(!s.live);
         assert!(s.source.contains("demo"));
         assert_eq!(s.terminals.len(), 3);
+    }
+
+    #[test]
+    fn missing_hc_demo_says_what_to_do() {
+        let s = missing_hc_snapshot(vec!["/run/x.sock — not found".into()], false);
+        assert!(!s.live && s.hc_missing);
+        assert!(s.source.contains("hc not found"), "{}", s.source);
+        assert!(s.source.contains("start hc"), "{}", s.source);
+        assert!(s.source.contains("HC_SOCKET"), "{}", s.source);
+        assert_eq!(s.diagnostic.len(), 1);
+        let s = missing_hc_snapshot(vec!["/run/x.sock — exists but failed: refused".into()], true);
+        assert!(s.source.contains("not answering"), "{}", s.source);
+        // Forced demo is not "hc missing".
+        assert!(!demo_snapshot("--demo").hc_missing);
     }
 
     #[test]
@@ -789,6 +843,8 @@ mod tests {
             terminals: Vec::new(),
             machines: Vec::new(),
             socket: Some(path.clone()),
+            diagnostic: Vec::new(),
+            hc_missing: false,
         };
         let lines = read_terminal(&snap, "t7").unwrap();
         assert_eq!(lines, vec!["$ ls", "file.txt"]);

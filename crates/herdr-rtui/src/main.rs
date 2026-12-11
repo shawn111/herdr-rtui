@@ -1,8 +1,10 @@
 //! herdr-rtui: a Ratatui client for herdr-core, for machines where
 //! herdr-app (GPUI/wgpu) is too slow on headless / no-GPU machines.
 //!
-//! Keys: Up/Down or j/k select a terminal, Enter focuses its PTY
-//! pane, Esc unfocuses (Esc/q quit when unfocused), r refresh.
+//! Keys: Tab/Shift-Tab cycles sidebar -> mod -> PTY pane,
+//! Up/Down or j/k select a terminal, Enter focuses its PTY
+//! pane, Esc goes back to the sidebar (Esc/q quit there), r refresh.
+//! Mouse click focuses the clicked pane (sidebar click selects).
 //! While focused, typing edits a line buffer and Enter submits it
 //! with `terminal.send` (paste + Enter — hc has no raw-keystroke
 //! plain-mode RPC; see hc.rs). Mouse: click mod buttons
@@ -103,9 +105,11 @@ DIAGNOSTICS:
   -h, --help        this help
   -V, --version     version
 
-KEYS: j/k or Up/Down select, Enter focus PTY pane, typing +
-Enter submits a line, Esc unfocus, r refresh, q/Esc quit when
-unfocused. Mouse click mod buttons; left-drag selects text
+KEYS: Tab/Shift-Tab switch pane (sidebar/mod/PTY), j/k or
+Up/Down select, Enter focus PTY pane, typing + Enter submits
+a line, Esc back to sidebar, r refresh, q/Esc quit in sidebar.
+Mouse click focuses a pane / selects a terminal / clicks mod
+buttons; left-drag selects text
 and copies on release (OSC 52), Ctrl+C/y re-copy a selection,
 Esc clears it. Shift+drag uses your terminal's own selection
 where supported. Drag a pane separator to resize (sidebar /
@@ -276,7 +280,7 @@ fn herdr_data(snap: &hc::Snapshot, app: &App, cfg: &config::Config) -> HerdrData
         terminals: entries(&snap.terminals),
         machines: entries(&snap.machines),
         selected: app.selected_address(snap),
-        focused: app.focused,
+        focused: app.focused(),
         workdir,
         workdir_source,
         config_roots: [cfg.app_home.clone(), cfg.rtui_home.clone()]
@@ -290,11 +294,22 @@ fn herdr_data(snap: &hc::Snapshot, app: &App, cfg: &config::Config) -> HerdrData
 /// Sidebar selection + PTY-pane focus/input state. Pure transitions
 /// (no TTY, no socket) so they are unit-testable; the TUI loop
 /// performs the actual hc calls the transitions ask for.
+/// Which pane has keyboard focus. Tab cycles
+/// Sidebar -> Mod -> Pane (the selected terminal's PTY pane);
+/// typing only goes to Pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum FocusPane {
+    #[default]
+    Sidebar,
+    Mod,
+    Pane,
+}
+
 #[derive(Debug, Default)]
 struct App {
     selected: usize,
-    focused: bool,
-    /// Line being typed while the pane is focused.
+    focus_pane: FocusPane,
+    /// Line being typed while the PTY pane is focused.
     input: String,
 }
 
@@ -302,7 +317,9 @@ impl App {
     fn clamp(&mut self, count: usize) {
         if count == 0 {
             self.selected = 0;
-            self.focused = false;
+            if self.focus_pane == FocusPane::Pane {
+                self.focus_pane = FocusPane::Sidebar;
+            }
         } else if self.selected >= count {
             self.selected = count - 1;
         }
@@ -321,33 +338,53 @@ impl App {
             .map(|t| t.address.clone())
             .filter(|a| !a.is_empty())
     }
-    /// Enter on the sidebar. Returns true if focus changed.
+    /// PTY pane has keyboard focus (typing goes there).
+    fn focused(&self) -> bool {
+        self.focus_pane == FocusPane::Pane
+    }
+    /// Enter: jump straight to the selected terminal's pane.
     fn focus(&mut self, count: usize) -> bool {
-        if count == 0 || self.focused {
+        if count == 0 || self.focused() {
             return false;
         }
-        self.focused = true;
+        self.focus_pane = FocusPane::Pane;
         true
     }
+    /// Esc: back to the sidebar. True if focus changed.
     fn unfocus(&mut self) -> bool {
-        let was = self.focused;
-        self.focused = false;
+        let was = self.focus_pane != FocusPane::Sidebar;
+        self.focus_pane = FocusPane::Sidebar;
         was
     }
+    /// Tab / Shift-Tab: cycle sidebar -> mod -> PTY pane.
+    /// With no terminals the PTY pane is skipped.
+    fn cycle_focus(&mut self, forward: bool, count: usize) {
+        use FocusPane::*;
+        self.focus_pane = match (self.focus_pane, forward) {
+            (Sidebar, true) => Mod,
+            (Mod, true) if count > 0 => Pane,
+            (Mod, true) => Sidebar,
+            (Pane, true) => Sidebar,
+            (Sidebar, false) if count > 0 => Pane,
+            (Sidebar, false) => Mod,
+            (Pane, false) => Mod,
+            (Mod, false) => Sidebar,
+        };
+    }
     fn type_char(&mut self, c: char) {
-        if self.focused {
+        if self.focused() {
             self.input.push(c);
         }
     }
     fn backspace(&mut self) {
-        if self.focused {
+        if self.focused() {
             self.input.pop();
         }
     }
     /// Enter while focused: take the buffered line (possibly
     /// empty). The caller sends it live, or echoes it in demo.
     fn submit(&mut self) -> Option<String> {
-        if !self.focused {
+        if !self.focused() {
             return None;
         }
         Some(std::mem::take(&mut self.input))
@@ -545,6 +582,25 @@ fn check(args: &Args) -> Result<(), String> {
         println!("mod hotkey ignored: {n}");
     }
     println!("hc: {}", snap.source);
+    println!("hc socket candidates tried:");
+    for d in &snap.diagnostic {
+        println!("  - {d}");
+    }
+    if !snap.live {
+        println!("next steps for a real terminal (not demo):");
+        if args.demo {
+            println!("  1. You passed --demo; re-run without it: herdr-rtui --check");
+        }
+        println!("  1. Check the core: hc server status");
+        println!("  2. No core/terminal yet? Create one (this may start the core):");
+        println!("       hc run --bg --name shell sh");
+        println!("       hc ls");
+        println!("  3. Socket elsewhere? Point rtui at it:");
+        println!("       HC_SOCKET=/path/to/herdr-core/default.sock herdr-rtui --check");
+        println!("     (or --socket <path>, or --session <name> if the session differs)");
+        println!("  4. When --check says 'hc connected', run: herdr-rtui");
+        println!("     Tab switches pane, Enter focuses the terminal, Esc goes back.");
+    }
     {
         let data = herdr_data(&snap, &app, &args.cfg);
         println!(
@@ -740,6 +796,36 @@ fn resize_hit(geo: &Geometry, cfg: &config::Config, x: u16, y: u16) -> Option<Re
     None
 }
 
+/// Which pane a click focuses, and (sidebar only) which
+/// terminal row it selects. Output pane -> PTY focus, mod
+/// area -> mod focus, sidebar -> sidebar focus + selection.
+fn pane_at(
+    geo: &Geometry,
+    cfg: &config::Config,
+    x: u16,
+    y: u16,
+    terminal_count: usize,
+) -> Option<(FocusPane, Option<usize>)> {
+    let inside = |r: ratatui::layout::Rect| {
+        x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+    };
+    if let Some(output) = geo.output {
+        if inside(output) {
+            return Some((FocusPane::Pane, None));
+        }
+    }
+    if cfg.sidebar_visible && geo.sidebar.width > 0 && inside(geo.sidebar) {
+        // First terminal row sits below the top border.
+        let row = y.saturating_sub(geo.sidebar.y + 1) as usize;
+        let selected = (row < terminal_count).then_some(row);
+        return Some((FocusPane::Sidebar, selected));
+    }
+    if inside(geo.main) {
+        return Some((FocusPane::Mod, None));
+    }
+    None
+}
+
 /// Apply a resize drag position to the layout (live).
 fn apply_resize_drag(
     layout: &mut LayoutState,
@@ -794,7 +880,13 @@ fn draw_tab_bar(f: &mut Frame, area: ratatui::layout::Rect, snap: &hc::Snapshot,
     for tab in ["terminals", "mods", "layouts"] {
         spans.push(Span::styled(format!("  {tab} "), dim));
     }
-    let right = if snap.live { "● hc live " } else { "○ demo " };
+    let right = if snap.live {
+        "● hc live "
+    } else if snap.hc_missing {
+        "○ demo — hc not found "
+    } else {
+        "○ demo "
+    };
     let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
     let pad = (area.width as usize).saturating_sub(used + right.chars().count());
     spans.push(Span::styled(" ".repeat(pad), Style::default().bg(chrome)));
@@ -875,13 +967,14 @@ fn draw(
     };
     let sidebar_block = pane
         .block(
-            match (snap.live, app.focused) {
-                (true, true) => "terminals (hc) [pane focused]",
-                (true, false) => "terminals (hc)",
-                (false, true) => "terminals (DEMO) [pane focused]",
-                (false, false) => "terminals (DEMO)",
+            match (snap.live, app.focus_pane) {
+                (true, FocusPane::Pane) => "terminals (hc) [pane focused]",
+                (true, _) => "terminals (hc)",
+                (false, FocusPane::Pane) => "terminals (DEMO) [pane focused]",
+                (false, _) if snap.hc_missing => "terminals (DEMO: no hc)",
+                (false, _) => "terminals (DEMO)",
             },
-            !app.focused,
+            app.focus_pane == FocusPane::Sidebar,
         )
         .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.chrome)));
     let sidebar_inner = pane.inner_area(&sidebar_block, cols[0]);
@@ -897,7 +990,11 @@ fn draw(
     // no wasted margin. Host padding > 0 is deliberate air and
     // breaks the flush connection on the padded sides.
     let main_block = pane
-        .block(&format!("mod: {}", watcher.path.display()), app.focused)
+        .block(
+            &format!("mod: {}", watcher.path.display()),
+            app.focus_pane == FocusPane::Mod
+                || (app.focused() && geo.output.is_none()),
+        )
         .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.background)));
     let inner = main_block.inner(mod_area);
     f.render_widget(main_block, mod_area);
@@ -920,7 +1017,7 @@ fn draw(
             None => "output".to_string(),
         };
         let block = pane
-            .block(&title, false)
+            .block(&title, app.focused())
             .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.background)));
         let inner = block.inner(output_area);
         f.render_widget(block, output_area);
@@ -942,7 +1039,7 @@ fn draw(
         // (NORMAL / PANE), then key hints and terminal count,
         // then source/events/reloads/action/error detail.
         let chrome = color(&cfg.palette.chrome);
-        let (mode, hints) = if app.focused {
+        let (mode, hints) = if app.focused() {
             let input: String = {
                 let chars: Vec<char> = app.input.chars().collect();
                 if chars.len() > 24 {
@@ -953,12 +1050,17 @@ fn draw(
             };
             (
                 "PANE ",
-                format!(" input> {input}_ · Enter send · Esc unfocus "),
+                format!(" input> {input}_ · Enter send · Tab/Esc back "),
+            )
+        } else if app.focus_pane == FocusPane::Mod {
+            (
+                "MOD ",
+                " Tab terminal pane · Shift-Tab sidebar · click buttons ".to_string(),
             )
         } else {
             (
                 "NORMAL ",
-                " j/k select · Enter focus · Esc · q quit ".to_string(),
+                " Tab switch pane · j/k select · Enter terminal · q quit ".to_string(),
             )
         };
         let timers = if watcher.timer_count() > 0 {
@@ -966,13 +1068,16 @@ fn draw(
         } else {
             String::new()
         };
-        let source = if snap.live {
-            snap.source.as_str()
-        } else {
-            "demo data"
-        };
+        // Full source, incl. demo reason + remedy — never a
+        // bare unexplained "demo data".
+        let source = snap.source.as_str();
         let detail = format!(
-            "│ {}{}{} · reloads {} · {}{}",
+            "│ {}{}{}{} · reloads {} · {}{}",
+            if snap.hc_missing {
+                "demo: hc not found — start hc / set HC_SOCKET · "
+            } else {
+                ""
+            },
             last_action.map(|a| format!("{a} · ")).unwrap_or_default(),
             watcher
                 .last_error
@@ -1244,7 +1349,9 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                 .unwrap_or(Duration::from_millis(250));
             if event::poll(poll_timeout).map_err(|e| e.to_string())? {
                 match event::read().map_err(|e| e.to_string())? {
-                    Event::Key(key) => {
+                    Event::Key(key)
+                        if key.kind != crossterm::event::KeyEventKind::Release =>
+                    {
                         // Mouse selection keys first: Ctrl+C / y
                         // (unfocused) copy it, Esc clears it;
                         // any other keypress clears it and is
@@ -1269,7 +1376,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                 last_action = Some("selection cleared".into());
                                 continue;
                             }
-                            if !app.focused
+                            if !app.focused()
                                 && key.code == KeyCode::Char('y')
                                 && key.modifiers.is_empty()
                             {
@@ -1329,7 +1436,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                     "{} … (prefix)",
                                     args.cfg.prefix.describe()
                                 ));
-                            } else if !app.focused
+                            } else if !app.focused()
                                 || chord.ctrl
                                 || chord.alt
                                 || chord.cmd
@@ -1384,7 +1491,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         keys.sort();
                                         keys.dedup();
                                         last_action = Some(format!(
-                                            "keys: q quit, r refresh, j/k select, Enter focus, [ ] sidebar, {{ }} split{}",
+                                            "keys: Tab/Shift-Tab switch pane, q quit, r refresh, j/k select, Enter terminal, Esc back, [ ] sidebar, {{ }} split{}",
                                             if keys.is_empty() {
                                                 String::new()
                                             } else {
@@ -1423,8 +1530,15 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                         }
                         if prefix_pending {
                             // Swallow the prefix key itself.
-                        } else if app.focused {
+                        } else if app.focused() {
                             match key.code {
+                                KeyCode::Tab | KeyCode::BackTab => {
+                                    app.cycle_focus(
+                                        key.code == KeyCode::Tab,
+                                        snap.terminals.len(),
+                                    );
+                                    watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                }
                                 KeyCode::Esc => {
                                     app.unfocus();
                                     watcher.set_data(herdr_data(&snap, &app, &args.cfg));
@@ -1463,6 +1577,19 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                             }
                         } else {
                             match key.code {
+                                KeyCode::Tab | KeyCode::BackTab => {
+                                    app.cycle_focus(
+                                        key.code == KeyCode::Tab,
+                                        snap.terminals.len(),
+                                    );
+                                    watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                }
+                                KeyCode::Esc
+                                    if app.focus_pane == FocusPane::Mod =>
+                                {
+                                    app.unfocus();
+                                    watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                }
                                 KeyCode::Char('q') | KeyCode::Esc => break,
                                 KeyCode::Char('r') => refresh_all!(),
                                 KeyCode::Down | KeyCode::Char('j') => {
@@ -1582,9 +1709,31 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         &sel,
                                     ));
                                 } else {
-                                    // Same cell: a click, dispatch
-                                    // exactly as before.
+                                    // Same cell: a click. Focus
+                                    // the clicked pane first
+                                    // (sidebar click also selects
+                                    // that terminal), then dispatch
+                                    // buttons exactly as before.
                                     selection = None;
+                                    let frame = last_frame
+                                        .as_ref()
+                                        .map(|b| b.area)
+                                        .unwrap_or(ratatui::layout::Rect::new(0, 0, 100, 30));
+                                    let geo = pane_geometry(frame, &args.cfg, &layout);
+                                    if let Some((pane, selected)) = pane_at(
+                                        &geo,
+                                        &args.cfg,
+                                        mouse.column,
+                                        mouse.row,
+                                        snap.terminals.len(),
+                                    ) {
+                                        app.focus_pane = pane;
+                                        if let Some(i) = selected {
+                                            app.selected = i;
+                                            refresh_output(&mut snap, app.selected);
+                                        }
+                                        watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                    }
                                     if let Some(action) =
                                         ratatui_shell::action_at(
                                             &hitboxes,
@@ -1647,16 +1796,33 @@ mod tests {
         app.select_prev();
         assert_eq!(app.selected, 1);
         assert!(app.focus(3));
-        assert!(app.focused);
+        assert!(app.focused());
         assert!(!app.focus(3), "already focused");
         assert!(app.unfocus());
         assert!(!app.unfocus());
-        // No terminals: cannot focus, selection clamps, unfocuses.
-        let mut app = App { selected: 5, focused: true, input: String::new() };
+        // Tab cycles sidebar -> mod -> pane -> sidebar, and back.
+        let mut app = App::default();
+        app.cycle_focus(true, 3);
+        assert_eq!(app.focus_pane, FocusPane::Mod);
+        app.cycle_focus(true, 3);
+        assert_eq!(app.focus_pane, FocusPane::Pane);
+        app.cycle_focus(true, 3);
+        assert_eq!(app.focus_pane, FocusPane::Sidebar);
+        app.cycle_focus(false, 3);
+        assert_eq!(app.focus_pane, FocusPane::Pane);
+        app.cycle_focus(false, 3);
+        assert_eq!(app.focus_pane, FocusPane::Mod);
+        // No terminals: pane is skipped, cannot focus it.
+        let mut app = App::default();
+        app.cycle_focus(true, 0);
+        app.cycle_focus(true, 0);
+        assert_eq!(app.focus_pane, FocusPane::Sidebar);
+        assert!(!app.focus(0));
+        // Selection clamps, pane focus drops with no terminals.
+        let mut app = App { selected: 5, focus_pane: FocusPane::Pane, input: String::new() };
         app.clamp(0);
         assert_eq!(app.selected, 0);
-        assert!(!app.focused);
-        assert!(!app.focus(0));
+        assert!(!app.focused());
     }
 
     #[test]
@@ -1888,7 +2054,7 @@ mod tests {
         assert!(lines[29].contains("j/k select"), "{}", lines[29]);
         assert!(lines[29].contains("3 terminals"), "{}", lines[29]);
         // Focused: mode pill flips to PANE with input hints.
-        let app = App { selected: 0, focused: true, input: "ls".into() };
+        let app = App { selected: 0, focus_pane: FocusPane::Pane, input: "ls".into() };
         let text = draw_text(&cfg, &app);
         assert!(text.lines().last().unwrap().starts_with("PANE"), "{text}");
         assert!(text.contains("input> ls_"), "{text}");
@@ -1951,6 +2117,32 @@ mod tests {
         assert_eq!(layout.sidebar_width, 60);
         apply_resize_drag(&mut layout, ResizeKind::Sidebar, &geo, frame, 0, 10);
         assert_eq!(layout.sidebar_width, 16);
+    }
+
+    #[test]
+    fn click_focuses_pane_and_selects_terminal() {
+        let cfg = config::Config::default();
+        let frame = ratatui::layout::Rect::new(0, 0, 100, 30);
+        // No split: sidebar rows select, main area is the mod.
+        let layout = LayoutState { sidebar_width: 28, main_split: 100 };
+        let geo = pane_geometry(frame, &cfg, &layout);
+        assert_eq!(pane_at(&geo, &cfg, 5, geo.sidebar.y + 1, 3),
+                   Some((FocusPane::Sidebar, Some(0))));
+        assert_eq!(pane_at(&geo, &cfg, 5, geo.sidebar.y + 3, 3),
+                   Some((FocusPane::Sidebar, Some(2))));
+        assert_eq!(pane_at(&geo, &cfg, 5, geo.sidebar.y + 9, 3),
+                   Some((FocusPane::Sidebar, None)));
+        assert_eq!(pane_at(&geo, &cfg, 60, 10, 3),
+                   Some((FocusPane::Mod, None)));
+        assert_eq!(pane_at(&geo, &cfg, 60, 0, 3), None, "tab bar");
+        // Split: output pane click focuses the terminal pane.
+        let layout = LayoutState { sidebar_width: 28, main_split: 50 };
+        let geo = pane_geometry(frame, &cfg, &layout);
+        let out = geo.output.unwrap();
+        assert_eq!(pane_at(&geo, &cfg, 60, out.y + 2, 3),
+                   Some((FocusPane::Pane, None)));
+        assert_eq!(pane_at(&geo, &cfg, 60, geo.main.y + 2, 3),
+                   Some((FocusPane::Mod, None)));
     }
 
     #[test]
