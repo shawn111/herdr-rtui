@@ -17,8 +17,10 @@ if it is still unlinked, otherwise it may expire)
 
 Status: **MVP scaffold, plus herdr bindings, click dispatch,
 ES module imports for mods, a PTY pane, async mods
-(render-function export + host-driven timers), and live updates
-via `events.subscribe`.**
+(render-function export + host-driven timers), live updates
+via `events.subscribe`, a gpui-shell compatibility layer for
+herdr-app-style mods, and a `convert-mod` tool that reports
+what is supported / approximated / not supported.**
 It builds, tests pass, `--check` / `--snapshot` work. Mods can
 `import { terminals } from "herdr"`, import builders from
 `"ratatui-shell"` (or the `"gpui-kit"` / `"gpui-base"` aliases),
@@ -37,11 +39,17 @@ crates/ratatui-shell/   declarative UiNode tree -> Ratatui cells,
                         QuickJS mod loader (rquickjs), hot reload
 crates/herdr-rtui/      the binary: sidebar + mod panel + status bar,
                         hc socket adapter with demo fallback
+crates/convert-mod/     herdr-app mod -> ratatui-shell mod converter
+                        + supported/approximated/not-supported report
 mods/example/mod.js     real-JS example mod (import style)
 mods/example-imports/   relative-import example (mod.js + helper.js)
 mods/example-async/     async mod: clock + counter (render function
                         + setInterval)
 mods/example-json/      JSON-tree mod (no-JS-engine builds)
+mods/example-compat/    herdr-app-style mod (View class, fluent
+                        gpui chains) running via the compat layer
+mods/example-convert/   converter fixture (mixed supported /
+                        approximated / not-supported APIs)
 .github/workflows/test.yml  CI: build + unit tests + --check smoke,
                         both default and --no-default-features
 .github/workflows/snapshot.yml  CI: --snapshot text frame +
@@ -62,6 +70,8 @@ cargo run -p herdr-rtui -- --demo    # force demo sidebar data
 cargo run -p herdr-rtui -- --mod mods/example-json/mod.js
 cargo run -p herdr-rtui -- --mod mods/example-imports/mod.js
 cargo run -p herdr-rtui -- --mod mods/example-async/mod.js
+cargo run -p herdr-rtui -- --mod mods/example-compat/mod.js
+cargo run -p convert-mod -- mods/example-convert/input.js -o /tmp/converted.js
 cargo test
 ```
 
@@ -127,9 +137,9 @@ Virtual modules provided by the host:
   `text`, `paragraph`, `button`, `list`, `table`, `pty_pane`) as
   named exports,
   plus a default export object with all of them.
-- `"gpui-kit"` and `"gpui-base"` — aliases exporting the same
-  builders, so mods written herdr-app style resolve here too.
-  Builder names match; values are still cells, not pixels (below).
+- `"gpui-kit"`, `"gpui-base"`, and `"gpui"` — herdr-app compat
+  aliases: fluent builders, `View`, `cx`, gpui-base components
+  (`Button.new(id)`, `TextView`, …). See the compat section.
 
 Relative imports (`./helper.js`, `../shared.js`) resolve from the
 importing file's directory; only `.js` / `.mjs` files load (an
@@ -147,15 +157,108 @@ is the only one supported in `--no-default-features` builds,
 where imports report that they need the quickjs feature. Buttons
 record hitboxes while rendering; clicking one dispatches its
 `on_click` action — the host handles `refresh` and `quit`,
-keyboard `r`/`q` keep working.
+fluent `.on_click(fn)` handlers registered by the mod run with
+`(event, cx)`, and keyboard `r`/`q` keep working.
 
 Nodes: `v_flex`, `h_flex`, `div`, `text`, `paragraph`, `button`,
 `list`, `table`, `pty_pane`. `gap`/`padding` are cells, not pixels.
 Unknown node types render as a visible placeholder instead of
 crashing.
-Not yet: the full gpui-shell compat adapter (style-method Proxy,
-pixel→cell normalisation) — import *names* resolve, herdr-app
-mod *bodies* are not drop-in yet.
+
+### gpui-shell compatibility (herdr-app mods)
+
+A mod written herdr-app style runs here, within honest limits.
+Verified against herdrdev/herdr-app master `api/herdr.d.ts`
+(564 lines), `api/gpui-kit.d.ts` (gpui-shell 0.7.1 declarations,
+~22k lines: `div()`/`v_flex()`/`h_flex()` fluent `NativeElement`
+chains, `.child(string)` text, abstract `View` with
+`init(props, cx)` / `render(cx)`, `cx.notify()` / `cx.spawn` /
+`cx.timer` / `cx.sleep`), and a shipped mod
+(`defaults/mods/toast/main.js`). See `mods/example-compat/`:
+
+```js
+import { View, div } from "gpui-kit";
+import { v_flex, Button } from "gpui-base";
+import { agents, theme, platform } from "herdr";
+
+export default class M extends View {
+  init(props, cx) { this.clicks = 0; }
+  render(cx) {
+    const t = theme();
+    return v_flex().p(16).gap(12).bg(t.background)
+      .child(div().font_semibold().child("agents: " + agents().length))
+      .child(Button.new("count").px(12).rounded(6)
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { this.clicks++; cx.notify(); })
+        .child("Count"));
+  }
+}
+```
+
+What works: fluent chains (`.child` / `.children` / `.when` /
+`.map`), string children, `View` subclass default export
+(instantiated once, `init` once, `render(cx)` per re-render),
+`cx.notify()` re-render, `cx.spawn` / `cx.timer` / `cx.sleep`
+on the host tick, `.on_click(fn)` dispatched by mouse click,
+gpui-base components approximated (`Button`/`Link`/`Checkbox`/
+`Switch`/`Tab` as buttons, `Tabs` as a row, `TextView` as a
+paragraph), gpui `list(id, count, get_key, render)` rendered
+eagerly, `image()`/`svg()` as text placeholders.
+
+Pixel→cell mapping: lengths are pixels in gpui, cells here —
+`gap`/`p`/`px`/`pl`/`pr` map at ~8 px per cell (positive
+lengths at least 1), `py`/`pt`/`pb` at most 1 row, tailwind
+suffixes (`gap_2` = 8 px) likewise; `w`/`h`/`size` become flex
+weights, `flex_1` is weight 3; `bg`/`text_color` hex colors
+apply to cells; `font_semibold` and up, and `text_size` ≥ 16,
+are bold, `text_size` ≤ 11 and light weights are dim;
+`border` draws a cell border box. Alignment
+(`items_*` / `justify_*`), margins, min/max sizes are ignored.
+
+Unknown style methods are no-ops returning the element (Proxy),
+so a herdr-app mod degrades instead of crashing — hover, cursor,
+rounded corners, shadows, absolute positioning, mouse-move /
+key / scroll handlers are all in that bucket. That silence is
+exactly what `convert-mod` exists to audit (below).
+
+`herdr` compat mappings: `agents()` is derived from terminals
+(status parsed from the snapshot; pane/space/tab synthesized),
+`spaces()` is one synthetic space with terminals as tabs,
+`panes()` is derived from terminals (cwd/branch null),
+`props()` is `{}`, `theme()` is a fixed rtui palette with the
+same token names, `platform()` returns `"rtui"` so a mod can
+branch, `shared`/`setShared` are in-memory only. Differences
+to know: rtui `focused()` is a bool (pane keyboard focus),
+herdr-app's returns an object|null; `machines()` entries carry
+both rtui (`label`/`detail`) and herdr-app (`name`/`layout`)
+fields. Host APIs with no rtui equivalent — `exec`, `hc`,
+`run` (app commands), `openOverlay`, `notify`, file pickers,
+`readTextFile`/`writeTextFile`, `nextCommand`, `watchFolder`,
+`terminalRows` — throw a clear "not supported in herdr-rtui"
+error if called, never silently pretend.
+
+### convert-mod: audit a herdr-app mod
+
+```sh
+cargo run -p convert-mod -- path/to/herdr-app-mod.js -o converted.js
+cargo run -p convert-mod -- path/to/mod.js --json --report report.json
+```
+
+The report lists four groups — **Supported**, **Converted**
+(gpui imports rewritten to `"ratatui-shell"`), **Approximated**
+(pixel→cell styles, synthesized agents/spaces, …), and
+**Not supported** — each finding with line numbers and a
+suggested replacement where one exists. Nothing is silently
+dropped: unsupported chain links are removed and unsupported
+statements commented out, both marked `TODO(convert-mod)`, so
+the converted file still loads (`--check` it). Exit code: `0`
+nothing unsupported, `2` unsupported findings present, `1`
+usage/IO error. It is a line-based scanner (imports, fluent
+method calls, known `herdr`/`cx` calls), not a full JS parser —
+unknown methods are listed as not supported because the runtime
+no-ops them. Try it on `mods/example-convert/input.js` (a
+fixture with findings in every group; exit 2) or on
+`mods/example-compat/mod.js`.
 
 ### Async mods
 
@@ -306,6 +409,17 @@ Verified 2026-12-11 against public master of
   (`defaults/mods/*/main.js`) import them from `"herdr"` and UI
   builders from `"gpui-kit"` / `"gpui-base"`. herdr-shell
   (`crates/herdr-shell`) is the QuickJS host for those mods.
+- Compat surface (re-checked 2026-12-11): `api/gpui-kit.d.ts`
+  declares modules `gpui-kit` (div/svg/image/list/uniform_list,
+  `View`, `Context`/`AsyncContext` with `notify`/`spawn`/
+  `timer`/`sleep`), `gpui` (alias of gpui-kit), `gpui-base`
+  (v_flex/h_flex, Button/Link/Checkbox/Switch/TextView/Tabs/
+  Tab/Progress components), plus node-ish modules (`fs/promises`,
+  `net`, …) that rtui does not provide. Fluent element methods
+  return the element; a string child is text. Shipped mods
+  (`defaults/mods/*/main.js`, e.g. toast) subclass `View` and
+  chain pixel styles (`.px(18).gap(12).bg(t.popover)
+  .hover(...).on_click(...)`).
 - `docs/commands.md` (675 lines, generated): `hc ls`, `hc run --on`,
   `hc attach`, `hc exec`, `hc send`, `hc read`, `hc connect`,
   `hc schema`, `hc machine ls`, … No `hc invite` CLI listed there,
@@ -348,9 +462,6 @@ it only connects to an existing socket, with an 800 ms read timeout.
 2. **Attach streaming** — framed `terminal.attach` + a VT
    emulator / cell buffer in the pane (raw bytes, RESIZE, true
    keystrokes), replacing read polling.
-3. **gpui-shell compat adapter** — shared JS `ui.js` + Proxy for
-   unknown style methods, pixel→cell normalisation, so one mod runs
-   in herdr-app and herdr-rtui across upgrades.
 
 ## How this was built — true vibe coding
 
