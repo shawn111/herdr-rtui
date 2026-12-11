@@ -1,0 +1,23 @@
+[package]
+name = "ratatui-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Declarative JS-mod UI tree rendered to Ratatui character cells"
+
+[dependencies]
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[features]
+default = ["quickjs"]
+# Real JS mods via QuickJS. Builds QuickJS C code, so it needs a C
+# compiler at build time (gcc/clang). For a compiler-free build:
+#   cargo build --no-default-features
+# (then mods are the documented JSON-tree subset only).
+quickjs = ["dep:rquickjs"]
+
+[dependencies.rquickjs]
+version = "0.8"
+optional = true
