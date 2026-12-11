@@ -37,3 +37,45 @@ jobs:
         run: |
           cargo run -p herdr-rtui -- --check --demo
           cargo run -p herdr-rtui -- --version
+
+  # Catch Windows/macOS breakage before release: native build +
+  # tests + demo smoke on each OS. QuickJS compiles C, so these
+  # must run on their own runners (MSVC / clang), not cross.
+  # Note: live hc is Unix-socket only today, so Windows runs in
+  # clearly-labelled demo mode; macOS uses the same socket path
+  # as Linux.
+  cross-platform:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-13, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
+
+      - name: Build
+        run: cargo build --workspace
+
+      - name: Unit tests
+        run: cargo test --workspace
+
+      - name: Build without QuickJS
+        run: cargo build --workspace --no-default-features
+
+      - name: Smoke check (demo, no TTY)
+        shell: bash
+        run: |
+          ext=""
+          case "${{ matrix.os }}" in windows*) ext=".exe";; esac
+          "./target/debug/herdr-rtui${ext}" --version
+          "./target/debug/herdr-rtui${ext}" --check --demo
+          "./target/debug/convert-mod${ext}" --help
