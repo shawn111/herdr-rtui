@@ -1,7 +1,9 @@
 {
   "appearance": "dark",
+  "border_style": "rounded",
   "colors": {
-    "accent": "#39ff14"
+    "accent": "#39ff14",
+    "border_focus": "#39ff14"
   },
   "font": "JetBrains Mono",
   "font_size": 14,
@@ -12,9 +14,10 @@
   },
   "layout": "main",
   "mod": "legacy-hotkeys",
+  "padding": 0,
   "prefix": "ctrl+b",
   "session": "default",
-  "sidebar_width": 30,
+  "sidebar_width": 28,
   "sounds": {
     "enabled": true
   },

@@ -1,5 +1,68 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Termux (Android arm64) support: `aarch64-linux-android`
+  release archive cross-built with the NDK (bionic, API 24+;
+  next release, not in v0.1.0), an Android CI check job, and
+  `scripts/install-termux.sh` for a native in-Termux build
+  (`pkg install rust clang`). Config/socket paths understand
+  Termux `$PREFIX`/`$TMPDIR`/`$HOME` layout.
+- Zellij-style pane borders: rounded corners by default, title
+  embedded in the top border, focused pane accent+bold and
+  unfocused dim. User-configurable via `border_style` in
+  settings.json or `--border-style`
+  (rounded|plain|heavy|double|none; invalid values reported,
+  fall back to rounded); colors via theme `colors.border` /
+  `colors.border_focus`. Thanks to
+  [Zellij](https://zellij.dev/) for the inspiration.
+
+- Windows and macOS builds in the release matrix: macOS
+  aarch64 + x86_64 tarballs and a Windows x86_64 zip with
+  `.exe` binaries, alongside the Linux glibc/musl tarballs;
+  CI builds and smoke-tests on all three operating systems.
+  Windows live-`hc` transport is not verified yet (demo mode
+  there); macOS uses the same Unix socket as Linux.
+- User guide (`docs/user-guide.md`) and an agent skill
+  (`skills/herdr-rtui/SKILL.md`, printed by
+  `herdr-rtui --skill`), plus grouped `--help` with examples.
+- Mouse select and copy: left-drag highlights frame text and
+  copies on release via OSC 52 (`Ctrl+C` / `y` re-copy,
+  `Esc` clears; Shift+drag remains the terminal fallback).
+  Same-cell click still dispatches mod buttons.
+- Project gallery page: every mod previewed from a real
+  `--snapshot --demo` frame, with run commands and source
+  links; CI snapshots every mod on each push.
+- Seven more example mods (clock, agents, monitor, help,
+  theme, layout, counter), indexed in `mods/README.md`.
+- In-app changelog viewer: `herdr-rtui --changelog`,
+  `herdr.changelog()` / `import { changelog } from "herdr"`,
+  and a `mods/changelog` viewer mod. Mods can also register
+  named actions (`herdr.action(name, fn)`) that buttons and
+  mod hotkeys dispatch to.
+
+- File browser + git diff for the selected terminal's
+  working directory: read-only, path-guarded host bindings
+  `workdir()` / `files()` / `readFile()` / `gitStatus()` /
+  `gitDiff()` (labelled process-cwd fallback when the
+  terminal record has no cwd; demo fixture in `--demo`), a
+  `mods/files-diff` viewer (click select, preview/diff
+  toggle), and compat `readTextFile()` through the same
+  guard. Gallery now previews 22 mods.
+
+### Changed
+
+- Compat + converter, measured against real mods: all 24
+  mods shipped in herdr-app's `defaults/mods/` load,
+  snapshot, and their converted outputs load (was 8/24);
+  39/39 additional gallery/alternate mods tested from source
+  load the same way (was 14/39). See
+  `docs/compat-test-report.md`. Unsupported APIs degrade
+  instead of crashing, and promise-returning host APIs now
+  reject instead of throwing synchronously.
+
 ## 0.1.0 — 2026-12-11
 
 > Verified against a real, running herdr-core (`hc` 0.1.23 from
