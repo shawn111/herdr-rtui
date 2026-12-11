@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Fixed
+
+- Demo fallback is no longer a bare unexplained "demo": when no
+  `hc` socket answers, the tab bar shows `○ demo — hc not found`,
+  the sidebar `DEMO: no hc`, and the status bar the remedy
+  (start `hc` / set `HC_SOCKET`). `--check` lists every socket
+  candidate tried (`not found` vs `exists but failed`) plus
+  step-by-step next commands. A stale socket at an early path no
+  longer hides a live core at a later path. rtui still never
+  auto-starts hc (no documented safe server-start command;
+  `hc run` creates a terminal, so it stays an explicit step).
+- Pane switching: `Tab`/`Shift-Tab` cycles sidebar → mod →
+  terminal (PTY) pane, `Enter` jumps to the terminal, `Esc`
+  goes back, and mouse click focuses the clicked pane (sidebar
+  click selects that terminal; split output pane click focuses
+  the terminal). Works in demo too — typing echoes, labelled
+  not sent. Key-release events are ignored so Enter/Tab cannot
+  fire twice on terminals that report them.
+
 ### Added
 
 - npm package for easy install: `npm install -g herdr-rtui` or
