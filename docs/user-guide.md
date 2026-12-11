@@ -53,7 +53,7 @@ archive) or a repo checkout (`cargo run -p herdr-rtui -- ...`).
 | #18 | Zellij-style borders + tight padding | [Configuration](#configuration) | `herdr-rtui --demo --border-style rounded --padding 0` |
 | #19 | Termux (Android arm64) | [Termux](#termux-android) | in Termux: `sh scripts/install-termux.sh` |
 
-Current release: **v0.2.0** (`herdr-rtui --version`). 23 mods ship in
+Current release: **v0.2.0** (`herdr-rtui --version`). 24 mods ship in
 `mods/`; each is snapshotted in CI and previewed in the gallery.
 
 ## Install
@@ -218,15 +218,23 @@ only helps for a socket that already exists on the phone.
 
 ## First run: demo vs real hc
 
-herdr-rtui never starts an `hc` server and never shells out to `hc`.
-It only connects to an existing herdr-core socket. If none answers, it
-shows **clearly-labelled demo data** instead of failing — the sidebar
-header, status bar, and `--check` output always say which mode you are
-in and why.
+On TUI startup, if no herdr-core socket answers, herdr-rtui
+**auto-launches hc once** — `hc run --bg --name shell $SHELL`
+(`sh` if `$SHELL` is unset), which starts the core plus a default
+shell terminal — then retries the socket for ~5 s and connects to
+the real terminal. The hc binary comes from `hc_path` in settings
+(or `--hc-path`), else `$HC_BIN`, else `hc` on `PATH`. Disable with
+`"auto_launch_hc": false` in settings or `--no-auto-launch`.
+`--demo`, `--check`, and `--snapshot` **never launch** (`--check`
+only reports whether auto-launch would find an hc binary), and
+refresh/reconnect never re-launches — at most once per process.
+If hc is missing or the launch fails, it shows **clearly-labelled
+demo data** instead of failing — the sidebar header, status bar,
+and `--check` output always say which mode you are in and why.
 
 ```sh
 herdr-rtui --demo     # force demo data, ignore any hc socket
-herdr-rtui            # live if an hc socket answers, demo otherwise
+herdr-rtui            # live; auto-launches hc once if no socket answers
 herdr-rtui --check    # no TTY: print mode, config report, terminals, mod tree
 ```
 
@@ -377,6 +385,8 @@ for both, and herdr-app ignores keys it does not know.
 | `show_status_bar` (rtui extension) | Bottom mode/help status bar, `true` (default) / `false`; CLI `--no-status-bar` wins; non-boolean values reported in `--check`, fall back to `true` |
 | `show_tab_bar` (rtui extension) | `false` hides the Zellij-style top tab bar; CLI `--no-tab-bar` |
 | `show_status_bar` (rtui extension) | `false` hides the bottom mode/help status bar; CLI `--no-status-bar` |
+| `auto_launch_hc` (rtui extension) | Auto-launch hc at TUI startup when no socket answers, `true` (default) / `false`; CLI `--auto-launch` / `--no-auto-launch` wins; non-boolean values reported in `--check`, fall back to `true`. Never applies to `--demo` / `--check` / `--snapshot` |
+| `hc_path` (rtui extension) | hc binary for auto-launch: a path, or a bare name searched on `PATH`; CLI `--hc-path` wins, else `$HC_BIN`, else `hc` on `PATH` |
 | `prefix` (rtui extension) | Legacy hotkey prefix chord (default `ctrl+b`) |
 | `hotkeys` (rtui extension) | `false` to disable mod hotkeys, or `{enabled, disable: [...], remap: {...}}` |
 
@@ -580,7 +590,8 @@ submitted lines echo into it.
 
 A mod is a real ES module default-exporting a tree — or a render
 function for async/stateful mods. Start from the examples:
-[`mods/README.md`](../mods/README.md) indexes 23 runnable mods
+[`mods/README.md`](../mods/README.md) indexes 24 mods (23 runnable
+plus the converter fixture)
 (clock, agents dashboard, monitor, help, theme, layout, flowchart, counter,
 imports, async, compat, legacy hotkeys, …).
 
@@ -749,6 +760,7 @@ herdr-rtui --version
 herdr-rtui --check [--demo] [--mod <path>] [--config <path>] [--no-config]
 herdr-rtui --snapshot --demo         # one 100x30 frame as plain text
 herdr-rtui --changelog               # embedded changelog, plain text
+herdr-rtui --report-issue            # bug-report diagnostics + issue URL
 herdr-rtui --skill                   # agent-readable skill text
 convert-mod --help
 ```
@@ -757,17 +769,46 @@ convert-mod --help
 are not waited on), which makes them CI- and agent-friendly. Exit
 codes: `0` ok, `1` runtime/mod error, `2` unknown argument.
 
+### Report an issue
+
+Something broken? Step by step:
+
+1. Run `herdr-rtui --report-issue`. It probes like `--check`
+   (never launches hc) and prints markdown diagnostics — version,
+   OS/arch, hc connected or the demo reason, socket candidates
+   tried, config summary, mod, terminal/machine counts — plus a
+   prefilled new-issue URL. Exit code `0`; safe to pipe.
+2. Open the prefilled URL, or paste the markdown into
+   <https://github.com/shawn111/herdr-rtui/issues/new>.
+3. Add what you did, what you expected, and what happened. A
+   `--snapshot` frame helps for layout bugs.
+
+The report contains no terminal contents, no environment
+variables, and no secrets (home paths are shortened to `~`), and
+nothing is sent automatically — you review and paste it yourself.
+In-app version: `herdr-rtui --mod mods/report-issue/mod.js`
+shows the same steps with this session's version/status.
+
 ## Troubleshooting
 
 **It shows demo / no real terminal.**
-Demo means no `hc` socket answered — the tab bar says
-`○ demo — hc not found` and the sidebar `DEMO: no hc`. Step by step:
+Demo means no `hc` socket answered and auto-launch did not fix it
+— the tab bar says `○ demo — hc not found` and the sidebar
+`DEMO: no hc`; the status bar says why (`install hc`,
+`auto-launch failed`, or `socket not answering`). Step by step:
 
-1. `herdr-rtui --check` — read `hc socket candidates tried:` (every
-   path, `not found` vs `exists but failed`) and the printed next steps.
-2. `hc server status` — is the core running?
-3. No core/terminal yet? `hc run --bg --name shell sh` creates a
-   terminal (and may start the core), then `hc ls` lists it.
+1. Just run `herdr-rtui` (no `--demo`): with auto-launch on
+   (default) it runs `hc run --bg --name shell $SHELL` once and
+   connects. Still demo? Read the status-bar reason.
+2. `herdr-rtui --check` — it never launches, but reports
+   `auto-launch: enabled/disabled`, whether an hc binary was
+   found, and `hc socket candidates tried:` (every path,
+   `not found` vs `exists but failed`).
+3. `hc not found — install hc`: install herdr-core, or point
+   rtui at the binary: `"hc_path": "/path/to/hc"` in settings,
+   `--hc-path /path/to/hc`, or `$HC_BIN`.
+4. `hc server status` — is the core running? Manual start:
+   `hc run --bg --name shell sh`, then `hc ls` lists it.
 4. Socket at another path/session? `HC_SOCKET=/path/to/default.sock
    herdr-rtui --check`, or `--socket <path>` / `--session <name>`
    (session must match the running core).
@@ -775,11 +816,11 @@ Demo means no `hc` socket answered — the tab bar says
    (without `--demo`): sidebar lists real terminals, `Tab` switches
    pane, `Enter` focuses the terminal, typing + `Enter` sends a line,
    `Esc` goes back. In demo the same keys work, but lines only echo.
+6. Don't want auto-launch? `"auto_launch_hc": false` in settings
+   or `herdr-rtui --no-auto-launch`.
 
-On Windows demo is expected for now (no verified transport). rtui
-never auto-starts a server: there is no documented safe
-`hc server start` command in the verified CLI notes, and `hc run`
-creates a terminal, so starting hc stays an explicit user step.
+On Windows demo is expected for now (no verified transport), so
+auto-launch cannot connect there either.
 
 **Mod does not load / old tree stays.**
 That is by design on error: last good tree kept, error in status bar.
@@ -824,8 +865,11 @@ OS's "open anyway" flow, or build from source.
 **Does it need a GPU / display server?** No — character cells only,
 works over SSH and on headless machines.
 
-**Does it start or manage hc?** No. It connects to an existing socket
-or shows labelled demo data. It never shells out to `hc`.
+**Does it start or manage hc?** It auto-launches hc once at TUI
+startup if no socket answers (`hc run --bg --name shell $SHELL`;
+disable with `auto_launch_hc: false` / `--no-auto-launch`).
+`--demo` / `--check` / `--snapshot` never launch, and it does not
+manage/stop the core afterwards.
 
 **Can I use my herdr-app config and mods?** Config yes (same files,
 subset applied, rest reported). Mods mostly: compat layer runs
@@ -864,7 +908,8 @@ Numbered walkthroughs for each feature above. Demo mode needs no
    streaming; there are no raw keystrokes.
 
 ### #3 Real hc
-1. Start herdr-core yourself (rtui never starts a server).
+1. Run `herdr-rtui` — it auto-launches hc if no socket answers
+   (or start herdr-core yourself first).
 2. Run `herdr-rtui --check`; look for `hc: hc connected (<socket>)`.
    `demo data (<reason>)` means no socket answered — read the reason.
 3. Wrong session? `herdr-rtui --check --session <name>` or
@@ -931,7 +976,7 @@ Numbered walkthroughs for each feature above. Demo mode needs no
    presses mod buttons. Fallback: Shift+drag (terminal selection).
 
 ### #13 Gallery
-1. Open <https://shawn111.github.io/herdr-rtui/gallery.html> — all 23
+1. Open <https://shawn111.github.io/herdr-rtui/gallery.html> — all 24
    mods previewed from real `--snapshot --demo` frames.
 2. Copy a card's run command and paste it in a terminal.
 

@@ -20,7 +20,12 @@
 //! are ticked every loop iteration; the event-poll timeout
 //! shrinks to the next timer deadline so they fire on time
 //! without blocking input. Live updates: when hc answers, a
-//! background thread holds `events.subscribe` on a dedicated
+//! Auto-launch (issue #33): on TUI startup, if no hc socket
+//! answers, rtui runs `hc run --bg --name shell $SHELL` once
+//! (config `auto_launch_hc`, default on; `--no-auto-launch`
+//! disables) and retries the socket. `--demo`, `--check`, and
+//! `--snapshot` never launch; refresh/reconnect never
+//! re-launches. Background thread holds `events.subscribe` on a dedicated
 //! plain-mode connection (see hc.rs) and relevant fact changes
 //! refresh the snapshot + mods automatically, with reconnect
 //! backoff; demo mode has no subscription and says so.
@@ -56,8 +61,10 @@ const SKILL: &str = include_str!("../../../skills/herdr-rtui/SKILL.md");
 fn usage() -> &'static str {
     r#"herdr-rtui — Ratatui client for herdr-core (hc)
 Character cells only: no GPU, works over SSH. Connects to an
-existing hc socket, else clearly-labelled demo data. It never
-starts an hc server. User guide: docs/user-guide.md
+hc socket; if none answers at TUI startup it auto-launches hc
+once (hc run --bg --name shell $SHELL) and retries, else
+clearly-labelled demo data. --demo/--check/--snapshot never
+launch. User guide: docs/user-guide.md
 
 USAGE:
   herdr-rtui [OPTIONS]              run the TUI
@@ -67,7 +74,15 @@ USAGE:
 RUN:
   --mod <path>      mod.js to render (default: config mod,
                     else first discovered mod, else mods/example/mod.js)
-  --demo            force demo data (ignore any hc socket)
+  --demo            force demo data (ignore any hc socket,
+                    never auto-launch)
+  --auto-launch     auto-launch hc at TUI startup if no socket
+                    answers (default; or "auto_launch_hc": true
+                    in settings.json)
+  --no-auto-launch  never auto-launch hc; demo if no socket
+                    answers (or "auto_launch_hc": false)
+  --hc-path <path>  hc binary for auto-launch (else $HC_BIN,
+                    else hc on PATH; or "hc_path" in settings)
   --session <name>  hc session name (else $HC_SESSION, else default)
   --socket <path>   hc socket path (else $HC_SOCKET, else search)
 
@@ -99,6 +114,10 @@ DIAGNOSTICS:
                     vs demo + reason, terminals/machines, mod
                     tree; exit 0 ok, 1 error
   --snapshot        no TTY: render one 100x30 frame as plain text
+  --report-issue    print markdown diagnostics + a prefilled
+                    GitHub issue URL and exit (no terminal
+                    contents/secrets; in-app guide:
+                    --mod mods/report-issue/mod.js)
   --changelog       print the embedded changelog and exit
                     (in-app viewer: --mod mods/changelog/mod.js)
   --skill           print the agent skill text and exit
@@ -123,6 +142,7 @@ EXAMPLES:
   herdr-rtui --mod mods/example-clock/mod.js
   herdr-rtui --mod mods/legacy-hotkeys/mod.js   # ctrl+b prefix keys
   herdr-rtui --changelog                        # what's new, embedded
+  herdr-rtui --report-issue                     # bug-report diagnostics + URL
   herdr-rtui --mod mods/changelog/mod.js        # changelog viewer mod
   herdr-rtui --mod mods/files-diff/mod.js       # files + git diff of workdir
   herdr-rtui --theme ink --session work
@@ -150,6 +170,7 @@ struct Args {
     demo: bool,
     check: bool,
     snapshot: bool,
+    report_issue: bool,
     overrides: config::Overrides,
     /// Resolved after config load.
     cfg: config::Config,
@@ -162,11 +183,27 @@ impl Args {
             .or_else(|| self.cfg.default_mod.clone())
             .unwrap_or_else(|| PathBuf::from("mods/example/mod.js"))
     }
+    /// Plain probe: --check / --snapshot. Never launches hc.
     fn snapshot(&self) -> hc::Snapshot {
         hc::snapshot_with(
             self.demo,
             self.cfg.socket.as_deref(),
             self.cfg.session.as_deref(),
+        )
+    }
+    /// TUI snapshot: auto-launches hc once per process when no
+    /// socket answers (issue #33). `attempted` is owned by
+    /// run_tui so refresh/reconnect cannot spawn repeatedly.
+    fn snapshot_auto(&self, attempted: &mut bool) -> hc::Snapshot {
+        hc::snapshot_with_auto_launch(
+            self.demo,
+            self.cfg.socket.as_deref(),
+            self.cfg.session.as_deref(),
+            &hc::AutoLaunch {
+                enabled: self.cfg.auto_launch_hc,
+                hc_path: self.cfg.hc_path.clone(),
+            },
+            attempted,
         )
     }
 }
@@ -177,6 +214,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         demo: false,
         check: false,
         snapshot: false,
+        report_issue: false,
         overrides: config::Overrides::default(),
         cfg: config::Config::default(),
     };
@@ -201,6 +239,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
             "--check" => a.check = true,
             "--snapshot" => a.snapshot = true,
+            "--report-issue" => a.report_issue = true,
             "--demo" => a.demo = true,
             "--mod" => {
                 a.mod_path = Some(PathBuf::from(it.next().ok_or("--mod needs a path")?));
@@ -230,6 +269,12 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--socket" => {
                 a.overrides.socket =
                     Some(PathBuf::from(it.next().ok_or("--socket needs a path")?));
+            }
+            "--auto-launch" => a.overrides.auto_launch_hc = Some(true),
+            "--no-auto-launch" => a.overrides.auto_launch_hc = Some(false),
+            "--hc-path" => {
+                a.overrides.hc_path =
+                    Some(PathBuf::from(it.next().ok_or("--hc-path needs a path")?));
             }
             "--no-tab-bar" => a.overrides.show_tab_bar = Some(false),
             "--no-status-bar" => a.overrides.show_status_bar = Some(false),
@@ -582,6 +627,19 @@ fn check(args: &Args) -> Result<(), String> {
         println!("mod hotkey ignored: {n}");
     }
     println!("hc: {}", snap.source);
+    // --check reports auto-launch, it never launches.
+    println!(
+        "auto-launch: {} (TUI startup only; --check/--snapshot/--demo never launch)",
+        if args.cfg.auto_launch_hc { "enabled" } else { "disabled" }
+    );
+    if args.cfg.auto_launch_hc {
+        match hc::find_hc_binary(args.cfg.hc_path.as_deref()) {
+            Some(bin) => println!("auto-launch hc binary: {}", bin.display()),
+            None => println!(
+                "auto-launch hc binary: not found (checked hc_path, $HC_BIN, PATH) — install hc or set hc_path"
+            ),
+        }
+    }
     println!("hc socket candidates tried:");
     for d in &snap.diagnostic {
         println!("  - {d}");
@@ -591,8 +649,16 @@ fn check(args: &Args) -> Result<(), String> {
         if args.demo {
             println!("  1. You passed --demo; re-run without it: herdr-rtui --check");
         }
-        println!("  1. Check the core: hc server status");
-        println!("  2. No core/terminal yet? Create one (this may start the core):");
+        println!("  1. Just run the TUI: herdr-rtui");
+        if args.cfg.auto_launch_hc {
+            println!("     Auto-launch runs 'hc run --bg --name shell $SHELL' once");
+            println!("     if no socket answers, then connects to the real terminal.");
+        } else {
+            println!("     Auto-launch is disabled (auto_launch_hc/--no-auto-launch);");
+            println!("     remove that, or start hc yourself (step 2).");
+        }
+        println!("  2. Check/start the core manually:");
+        println!("       hc server status");
         println!("       hc run --bg --name shell sh");
         println!("       hc ls");
         println!("  3. Socket elsewhere? Point rtui at it:");
@@ -641,6 +707,133 @@ fn check(args: &Args) -> Result<(), String> {
         serde_json::to_string_pretty(&watcher.node).map_err(|e| e.to_string())?
     );
     println!("check: ok");
+    Ok(())
+}
+
+/// New-issue page the report points at (issue #38).
+const ISSUES_NEW_URL: &str = "https://github.com/shawn111/herdr-rtui/issues/new";
+
+/// Redact the home directory prefix to `~` so a pasted report
+/// does not carry a username. Pure: home is passed in.
+fn redact_home(text: &str, home: Option<&str>) -> String {
+    match home.filter(|h| h.len() > 1) {
+        Some(h) => text.replace(h, "~"),
+        None => text.to_string(),
+    }
+}
+
+/// RFC 3986 percent-encoding for query values (unreserved set
+/// kept verbatim, everything else %XX over UTF-8 bytes).
+fn url_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Markdown diagnostics body for `--report-issue`. Deliberately
+/// excludes terminal contents, environment variables and config
+/// file contents/paths: version, OS/arch, hc state, socket
+/// candidates, config summary, mod, counts only.
+fn report_markdown(args: &Args, snap: &hc::Snapshot, home: Option<&str>) -> String {
+    let cfg = &args.cfg;
+    let hc_state = if snap.live {
+        format!("connected — {}", redact_home(&snap.source, home))
+    } else if args.demo {
+        "demo (--demo passed; hc not probed for a real terminal)".to_string()
+    } else {
+        format!("demo — {}", redact_home(&snap.source, home))
+    };
+    let mut md = String::new();
+    md.push_str("## What happened\n\n<!-- what you did, expected, and saw -->\n\n");
+    md.push_str("## Diagnostics (`herdr-rtui --report-issue`)\n\n");
+    md.push_str(&format!("- herdr-rtui: {VERSION}\n"));
+    md.push_str(&format!(
+        "- platform: {} / {}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    md.push_str(&format!("- hc: {hc_state}\n"));
+    md.push_str(&format!(
+        "- auto-launch hc: {} (TUI startup only)\n",
+        if cfg.auto_launch_hc { "enabled" } else { "disabled" }
+    ));
+    md.push_str("- socket candidates tried:\n");
+    if snap.diagnostic.is_empty() {
+        md.push_str("  - (none recorded)\n");
+    }
+    for d in &snap.diagnostic {
+        md.push_str(&format!("  - {}\n", redact_home(d, home)));
+    }
+    md.push_str(&format!(
+        "- config: theme {} border_style {} padding {} tab_bar {} status_bar {} sidebar_width {} main_split {}\n",
+        cfg.palette.name,
+        cfg.border_style.name(),
+        cfg.padding,
+        cfg.show_tab_bar,
+        cfg.show_status_bar,
+        cfg.sidebar_width,
+        cfg.main_split
+    ));
+    md.push_str(&format!(
+        "- config keys: {} applied, {} recognized, {} unknown, {} errors\n",
+        cfg.report.applied.len(),
+        cfg.report.recognized.len(),
+        cfg.report.unknown.len(),
+        cfg.report.errors.len()
+    ));
+    md.push_str(&format!(
+        "- mod: {}\n",
+        redact_home(&args.mod_path().display().to_string(), home)
+    ));
+    md.push_str(&format!(
+        "- terminals: {} · machines: {}\n",
+        snap.terminals.len(),
+        snap.machines.len()
+    ));
+    md
+}
+
+/// Prefilled new-issue URL. Body is truncated so the URL stays
+/// usable; the full markdown is printed above it for pasting.
+fn report_issue_url(markdown: &str) -> String {
+    const MAX_BODY_CHARS: usize = 4000;
+    let body: String = if markdown.chars().count() > MAX_BODY_CHARS {
+        let cut: String = markdown.chars().take(MAX_BODY_CHARS).collect();
+        format!("{cut}\n\n<!-- truncated; paste the full --report-issue output -->\n")
+    } else {
+        markdown.to_string()
+    };
+    format!(
+        "{ISSUES_NEW_URL}?title={}&body={}",
+        url_encode(&format!("[bug] herdr-rtui {VERSION}: ")),
+        url_encode(&body)
+    )
+}
+
+/// `--report-issue`: plain probe (never launches hc, like
+/// --check), print markdown + prefilled URL, exit 0. Output
+/// goes through print_text so `| head` cannot panic.
+fn report_issue(args: &Args) -> Result<(), String> {
+    let snap = args.snapshot();
+    let home = std::env::var("HOME").ok();
+    let markdown = report_markdown(args, &snap, home.as_deref());
+    let mut out = String::new();
+    out.push_str("Paste this into a new issue (review it first — ");
+    out.push_str("no terminal contents, env vars or secrets included):\n\n");
+    out.push_str(&markdown);
+    out.push_str(&format!(
+        "\nPrefilled issue URL (open in a browser):\n{}\n",
+        report_issue_url(&markdown)
+    ));
+    out.push_str(&format!("New issue page: {ISSUES_NEW_URL}\n"));
+    print_text(&out);
     Ok(())
 }
 
@@ -1183,7 +1376,9 @@ fn chord_for_key(key: &crossterm::event::KeyEvent) -> Option<config::Chord> {
 }
 
 fn run_tui(mut args: Args) -> Result<(), String> {
-    let mut snap = args.snapshot();
+    // Auto-launch hc at most once per process (issue #33).
+    let mut auto_launch_attempted = false;
+    let mut snap = args.snapshot_auto(&mut auto_launch_attempted);
     let mut app = App::default();
     app.clamp(snap.terminals.len());
     refresh_output(&mut snap, app.selected);
@@ -1237,7 +1432,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                         .collect()
                 };
                 let selected_address = app.selected_address(&snap);
-                snap = args.snapshot();
+                snap = args.snapshot_auto(&mut auto_launch_attempted);
                 if let Some(address) = selected_address {
                     if let Some(i) =
                         snap.terminals.iter().position(|t| t.address == address)
@@ -1862,6 +2057,7 @@ mod tests {
             demo: true,
             check: true,
             snapshot: false,
+            report_issue: false,
             overrides: config::Overrides { no_config: true, ..Default::default() },
             cfg: config::Config::default(),
         };
@@ -1909,6 +2105,60 @@ mod tests {
             "{entries:?}"
         );
         assert!(entries.iter().any(|e| e.current && e.version == VERSION));
+    }
+
+    #[test]
+    fn report_issue_markdown_and_url() {
+        // Demo snapshot with a home path in diagnostics: report
+        // carries version/platform/hc reason/counts, redacts
+        // home, and never includes terminal output.
+        let args = Args {
+            mod_path: Some(PathBuf::from("mods/report-issue/mod.js")),
+            demo: false,
+            check: false,
+            snapshot: false,
+            report_issue: true,
+            overrides: config::Overrides { no_config: true, ..Default::default() },
+            cfg: config::Config::default(),
+        };
+        let snap = hc::Snapshot {
+            source: "demo (hc not found — start hc or set HC_SOCKET)".into(),
+            live: false,
+            terminals: vec![hc::Entry {
+                label: "t1".into(),
+                detail: "shell".into(),
+                address: "t1".into(),
+                output: vec!["SECRET-TERMINAL-OUTPUT".into()],
+                cwd: None,
+            }],
+            machines: vec![],
+            socket: None,
+            diagnostic: vec!["/home/someone/.local/state/herdr-core/default/default.sock — not found".into()],
+            hc_missing: true,
+        };
+        let md = report_markdown(&args, &snap, Some("/home/someone"));
+        assert!(md.contains(&format!("herdr-rtui: {VERSION}")), "{md}");
+        assert!(md.contains("hc: demo —"), "{md}");
+        assert!(md.contains("~/.local/state/herdr-core"), "{md}");
+        assert!(!md.contains("/home/someone"), "{md}");
+        assert!(!md.contains("SECRET-TERMINAL-OUTPUT"), "{md}");
+        assert!(md.contains("terminals: 1"), "{md}");
+        assert!(md.contains("mod: mods/report-issue/mod.js"), "{md}");
+
+        let url = report_issue_url(&md);
+        assert!(url.starts_with("https://github.com/shawn111/herdr-rtui/issues/new?title="), "{url}");
+        assert!(url.contains("&body="), "{url}");
+        assert!(!url.contains(' '), "URL must be encoded: {url}");
+        assert!(url.contains("%23%23%20Diagnostics"), "{url}");
+
+        // Long bodies truncate with a paste-full-output note.
+        let long = "x".repeat(10_000);
+        let url = report_issue_url(&long);
+        assert!(url.len() < 6_000, "{}", url.len());
+        assert!(url.contains("truncated"), "{url}");
+
+        assert_eq!(url_encode("a b/c?d=e&f"), "a%20b%2Fc%3Fd%3De%26f");
+        assert!(usage().contains("--report-issue"));
     }
 
     #[test]
@@ -2193,6 +2443,8 @@ fn main() {
     };
     let result = if args.snapshot {
         snapshot(&args)
+    } else if args.report_issue {
+        report_issue(&args)
     } else if args.check {
         check(&args)
     } else {

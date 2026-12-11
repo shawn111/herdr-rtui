@@ -54,7 +54,7 @@ use serde_json::Value;
 use serde_json::json;
 #[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -676,8 +676,9 @@ fn missing_hc_snapshot(diagnostic: Vec<String>, any_socket_existed: bool) -> Sna
     snap
 }
 
-/// Live hc if a socket answers, otherwise clearly-labelled demo data.
-/// Never starts a server, never runs `hc` as a subprocess.
+/// Live hc if a socket answers, otherwise clearly-labelled demo
+/// data. This probe never starts anything; auto-launch is the
+/// separate, explicit `snapshot_with_auto_launch` path (TUI only).
 #[allow(dead_code)]
 pub fn snapshot(force_demo: bool) -> Snapshot {
     snapshot_with(force_demo, None, None)
@@ -738,6 +739,279 @@ pub fn snapshot_with(
             vec!["Windows: no verified hc transport yet".into()];
         snap.hc_missing = true;
         snap
+    }
+}
+
+
+/// Auto-launch settings (issue #33): when the TUI starts and no
+/// hc socket answers, run `hc run --bg --name shell <shell>`
+/// once — that starts the core (if needed) plus a default shell
+/// terminal — then retry the socket. `--demo`, `--check`, and
+/// `--snapshot` never launch; reconnect/refresh never re-launches
+/// (the caller owns the once-per-process `attempted` flag).
+#[derive(Debug, Clone)]
+pub struct AutoLaunch {
+    pub enabled: bool,
+    /// Configured hc binary (`hc_path` / `--hc-path`): a path,
+    /// or a bare name searched on PATH. None = $HC_BIN, else
+    /// `hc` on PATH.
+    pub hc_path: Option<PathBuf>,
+}
+
+impl Default for AutoLaunch {
+    fn default() -> Self {
+        AutoLaunch { enabled: true, hc_path: None }
+    }
+}
+
+/// How long to wait for `hc run` to exit + its socket to answer.
+const AUTO_LAUNCH_WAIT: Duration = Duration::from_secs(5);
+const AUTO_LAUNCH_POLL: Duration = Duration::from_millis(100);
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// Resolve one candidate: a value containing a path separator is
+/// used as-is (must be executable); a bare name is searched on
+/// PATH (from `path_var`, `:`-separated on Unix).
+fn resolve_binary(candidate: &Path, path_var: Option<&str>) -> Option<PathBuf> {
+    if candidate.components().count() > 1 {
+        return is_executable(candidate).then(|| candidate.to_path_buf());
+    }
+    let path_var = path_var?;
+    #[cfg(unix)]
+    let sep = ':';
+    #[cfg(not(unix))]
+    let sep = ';';
+    for dir in path_var.split(sep).filter(|d| !d.is_empty()) {
+        let p = PathBuf::from(dir).join(candidate);
+        if is_executable(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Find the hc binary: configured `hc_path`, else $HC_BIN, else
+/// `hc` on PATH. An explicit-but-missing hc_path/$HC_BIN does
+/// not silently fall through to a different binary — the user
+/// named that one, so report not-found and let them fix it.
+pub fn find_hc_binary(configured: Option<&Path>) -> Option<PathBuf> {
+    find_hc_binary_from(configured, &|v| std::env::var(v).ok())
+}
+
+fn find_hc_binary_from(
+    configured: Option<&Path>,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    let path_var = get("PATH");
+    if let Some(p) = configured {
+        return resolve_binary(p, path_var.as_deref());
+    }
+    if let Some(p) = get("HC_BIN").filter(|v| !v.is_empty()) {
+        return resolve_binary(Path::new(&p), path_var.as_deref());
+    }
+    resolve_binary(Path::new("hc"), path_var.as_deref())
+}
+
+/// The shell for the default terminal: $SHELL when set (used
+/// verbatim, e.g. /bin/zsh), else `sh`.
+fn launch_shell(get: &dyn Fn(&str) -> Option<String>) -> String {
+    get("SHELL")
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "sh".into())
+}
+
+/// Command construction, pure for tests:
+/// `hc run --bg --name shell <shell>`.
+fn launch_args(shell: &str) -> Vec<String> {
+    ["run", "--bg", "--name", "shell", shell]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// Decision, pure for tests: launch only from the TUI path
+/// (caller guarantees not --demo/--check/--snapshot), only when
+/// enabled, only when hc is actually missing, and only once.
+fn should_auto_launch(
+    force_demo: bool,
+    enabled: bool,
+    snap: &Snapshot,
+    attempted: bool,
+) -> bool {
+    !force_demo && enabled && !snap.live && snap.hc_missing && !attempted
+}
+
+/// Run `hc run --bg --name shell <shell>` and wait for it to
+/// exit, bounded by `wait` (kill on timeout — startup must
+/// never hang). Session/socket overrides are passed as
+/// $HC_SESSION/$HC_SOCKET so the launched core is the one the
+/// probe is looking for. Output is discarded; the exit status
+/// is the diagnostic.
+fn run_hc_launch(
+    binary: &Path,
+    shell: &str,
+    socket_override: Option<&Path>,
+    session_override: Option<&str>,
+    wait: Duration,
+) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(binary);
+    cmd.args(launch_args(shell))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(session) = session_override {
+        cmd.env("HC_SESSION", session);
+    }
+    if let Some(socket) = socket_override {
+        cmd.env("HC_SOCKET", socket);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("could not run {}: {e}", binary.display()))?;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(format!("{} exited with {status}", binary.display()))
+            }
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{} did not exit within {}s (killed)",
+                    binary.display(),
+                    wait.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(AUTO_LAUNCH_POLL),
+            Err(e) => return Err(format!("waiting for {}: {e}", binary.display())),
+        }
+    }
+}
+
+/// Demo snapshot for an auto-launch outcome: the reason (and
+/// remedy) rides in `source` for the tab/status bars, the probe
+/// diagnostic is preserved, `hc_missing` stays true.
+fn auto_launch_demo(mut diagnostic: Vec<String>, note: String, reason: String) -> Snapshot {
+    diagnostic.push(note);
+    let mut snap = demo_snapshot(&reason);
+    snap.diagnostic = diagnostic;
+    snap.hc_missing = true;
+    snap
+}
+
+/// TUI startup snapshot with auto-launch (issue #33). Probes
+/// first; if no hc answers and auto-launch is enabled and not
+/// yet attempted this process, launches hc once and retries
+/// the socket for up to ~5 s. Every failure path falls back to
+/// clearly-labelled demo — never a crash, never a hang.
+/// `attempted` is set before spawning, so refresh/reconnect
+/// can never spawn a second core.
+pub fn snapshot_with_auto_launch(
+    force_demo: bool,
+    socket_override: Option<&Path>,
+    session_override: Option<&str>,
+    auto: &AutoLaunch,
+    attempted: &mut bool,
+) -> Snapshot {
+    snapshot_with_auto_launch_wait(
+        force_demo,
+        socket_override,
+        session_override,
+        auto,
+        attempted,
+        AUTO_LAUNCH_WAIT,
+    )
+}
+
+fn snapshot_with_auto_launch_wait(
+    force_demo: bool,
+    socket_override: Option<&Path>,
+    session_override: Option<&str>,
+    auto: &AutoLaunch,
+    attempted: &mut bool,
+    wait: Duration,
+) -> Snapshot {
+    let snap = snapshot_with(force_demo, socket_override, session_override);
+    if !should_auto_launch(force_demo, auto.enabled, &snap, *attempted) {
+        return snap;
+    }
+    *attempted = true;
+    #[cfg(not(unix))]
+    {
+        let _ = (socket_override, session_override, wait);
+        return auto_launch_demo(
+            snap.diagnostic,
+            "auto-launch: no verified hc transport on this platform".into(),
+            "hc not found — install hc (auto-launch unavailable on this platform)".into(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        let Some(binary) = find_hc_binary(auto.hc_path.as_deref()) else {
+            let named = auto
+                .hc_path
+                .as_ref()
+                .map(|p| format!(" (hc_path={})", p.display()))
+                .unwrap_or_default();
+            return auto_launch_demo(
+                snap.diagnostic,
+                format!("auto-launch: no hc binary found{named} (checked hc_path, $HC_BIN, PATH)"),
+                "hc not found — install hc, or set hc_path / $HC_BIN".into(),
+            );
+        };
+        let shell = launch_shell(&|v| std::env::var(v).ok());
+        let launch_note = format!(
+            "auto-launch: {} {}",
+            binary.display(),
+            launch_args(&shell).join(" ")
+        );
+        if let Err(e) =
+            run_hc_launch(&binary, &shell, socket_override, session_override, wait)
+        {
+            return auto_launch_demo(
+                snap.diagnostic,
+                format!("{launch_note} — failed: {e}"),
+                format!(
+                    "hc auto-launch failed ({e}) — demo; try: hc run --bg --name shell {shell}"
+                ),
+            );
+        }
+        // Core may need a moment to create its socket: retry
+        // the probe until the wait budget runs out.
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            let retry = snapshot_with(false, socket_override, session_override);
+            if retry.live {
+                let mut retry = retry;
+                retry.source = format!("{} — auto-launched", retry.source);
+                retry.diagnostic.push(format!("{launch_note} — ok"));
+                return retry;
+            }
+            if std::time::Instant::now() >= deadline {
+                return auto_launch_demo(
+                    retry.diagnostic,
+                    format!("{launch_note} — ran, but no socket answered"),
+                    "hc auto-launched but socket not answering — check: hc server status / HC_SOCKET"
+                        .into(),
+                );
+            }
+            std::thread::sleep(AUTO_LAUNCH_POLL);
+        }
     }
 }
 
@@ -1029,4 +1303,220 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn auto_launch_decision_and_command() {
+        let missing = missing_hc_snapshot(vec![], false);
+        let live = Snapshot { live: true, hc_missing: false, ..missing.clone() };
+        assert!(should_auto_launch(false, true, &missing, false));
+        assert!(!should_auto_launch(true, true, &missing, false), "--demo never launches");
+        assert!(!should_auto_launch(false, false, &missing, false), "disabled");
+        assert!(!should_auto_launch(false, true, &live, false), "already live");
+        assert!(!should_auto_launch(false, true, &missing, true), "once per process");
+        assert_eq!(
+            launch_args("/bin/zsh"),
+            vec!["run", "--bg", "--name", "shell", "/bin/zsh"]
+        );
+        let env = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> =
+                pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            move |var: &str| pairs.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone())
+        };
+        assert_eq!(launch_shell(&env(&[("SHELL", "/bin/fish")])), "/bin/fish");
+        assert_eq!(launch_shell(&env(&[])), "sh");
+        assert_eq!(launch_shell(&env(&[("SHELL", "  ")])), "sh");
+    }
+
+    #[cfg(unix)]
+    fn fake_hc(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("hc");
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_hc_binary_order() {
+        let dir = std::env::temp_dir()
+            .join(format!("rtui-hc-find-{}", std::process::id()));
+        let bin = fake_hc(&dir, "#!/bin/sh\nexit 0\n");
+        let get = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> =
+                pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            move |var: &str| pairs.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone())
+        };
+        // Configured path wins; bare name searches PATH.
+        assert_eq!(find_hc_binary_from(Some(&bin), &get(&[])), Some(bin.clone()));
+        assert_eq!(
+            find_hc_binary_from(None, &get(&[("PATH", dir.to_str().unwrap())])),
+            Some(bin.clone())
+        );
+        // $HC_BIN beats PATH; explicit-but-missing does not fall through.
+        assert_eq!(
+            find_hc_binary_from(None, &get(&[
+                ("HC_BIN", bin.to_str().unwrap()),
+                ("PATH", "/nonexistent"),
+            ])),
+            Some(bin.clone())
+        );
+        assert_eq!(
+            find_hc_binary_from(Some(Path::new("/nonexistent/hc")), &get(&[
+                ("PATH", dir.to_str().unwrap()),
+            ])),
+            None
+        );
+        assert_eq!(find_hc_binary_from(None, &get(&[("PATH", "/nonexistent")])), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Fake hc that records its invocation but creates no
+    /// socket: auto-launch runs once, falls back to labelled
+    /// demo, and a second call (refresh) does not re-spawn.
+    #[cfg(unix)]
+    #[test]
+    fn auto_launch_fake_hc_once_then_demo() {
+        let dir = std::env::temp_dir()
+            .join(format!("rtui-hc-launch-{}", std::process::id()));
+        let record = dir.join("invocations.txt");
+        let bin = fake_hc(
+            &dir,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                record.display()
+            ),
+        );
+        let socket = dir.join("default.sock");
+        let auto = AutoLaunch { enabled: true, hc_path: Some(bin) };
+        let mut attempted = false;
+        let snap = snapshot_with_auto_launch_wait(
+            false,
+            Some(&socket),
+            None,
+            &auto,
+            &mut attempted,
+            Duration::from_millis(300),
+        );
+        assert!(attempted);
+        assert!(!snap.live && snap.hc_missing);
+        assert!(snap.source.contains("auto-launched but socket not answering"), "{}", snap.source);
+        let snap = snapshot_with_auto_launch_wait(
+            false,
+            Some(&socket),
+            None,
+            &auto,
+            &mut attempted,
+            Duration::from_millis(300),
+        );
+        assert!(!snap.live);
+        let invocations = std::fs::read_to_string(&record).unwrap();
+        assert_eq!(invocations.lines().count(), 1, "launched exactly once: {invocations}");
+        assert!(invocations.starts_with("run --bg --name shell "), "{invocations}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Fake hc that serves the socket (python3 unix-socket
+    /// JSON-RPC stub): auto-launch connects to a real snapshot.
+    #[cfg(unix)]
+    #[test]
+    fn auto_launch_fake_hc_connects() {
+        let dir = std::env::temp_dir()
+            .join(format!("rtui-hc-launch-live-{}", std::process::id()));
+        let record = dir.join("invocations.txt");
+        let pidfile = dir.join("server.pid");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{record}'\n\
+             python3 - \"$HC_SOCKET\" <<'PYEOF' &\n\
+             import socket, sys, json, os\n\
+             path = sys.argv[1]\n\
+             try: os.unlink(path)\n\
+             except OSError: pass\n\
+             srv = socket.socket(socket.AF_UNIX)\n\
+             srv.bind(path); srv.listen(5)\n\
+             for _ in range(10):\n\
+             \x20   c, _ = srv.accept(); f = c.makefile('rw')\n\
+             \x20   for line in f:\n\
+             \x20       req = json.loads(line)\n\
+             \x20       result = {{\"terminals\": [{{\"address\": \"t1\", \"name\": \"shell\", \"status\": {{\"state\": \"idle\"}}}}], \"machines\": []}} if req[\"method\"] == \"terminal.list\" else {{\"machines\": []}}\n\
+             \x20       f.write(json.dumps({{\"jsonrpc\": \"2.0\", \"id\": req[\"id\"], \"result\": result}}) + \"\\n\"); f.flush()\n\
+             \x20   c.close()\n\
+             PYEOF\n\
+             echo $! > '{pidfile}'\n\
+             exit 0\n",
+            record = record.display(),
+            pidfile = pidfile.display(),
+        );
+        let bin = fake_hc(&dir, &script);
+        let socket = dir.join("default.sock");
+        let auto = AutoLaunch { enabled: true, hc_path: Some(bin) };
+        let mut attempted = false;
+        let snap = snapshot_with_auto_launch_wait(
+            false,
+            Some(&socket),
+            None,
+            &auto,
+            &mut attempted,
+            Duration::from_secs(5),
+        );
+        if let Ok(pid) = std::fs::read_to_string(&pidfile) {
+            let _ = std::process::Command::new("kill")
+                .arg(pid.trim())
+                .status();
+        }
+        assert!(snap.live, "source: {} diagnostic: {:?}", snap.source, snap.diagnostic);
+        assert!(snap.source.contains("auto-launched"), "{}", snap.source);
+        assert_eq!(snap.terminals.len(), 1);
+        assert_eq!(snap.terminals[0].label, "t1 shell");
+        let invocations = std::fs::read_to_string(&record).unwrap();
+        assert_eq!(invocations.lines().count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_launch_missing_or_failing_hc_is_demo_not_crash() {
+        let dir = std::env::temp_dir()
+            .join(format!("rtui-hc-launch-fail-{}", std::process::id()));
+        let socket = dir.join("default.sock");
+        // Missing binary: install guidance in the status source.
+        let auto = AutoLaunch {
+            enabled: true,
+            hc_path: Some(PathBuf::from("/nonexistent/hc")),
+        };
+        let mut attempted = false;
+        let snap = snapshot_with_auto_launch_wait(
+            false, Some(&socket), None, &auto, &mut attempted,
+            Duration::from_millis(300),
+        );
+        assert!(!snap.live && snap.hc_missing);
+        assert!(snap.source.contains("install hc"), "{}", snap.source);
+        // Failing binary: error in source, demo fallback.
+        let bin = fake_hc(&dir, "#!/bin/sh\nexit 3\n");
+        let auto = AutoLaunch { enabled: true, hc_path: Some(bin) };
+        let mut attempted = false;
+        let snap = snapshot_with_auto_launch_wait(
+            false, Some(&socket), None, &auto, &mut attempted,
+            Duration::from_millis(300),
+        );
+        assert!(!snap.live && snap.hc_missing);
+        assert!(snap.source.contains("auto-launch failed"), "{}", snap.source);
+        // Disabled / --demo: no attempt recorded.
+        let auto = AutoLaunch { enabled: false, hc_path: None };
+        let mut attempted = false;
+        let snap = snapshot_with_auto_launch_wait(
+            false, Some(&socket), None, &auto, &mut attempted,
+            Duration::from_millis(300),
+        );
+        assert!(!snap.live && !attempted);
+        let auto = AutoLaunch::default();
+        let snap = snapshot_with_auto_launch_wait(
+            true, Some(&socket), None, &auto, &mut attempted,
+            Duration::from_millis(300),
+        );
+        assert!(!snap.live && !snap.hc_missing && !attempted);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
 }

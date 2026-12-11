@@ -43,7 +43,8 @@
 //! The rtui home uses the same file names/format, plus rtui-only
 //! settings keys (`mod`, `layout`, `session`, `socket`,
 //! `sidebar_width`, `border_style`, `padding`, `show_tab_bar`,
-//! `show_status_bar`, `hotkeys` enable/disable/remap). Unknown keys
+//! `show_status_bar`, `auto_launch_hc`, `hc_path`, `hotkeys`
+//! enable/disable/remap). Unknown keys
 //! are ignored and reported, never fatal; malformed files are
 //! reported and that layer falls back to defaults.
 
@@ -359,6 +360,14 @@ pub struct Config {
     pub show_tab_bar: bool,
     /// Bottom mode/help status bar (rtui extension). Default true.
     pub show_status_bar: bool,
+    /// Auto-launch hc on TUI startup when no socket answers
+    /// (rtui extension, issue #33). Default true; never applies
+    /// to `--demo` / `--check` / `--snapshot`.
+    pub auto_launch_hc: bool,
+    /// hc binary for auto-launch (rtui extension): a path, or a
+    /// bare name searched on PATH. None = $HC_BIN, else `hc`
+    /// on PATH.
+    pub hc_path: Option<PathBuf>,
     /// Default mod path from config/discovery, if any.
     pub default_mod: Option<PathBuf>,
     pub session: Option<String>,
@@ -389,6 +398,8 @@ impl Default for Config {
             padding: 0,
             show_tab_bar: true,
             show_status_bar: true,
+            auto_launch_hc: true,
+            hc_path: None,
             default_mod: None,
             session: None,
             socket: None,
@@ -413,6 +424,8 @@ pub struct Overrides {
     pub padding: Option<String>,
     pub show_tab_bar: Option<bool>,
     pub show_status_bar: Option<bool>,
+    pub auto_launch_hc: Option<bool>,
+    pub hc_path: Option<PathBuf>,
     pub session: Option<String>,
     pub socket: Option<PathBuf>,
     pub no_config: bool,
@@ -485,6 +498,7 @@ const APPLIED_KEYS: &[&str] = &[
     "theme", "appearance", "colors", "layout", "mod", "session", "socket",
     "sidebar_width", "hotkeys", "prefix", "border_style", "padding",
     "show_tab_bar", "show_status_bar", "main_split",
+    "auto_launch_hc", "hc_path",
 ];
 const RECOGNIZED_KEYS: &[&str] = &[
     "zoom", "sounds", "core", "wsl", "font", "font_size", "font_weight",
@@ -659,6 +673,16 @@ impl Config {
         }
         if let Some(b) = over.show_status_bar {
             self.set_show_bar("show_status_bar", b, "cli");
+        }
+        if let Some(b) = over.auto_launch_hc {
+            self.auto_launch_hc = b;
+            self.report.applied.push(format!("auto_launch_hc={b} (cli)"));
+        }
+        if let Some(p) = &over.hc_path {
+            self.hc_path = Some(p.clone());
+            self.report
+                .applied
+                .push(format!("hc_path={} (cli)", p.display()));
         }
         if let Some(s) = &over.session {
             self.session = Some(s.clone());
@@ -881,6 +905,36 @@ impl Config {
                 }
             }
         }
+        if let Some(v) = settings.get("auto_launch_hc") {
+            match v.as_bool() {
+                Some(b) => {
+                    self.auto_launch_hc = b;
+                    self.report
+                        .applied
+                        .push(format!("auto_launch_hc={b} (settings)"));
+                }
+                None => {
+                    self.auto_launch_hc = true;
+                    self.report.errors.push(
+                        "auto_launch_hc must be a boolean (true|false); falling back to true"
+                            .into(),
+                    );
+                }
+            }
+        }
+        if let Some(v) = settings.get("hc_path") {
+            match v.as_str().filter(|s| !s.is_empty()) {
+                Some(path) => {
+                    self.hc_path = Some(PathBuf::from(path));
+                    self.report
+                        .applied
+                        .push(format!("hc_path={path} (settings)"));
+                }
+                None => self.report.errors.push(
+                    "hc_path must be a non-empty string (path or name on PATH); ignoring".into(),
+                ),
+            }
+        }
         if let Some(w) = settings.get("sidebar_width").and_then(|v| v.as_u64()) {
             self.sidebar_width = (w as u16).clamp(12, 60);
         }
@@ -1085,13 +1139,18 @@ impl Config {
         );
         println!("config: prefix {}", self.prefix.describe());
         println!(
-            "config: border_style {} padding {} show_tab_bar {} show_status_bar {} sidebar_width {} main_split {} border {} focus {}",
+            "config: border_style {} padding {} show_tab_bar {} show_status_bar {} sidebar_width {} main_split {} auto_launch_hc {} hc_path {} border {} focus {}",
             self.border_style.name(),
             self.padding,
             self.show_tab_bar,
             self.show_status_bar,
             self.sidebar_width,
             self.main_split,
+            self.auto_launch_hc,
+            self.hc_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "-".into()),
             self.palette.border,
             self.palette.focus
         );
@@ -1442,4 +1501,43 @@ mod tests {
         let cfg = Config::load(&over);
         assert!(cfg.persist_layout(30, 100).is_err());
     }
+    #[test]
+    fn auto_launch_config_cli_and_default() {
+        assert!(Config::default().auto_launch_hc, "on by default");
+        assert_eq!(Config::default().hc_path, None);
+        let app = tmp("launch-app");
+        let rtui = tmp("launch-rtui");
+        write(
+            &rtui.join("settings.json"),
+            r#"{"auto_launch_hc":false,"hc_path":"/opt/hc/bin/hc"}"#,
+        );
+        let over = Overrides { app_home: Some(app.clone()), rtui_home: Some(rtui.clone()), ..Default::default() };
+        let cfg = Config::load(&over);
+        assert!(!cfg.auto_launch_hc);
+        assert_eq!(cfg.hc_path, Some(PathBuf::from("/opt/hc/bin/hc")));
+        assert!(cfg.report.applied.iter().any(|a| a.contains("auto_launch_hc=false")), "{:?}", cfg.report.applied);
+        assert!(!cfg.report.unknown.contains(&"auto_launch_hc".to_string()));
+        assert!(!cfg.report.unknown.contains(&"hc_path".to_string()));
+        // CLI wins both ways.
+        let over = Overrides {
+            auto_launch_hc: Some(true),
+            hc_path: Some(PathBuf::from("my-hc")),
+            ..over
+        };
+        let cfg = Config::load(&over);
+        assert!(cfg.auto_launch_hc);
+        assert_eq!(cfg.hc_path, Some(PathBuf::from("my-hc")));
+        // Invalid: reported, fall back (true / None), never fatal.
+        write(&rtui.join("settings.json"), r#"{"auto_launch_hc":"yes","hc_path":42}"#);
+        let cfg = Config::load(&Overrides {
+            app_home: Some(app),
+            rtui_home: Some(rtui),
+            ..Default::default()
+        });
+        assert!(cfg.auto_launch_hc);
+        assert_eq!(cfg.hc_path, None);
+        assert!(cfg.report.errors.iter().any(|e| e.contains("auto_launch_hc")), "{:?}", cfg.report.errors);
+        assert!(cfg.report.errors.iter().any(|e| e.contains("hc_path")), "{:?}", cfg.report.errors);
+    }
+
 }
