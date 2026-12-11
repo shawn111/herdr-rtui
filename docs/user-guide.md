@@ -235,7 +235,10 @@ important lines:
 
 ```text
 hc: hc connected (/run/user/1000/herdr-core/default.sock)   # live
-hc: demo data (no hc socket found)                          # demo + reason
+hc: demo data (hc not found — start hc or set HC_SOCKET)    # demo + remedy
+hc socket candidates tried:
+  - /run/user/1000/herdr-core/default.sock — not found
+next steps for a real terminal (not demo): …               # exact commands
 events: demo (no subscription; TUI subscribes when live)
 terminals (3):
   t1 claude — working (demo) (4 output lines)
@@ -275,8 +278,10 @@ top border, focused pane accent+bold, unfocused dim) — and a
 status/help bar (bottom). The tab bar's rounded active tab
 (`╭ main ╮`) and the dim `terminals` / `mods` / `layouts` labels
 are chrome for the one surface rtui has today, not yet switchable
-workspaces; the right end shows `● hc live` or `○ demo`. The
-status bar leads with the mode pill (`NORMAL`, or `PANE` with the
+workspaces; the right end shows `● hc live`, `○ demo`, or
+`○ demo — hc not found` when no core answered (the status bar then
+also says `demo: hc not found — start hc / set HC_SOCKET`). The
+status bar leads with the mode pill (`NORMAL` sidebar / `MOD`, or `PANE` with the
 input line while a pane is focused), key hints, and the terminal
 count, then last action/error, event state (`events: live` /
 `reconnecting` / `demo`), mod reload count, data source
@@ -285,14 +290,15 @@ bar with `show_tab_bar` / `show_status_bar` (below).
 
 | Key / action | What it does |
 | --- | --- |
+| `Tab` / `Shift-Tab` | Switch pane: sidebar → mod → terminal (PTY) pane, and back |
 | `j` / `Down`, `k` / `Up` | Select terminal in the sidebar |
 | `Enter` | Focus the selected terminal's PTY pane |
-| typing + `Enter` (focused) | Submit a line to the terminal |
-| `Backspace` (focused) | Edit the line buffer |
-| `Esc` (focused) | Unfocus the pane |
+| typing + `Enter` (PANE) | Submit a line to the terminal (demo: echoes, labelled not sent) |
+| `Backspace` (PANE) | Edit the line buffer |
+| `Esc` (MOD/PANE) | Back to the sidebar |
 | `r` | Refresh snapshot + mod data |
-| `q` / `Esc` (unfocused) | Quit |
-| Mouse click | Click mod buttons (`refresh`, `quit`, mod `.on_click` handlers) |
+| `q` / `Esc` (sidebar) | Quit |
+| Mouse click | Focus the clicked pane; sidebar click also selects that terminal; mod buttons (`refresh`, `quit`, `.on_click`) still click |
 | Mouse left-drag | Select text over the frame; copies on release (OSC 52) |
 | Mouse drag separator | Drag the sidebar/main border to resize the sidebar (16 cells – 60% of width); drag the horizontal border of a split main area to resize the split (20–80%). One cell of grab tolerance; release saves to settings.json |
 | `[` / `]` | Narrow / widen the sidebar by 2 cells (saved) |
@@ -753,13 +759,27 @@ codes: `0` ok, `1` runtime/mod error, `2` unknown argument.
 
 ## Troubleshooting
 
-**It says demo data, but hc is running.**
-Run `herdr-rtui --check` and read the reason in brackets. Check the
-session name (`--session`, `session` setting, `$HC_SESSION`) matches
-the running core, and the socket path (`--socket`, `socket` setting,
-`$HC_SOCKET`, search order above). On Windows this is expected for now
-(no verified transport). rtui never starts a server — start `hc`
-yourself first.
+**It shows demo / no real terminal.**
+Demo means no `hc` socket answered — the tab bar says
+`○ demo — hc not found` and the sidebar `DEMO: no hc`. Step by step:
+
+1. `herdr-rtui --check` — read `hc socket candidates tried:` (every
+   path, `not found` vs `exists but failed`) and the printed next steps.
+2. `hc server status` — is the core running?
+3. No core/terminal yet? `hc run --bg --name shell sh` creates a
+   terminal (and may start the core), then `hc ls` lists it.
+4. Socket at another path/session? `HC_SOCKET=/path/to/default.sock
+   herdr-rtui --check`, or `--socket <path>` / `--session <name>`
+   (session must match the running core).
+5. When `--check` says `hc connected (<socket>)`, run `herdr-rtui`
+   (without `--demo`): sidebar lists real terminals, `Tab` switches
+   pane, `Enter` focuses the terminal, typing + `Enter` sends a line,
+   `Esc` goes back. In demo the same keys work, but lines only echo.
+
+On Windows demo is expected for now (no verified transport). rtui
+never auto-starts a server: there is no documented safe
+`hc server start` command in the verified CLI notes, and `hc run`
+creates a terminal, so starting hc stays an explicit user step.
 
 **Mod does not load / old tree stays.**
 That is by design on error: last good tree kept, error in status bar.
@@ -777,9 +797,11 @@ but has no cell equivalent. Malformed JSON is reported with the file
 path and that layer falls back.
 
 **Keys do nothing / typing is stolen.**
-While the PTY pane is focused, plain keys type into the line buffer;
-only prefix and ctrl/alt/cmd chords dispatch. `Esc` unfocuses, then
-`q` quits. Check `keys.json` conflicts and `hotkeys` disable/remap in
+Check the mode pill: `NORMAL` sidebar, `MOD`, `PANE` terminal.
+`Tab`/`Shift-Tab` switch pane, `Enter` jumps to the terminal pane,
+mouse click focuses a pane (sidebar click selects). While `PANE`,
+plain keys type into the line buffer; only prefix and ctrl/alt/cmd
+chords dispatch. `Esc` goes back to the sidebar, then `q` quits. Check `keys.json` conflicts and `hotkeys` disable/remap in
 settings; `--check` lists accepted/ignored bindings and mod hotkeys.
 
 **Send seems slow or fails.**
@@ -833,9 +855,11 @@ Numbered walkthroughs for each feature above. Demo mode needs no
 
 ### #2 PTY pane
 1. Run `herdr-rtui --demo` (or plain `herdr-rtui` against live hc).
-2. `j`/`k` select a terminal; `Enter` focuses its PTY pane.
+2. `j`/`k` select a terminal; `Tab` cycles sidebar → mod → PTY
+   pane (`Shift-Tab` back), `Enter` jumps to the PTY pane, or
+   click a pane (sidebar click selects that terminal).
 3. Type a line and press `Enter` to submit it (`terminal.send`:
-   paste + Enter; in demo it echoes). `Esc` unfocuses, `q` quits.
+   paste + Enter; in demo it echoes). `Esc` back to sidebar, `q` quits.
 4. Honest limit: output is `terminal.read` polling, not raw attach
    streaming; there are no raw keystrokes.
 
