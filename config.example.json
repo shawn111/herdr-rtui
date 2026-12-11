@@ -1,0 +1,23 @@
+{
+  "appearance": "dark",
+  "colors": {
+    "accent": "#39ff14"
+  },
+  "font": "JetBrains Mono",
+  "font_size": 14,
+  "hotkeys": {
+    "disable": [],
+    "enabled": true,
+    "remap": {}
+  },
+  "layout": "main",
+  "mod": "legacy-hotkeys",
+  "prefix": "ctrl+b",
+  "session": "default",
+  "sidebar_width": 30,
+  "sounds": {
+    "enabled": true
+  },
+  "theme": "graphite",
+  "zoom": 1
+}
