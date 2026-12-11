@@ -22,6 +22,39 @@ This guide is for humans. Agents: run `herdr-rtui --skill`, or read
 - [Diagnostics](#diagnostics)
 - [Troubleshooting](#troubleshooting)
 - [FAQ](#faq)
+- [Feature index by issue](#feature-index-by-issue)
+- [Feature tour, step by step](#feature-tour-step-by-step)
+
+## Feature index by issue
+
+Every shipped feature, where it is documented, and one command to try
+it. Commands assume `herdr-rtui` / `convert-mod` on PATH (release
+archive) or a repo checkout (`cargo run -p herdr-rtui -- ...`).
+
+| Issue | Feature | Guide section | Try it |
+| --- | --- | --- | --- |
+| #1 | ES module imports for mods | [Mods](#mods) | `herdr-rtui --demo --mod mods/example-imports/mod.js` |
+| #2 | PTY pane (read polling + line send) | [The PTY pane](#the-pty-pane) | `herdr-rtui --demo` then `Enter` |
+| #3 | Verified against real `hc` | [First run](#first-run-demo-vs-real-hc) | `herdr-rtui --check` |
+| #4 | Async mods (timers, render function) | [Async mods](#async-mods) | `herdr-rtui --demo --mod mods/example-async/mod.js` |
+| #5 | herdr-app compat layer | [herdr-app compat](#herdr-app-compat) | `herdr-rtui --demo --mod mods/example-compat/mod.js` |
+| #6 | Live updates via `events.subscribe` | [Using the TUI](#using-the-tui) | `herdr-rtui` (live hc; status bar: `events: live`) |
+| #7 | `convert-mod` audit + convert | [convert-mod](#convert-mod-auditing-a-herdr-app-mod) | `convert-mod mods/example-convert/input.js` |
+| #8 | herdr-app-like config | [Configuration](#configuration) | `herdr-rtui --check` |
+| #9 | Legacy prefix hotkeys mod | [Keyboard, mouse, and legacy hotkeys](#keyboard-mouse-and-legacy-hotkeys) | `herdr-rtui --demo --mod mods/legacy-hotkeys/mod.js` |
+| #10 | Windows + macOS builds | [Install](#install) | download the archive for your OS, `./herdr-rtui --demo` |
+| #11 | This guide + agent skill | [Diagnostics](#diagnostics) | `herdr-rtui --help` / `herdr-rtui --skill` |
+| #12 | Mouse select + copy (OSC 52) | [Keyboard, mouse, and legacy hotkeys](#keyboard-mouse-and-legacy-hotkeys) | `herdr-rtui --demo`, left-drag over text |
+| #13 | Gallery: every mod snapshotted | [Mods](#mods) | open the [gallery](https://shawn111.github.io/herdr-rtui/gallery.html) |
+| #14 | In-app changelog viewer | [Mods](#mods) | `herdr-rtui --changelog` |
+| #15 | Six layout presets | [Layouts](#layouts) | `herdr-rtui --demo --mod mods/layout-board/mod.js` |
+| #16 | Files + git diff of terminal cwd | [Mods](#mods) | `herdr-rtui --demo --mod mods/files-diff/mod.js` |
+| #17 | Flowchart example mod | [Mods](#mods) | `herdr-rtui --demo --mod mods/example-flowchart/mod.js` |
+| #18 | Zellij-style borders + tight padding | [Configuration](#configuration) | `herdr-rtui --demo --border-style rounded --padding 0` |
+| #19 | Termux (Android arm64) | [Termux](#termux-android) | in Termux: `sh scripts/install-termux.sh` |
+
+Current release: **v0.2.0** (`herdr-rtui --version`). 23 mods ship in
+`mods/`; each is snapshotted in CI and previewed in the gallery.
 
 ## Install
 
@@ -178,8 +211,9 @@ Socket search order (first socket that answers wins):
 1. `--socket <path>` / `socket` in settings
 2. `$HC_SOCKET`
 3. `$XDG_RUNTIME_DIR/herdr-core/<session>.sock`
-4. `/run/user/<uid>/herdr-core/<session>.sock`
-5. `~/.local/state/herdr-core/<session>/<session>.sock`
+4. `$TMPDIR/herdr-core/<session>.sock` (Termux: `$PREFIX/tmp/...`)
+5. `/run/user/<uid>/herdr-core/<session>.sock`
+6. `~/.local/state/herdr-core/<session>/<session>.sock`
 
 Session name: `--session <name>`, else `session` in settings, else
 `$HC_SESSION`, else `default`.
@@ -197,10 +231,21 @@ focused pane, and live `events.subscribe` updates.
 
 ## Using the TUI
 
-Layout: terminal sidebar (left), mod panel (right), status bar (bottom).
-The status bar shows the data source (`hc connected …` or
-`demo data (…)`), event state (`events: live` / `reconnecting` /
-`demo`), mod reload count, timer count, last action, and last error.
+Layout, Zellij-style: a tab bar (top), one connected pane frame —
+terminal sidebar (left) and mod panel (right) sharing a border
+line, bordered mod panes sharing lines with each other and with
+the frame (`├┤┬┴┼` junctions, rounded outer corners, title in the
+top border, focused pane accent+bold, unfocused dim) — and a
+status/help bar (bottom). The tab bar's rounded active tab
+(`╭ main ╮`) and the dim `terminals` / `mods` / `layouts` labels
+are chrome for the one surface rtui has today, not yet switchable
+workspaces; the right end shows `● hc live` or `○ demo`. The
+status bar leads with the mode pill (`NORMAL`, or `PANE` with the
+input line while a pane is focused), key hints, and the terminal
+count, then last action/error, event state (`events: live` /
+`reconnecting` / `demo`), mod reload count, data source
+(`hc connected …` or `demo data`), and timer count. Hide either
+bar with `show_tab_bar` / `show_status_bar` (below).
 
 | Key / action | What it does |
 | --- | --- |
@@ -213,6 +258,9 @@ The status bar shows the data source (`hc connected …` or
 | `q` / `Esc` (unfocused) | Quit |
 | Mouse click | Click mod buttons (`refresh`, `quit`, mod `.on_click` handlers) |
 | Mouse left-drag | Select text over the frame; copies on release (OSC 52) |
+| Mouse drag separator | Drag the sidebar/main border to resize the sidebar (16 cells – 60% of width); drag the horizontal border of a split main area to resize the split (20–80%). One cell of grab tolerance; release saves to settings.json |
+| `[` / `]` | Narrow / widen the sidebar by 2 cells (saved) |
+| `{` / `}` | Shrink / grow the mod pane in a split main area by 5%; `{` opens a split (mod pane over terminal-output pane) at 80%, `}` past 80% closes it (saved as `main_split`) |
 | `Ctrl+C` / `y` (selection) | Copy the current selection again |
 | `Esc` (selection) | Clear the selection |
 
@@ -279,9 +327,14 @@ for both, and herdr-app ignores keys it does not know.
 | `mod` (rtui extension) | Default mod: discovered mod name or a path |
 | `session` (rtui extension) | hc session name |
 | `socket` (rtui extension) | hc socket path |
-| `sidebar_width` (rtui extension) | Sidebar width in cells (clamped 12–60, default 28) |
+| `sidebar_width` (rtui extension) | Sidebar width in cells (clamped 12–60, default 28); dragging the separator or `[` / `]` rewrites this key in the rtui-home settings.json (or the `--config` file), preserving other keys; under `--no-config` resize is session-only and the status bar says so |
+| `main_split` (rtui extension) | Main-area split: `100` (default) = mod pane fills the main area; `20`–`80` = percent of main height for the mod pane, terminal-output pane below it. Drag the horizontal separator or use `{` / `}`; persisted like `sidebar_width` |
 | `border_style` (rtui extension) | Pane border lines, Zellij-style: `rounded` (default, `╭─╮│╰─╯`), `plain`, `heavy`, `double`, or `none`; CLI `--border-style` wins; invalid values are reported in `--check` and fall back to `rounded`. Title sits in the top border; focused pane is accent+bold, unfocused dim. Colors: `colors.border` / `colors.border_focus` (rtui extension token; focus defaults to `accent`) |
-| `padding` (rtui extension) | Horizontal cells inside pane borders, `0` (default, tight Zellij-style: 0 outer margin, no double borders) / `1` / `2`; 0 vertical padding always; CLI `--padding` wins; invalid values reported in `--check`, fall back to `0` |
+| `padding` (rtui extension) | Horizontal cells inside pane borders, `0` (default, tight Zellij-style: 0 outer margin, connected shared borders) / `1` / `2`; 0 vertical padding always; CLI `--padding` wins; invalid values reported in `--check`, fall back to `0`. `padding > 0` is deliberate air: mod panes no longer share the frame's side borders |
+| `show_tab_bar` (rtui extension) | Zellij-style top tab bar, `true` (default) / `false`; CLI `--no-tab-bar` wins; non-boolean values reported in `--check`, fall back to `true` |
+| `show_status_bar` (rtui extension) | Bottom mode/help status bar, `true` (default) / `false`; CLI `--no-status-bar` wins; non-boolean values reported in `--check`, fall back to `true` |
+| `show_tab_bar` (rtui extension) | `false` hides the Zellij-style top tab bar; CLI `--no-tab-bar` |
+| `show_status_bar` (rtui extension) | `false` hides the bottom mode/help status bar; CLI `--no-status-bar` |
 | `prefix` (rtui extension) | Legacy hotkey prefix chord (default `ctrl+b`) |
 | `hotkeys` (rtui extension) | `false` to disable mod hotkeys, or `{enabled, disable: [...], remap: {...}}` |
 
@@ -312,6 +365,8 @@ Example (`config.example.json` in the repo):
   "sidebar_width": 28,
   "border_style": "rounded",
   "padding": 0,
+  "show_tab_bar": true,
+  "show_status_bar": true,
   "hotkeys": { "enabled": true, "disable": [], "remap": {} }
 }
 ```
@@ -425,6 +480,17 @@ starting on a button selects instead of triggering it.
 clears it, and any other keypress or a terminal resize clears
 it too. Without a selection, `Ctrl+C` quits as before.
 
+Mouse resize: pressing on a pane separator (the shared
+sidebar/main border, or the horizontal border of a split main
+area; one cell of tolerance either side) starts a resize drag
+instead of a click or text selection — the pane follows the
+pointer live, the status bar shows the new size, and releasing
+persists `sidebar_width` / `main_split` to settings.json
+(other keys preserved; `--no-config` keeps it session-only and
+says so). A resize drag never triggers a button and never
+copies text. Keyboard fallback: `[` / `]` sidebar, `{` / `}`
+split (`{` opens the split, `}` past 80% closes it).
+
 OSC 52 support varies by terminal: some disable it by default
 (tmux needs `set -g set-clipboard on`), and over SSH it sets
 the clipboard on your local terminal only if every hop passes
@@ -472,7 +538,7 @@ submitted lines echo into it.
 
 A mod is a real ES module default-exporting a tree — or a render
 function for async/stateful mods. Start from the examples:
-[`mods/README.md`](../mods/README.md) indexes 22 runnable mods
+[`mods/README.md`](../mods/README.md) indexes 23 runnable mods
 (clock, agents dashboard, monitor, help, theme, layout, flowchart, counter,
 imports, async, compat, legacy hotkeys, …).
 
@@ -715,3 +781,139 @@ needs a VT emulator — future work.
 
 **Where do agents learn this?** `herdr-rtui --skill` prints the agent
 skill; the same text lives in `skills/herdr-rtui/SKILL.md`.
+
+## Feature tour, step by step
+
+Numbered walkthroughs for each feature above. Demo mode needs no
+`hc`; steps that need a live core say so.
+
+### #1 ES imports
+1. Run `herdr-rtui --demo --mod mods/example-imports/mod.js`.
+2. Open `mods/example-imports/mod.js`: it imports from `"herdr"`,
+   `"ratatui-shell"`, and `./helper.js`.
+3. Edit `helper.js` and save — the TUI hot-reloads (imported files
+   are watched); break it on purpose and the last good tree stays,
+   with the error in the status bar. `Esc`/`q` quits.
+
+### #2 PTY pane
+1. Run `herdr-rtui --demo` (or plain `herdr-rtui` against live hc).
+2. `j`/`k` select a terminal; `Enter` focuses its PTY pane.
+3. Type a line and press `Enter` to submit it (`terminal.send`:
+   paste + Enter; in demo it echoes). `Esc` unfocuses, `q` quits.
+4. Honest limit: output is `terminal.read` polling, not raw attach
+   streaming; there are no raw keystrokes.
+
+### #3 Real hc
+1. Start herdr-core yourself (rtui never starts a server).
+2. Run `herdr-rtui --check`; look for `hc: hc connected (<socket>)`.
+   `demo data (<reason>)` means no socket answered — read the reason.
+3. Wrong session? `herdr-rtui --check --session <name>` or
+   `--socket <path>`. End-to-end kit: `scripts/test-real-hc.sh`.
+
+### #4 Async mods
+1. Run `herdr-rtui --demo --mod mods/example-async/mod.js` and watch
+   the clock/counter tick (render function + `setInterval`).
+2. In your own mod: `export default function render() { ... }` plus
+   `setTimeout`/`setInterval`/`sleep(ms)`; top-level `await` works.
+3. Limits: ≤64 timers, intervals ≥50 ms, no fetch/async host APIs.
+
+### #5 Compat
+1. Run `herdr-rtui --demo --mod mods/example-compat/mod.js` — a
+   herdr-app-style `View` + fluent chains mod, in cells.
+2. Point `--mod` at a herdr-app mod; GPU-only calls (hover, rounded)
+   degrade as no-ops, unsupported host APIs (`exec`, `run`,
+   `openOverlay`) throw a clear error instead of crashing.
+
+### #6 Live events
+1. With hc running, run `herdr-rtui`; status bar shows `events: live`.
+2. Create/finish a terminal in hc — sidebar and mods refresh
+   automatically, selection preserved. Reconnect is automatic with
+   backoff; demo mode never subscribes and says so.
+
+### #7 convert-mod
+1. Run `convert-mod path/to/herdr-app-mod.js -o converted.js`.
+2. Read the four groups (Supported / Converted / Approximated /
+   Not supported) with line numbers; unsupported code is marked
+   `TODO(convert-mod)`, never silently dropped.
+3. Verify: `herdr-rtui --check --demo --mod converted.js`.
+   Exit codes: 0 clean, 2 unsupported found, 1 usage/IO error.
+
+### #8 Config
+1. Run `herdr-rtui --check` and read applied/recognized/unknown keys.
+2. Edit `~/.config/herdr-rtui/settings.json` (rtui home wins over
+   `~/.config/herdr-app`), e.g. `{"theme": "ink", "sidebar_width": 24}`.
+3. Re-run `--check` to confirm; CLI flags beat files, `--no-config`
+   ignores them all. See the settings table above.
+
+### #9 Legacy hotkeys
+1. Run `herdr-rtui --demo --mod mods/legacy-hotkeys/mod.js`.
+2. Press `ctrl+b` then `n`/`p` (next/prev), `1`–`9` (select),
+   `?` (help), `q` (quit). Change prefix with `"prefix"` in settings.
+
+### #10 Windows / macOS
+1. Download your archive from the releases page; verify
+   `SHA256SUMS.txt`.
+2. macOS: `./herdr-rtui --check` against a running hc (Unix socket).
+3. Windows: `herdr-rtui.exe --demo` — live-hc transport is not
+   verified yet, so Windows is demo-only for live data; mods, config,
+   and `convert-mod.exe` work. Binaries are unsigned (Gatekeeper /
+   SmartScreen may warn).
+
+### #11 Guide + skill
+1. `herdr-rtui --help` — grouped flags and examples.
+2. `herdr-rtui --skill` — agent-readable skill text (same as
+   `skills/herdr-rtui/SKILL.md`). This guide is the human version.
+
+### #12 Mouse copy
+1. Run `herdr-rtui --demo`; left-drag over any frame text.
+2. Release — selection copies via OSC 52, status shows `copied N chars`.
+3. `Ctrl+C`/`y` re-copies, `Esc` clears; same-cell click still
+   presses mod buttons. Fallback: Shift+drag (terminal selection).
+
+### #13 Gallery
+1. Open <https://shawn111.github.io/herdr-rtui/gallery.html> — all 23
+   mods previewed from real `--snapshot --demo` frames.
+2. Copy a card's run command and paste it in a terminal.
+
+### #14 Changelog viewer
+1. `herdr-rtui --changelog` prints the embedded changelog.
+2. `herdr-rtui --demo --mod mods/changelog/mod.js` for the in-app
+   viewer; click a version or `ctrl+b` then `]`/`[`.
+
+### #15 Layout presets
+1. Try each: `herdr-rtui --demo --mod mods/layout-<name>/mod.js` for
+   `herdr`, `terminals`, `code`, `board`, `pasture`, `1998`.
+2. To make one default: copy `layouts/<name>.json` to
+   `<home>/layouts/`, the mod to `<home>/mods/` as `main.js`, and set
+   `{"layout": "<name>", "mod": "layout-<name>"}` in settings.
+   Layout structure is not applied; the mod is the layout.
+
+### #16 Files + git diff
+1. Run `herdr-rtui --demo --mod mods/files-diff/mod.js` (labelled
+   demo fixture) or against live hc for the selected terminal's cwd.
+2. Click a file/directory; `ctrl+b` then `d` toggles preview / git
+   diff, `u` goes up. Read-only and path-guarded; unstaged diff only.
+
+### #17 Flowchart
+1. Run `herdr-rtui --demo --mod mods/example-flowchart/mod.js`.
+2. Click a node (or `ctrl+b` then `]`/`[`) for its detail panel;
+   stage counts come from live `agents()` when connected.
+3. Edit its `NODES`/`EDGES` arrays to chart your own process.
+
+### #18 Zellij borders + padding
+1. Run `herdr-rtui --demo` — rounded connected borders, title in the
+   top border, focused pane accent, tight (padding 0) by default.
+2. Try `--border-style plain|heavy|double|none` and `--padding 1`.
+3. Persist in settings: `{"border_style": "rounded", "padding": 0}`;
+   colors via `colors.border` / `colors.border_focus`. Hide the bars
+   with `--no-tab-bar` / `--no-status-bar` (or `show_tab_bar` /
+   `show_status_bar`: false).
+
+### #19 Termux
+1. Prebuilt: extract `herdr-rtui-<tag>-aarch64-linux-android.tar.gz`
+   (from v0.2.0) in Termux and run `./herdr-rtui --demo`. It is the
+   no-QuickJS (JSON-mod) build.
+2. Full JS: `pkg install git`, clone the repo,
+   `sh scripts/install-termux.sh`, then `herdr-rtui --demo`.
+3. Small screen: `"sidebar_width": 18`, `"border_style": "none"`.
+   For live hc, SSH to a machine running hc + rtui (see above).
