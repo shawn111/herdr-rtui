@@ -123,6 +123,10 @@ struct LoadedMod {
     node: UiNode,
     deps: Vec<PathBuf>,
     kind: ModKind,
+    /// Mod-registered hotkeys: (key spec, action name). From
+    /// `export const hotkeys = { "prefix+q": "quit", ... }`
+    /// and/or `herdr.hotkey(key, action)` calls during load.
+    hotkeys: Vec<(String, String)>,
     #[cfg(feature = "quickjs")]
     session: Option<ModSession>,
 }
@@ -133,6 +137,7 @@ impl LoadedMod {
             node,
             deps,
             kind: ModKind::Static,
+            hotkeys: Vec::new(),
             #[cfg(feature = "quickjs")]
             session: None,
         }
@@ -671,6 +676,10 @@ globalThis.herdr = (() => {
     // difference; converter flags it as approximated.
     focused: () => !!d.focused,
     platform: () => "rtui",
+    hotkey: (key, action) => {
+      globalThis.__rtui_hotkey_regs.push([String(key), String(action)]);
+      return null;
+    },
     checking: () => false,
     props: () => ({}),
     agents: () => terminals().map((t, i) => ({
@@ -767,6 +776,20 @@ const ASYNC_RUNTIME: &str = r#"
 globalThis.__rtui_now = 0;
 globalThis.__rtui_module = { done: false, error: null, ns: null };
 globalThis.__rtui_render_state = null;
+globalThis.__rtui_hotkey_regs = [];
+globalThis.__rtui_hotkeys_json = () => {
+  const out = [];
+  const add = (k, a) => { if (typeof k === "string" && typeof a === "string") out.push([k, a]); };
+  const ns = globalThis.__rtui_module && globalThis.__rtui_module.ns;
+  const hk = ns && ns.hotkeys;
+  if (Array.isArray(hk)) for (const e of hk) {
+    if (Array.isArray(e)) add(e[0], e[1]);
+    else if (e && typeof e === "object") add(e.key, e.action);
+  } else if (hk && typeof hk === "object")
+    for (const [k, a] of Object.entries(hk)) add(k, a);
+  for (const [k, a] of globalThis.__rtui_hotkey_regs) add(k, a);
+  return JSON.stringify(out);
+};
 (() => {
   const timers = new Map();
   let nextId = 1;
@@ -943,6 +966,7 @@ export const live = () => h().live();
 export const selected = () => h().selected();
 export const focused = () => h().focused();
 export const platform = () => h().platform();
+export const hotkey = (k, a) => h().hotkey(k, a);
 export const agents = () => h().agents();
 export const spaces = () => h().spaces();
 export const panes = () => h().panes();
@@ -1189,6 +1213,7 @@ struct ModSession {
     poisoned: Option<String>,
     timers: usize,
     next_due_ms: Option<u64>,
+    hotkeys: Vec<(String, String)>,
 }
 
 #[cfg(feature = "quickjs")]
@@ -1229,6 +1254,7 @@ impl ModSession {
             poisoned: None,
             timers: 0,
             next_due_ms: None,
+            hotkeys: Vec::new(),
         };
         let data_json =
             serde_json::to_string(data).map_err(|e| format!("mod: herdr data: {e}"))?;
@@ -1303,10 +1329,12 @@ impl ModSession {
                 deps.push(p.clone());
             }
         }
+        let hotkeys = session.hotkeys.clone();
         Ok(LoadedMod {
             node,
             deps,
             kind,
+            hotkeys,
             session: Some(session),
         })
     }
@@ -1354,6 +1382,11 @@ impl ModSession {
     }
 
     fn refresh_status_cache(&mut self) {
+        if let Ok(json) = self.eval_string("globalThis.__rtui_hotkeys_json()") {
+            if let Ok(hk) = serde_json::from_str::<Vec<(String, String)>>(&json) {
+                self.hotkeys = hk;
+            }
+        }
         if let Ok(st) = self.status() {
             self.module_done = st.module_done;
             self.timers = st.timers;
@@ -1553,6 +1586,8 @@ pub struct ModWatcher {
     seen: Vec<(PathBuf, Option<SystemTime>)>,
     data: HerdrData,
     kind: ModKind,
+    /// Hotkeys the mod registered (key spec -> action name).
+    pub hotkeys: Vec<(String, String)>,
     #[cfg(feature = "quickjs")]
     session: Option<ModSession>,
 }
@@ -1572,6 +1607,7 @@ impl ModWatcher {
             last_error: None,
             data,
             kind: loaded.kind,
+            hotkeys: loaded.hotkeys,
             #[cfg(feature = "quickjs")]
             session: loaded.session,
         })
@@ -1628,6 +1664,7 @@ impl ModWatcher {
                 return match session.set_data(&self.data.clone()) {
                     Ok(node) => {
                         self.kind = session.kind;
+                        self.hotkeys = session.hotkeys.clone();
                         if let Some(node) = node {
                             self.node = node;
                         }
@@ -1759,6 +1796,7 @@ impl ModWatcher {
             Ok(loaded) => {
                 self.node = loaded.node;
                 self.kind = loaded.kind;
+                self.hotkeys = loaded.hotkeys;
                 #[cfg(feature = "quickjs")]
                 {
                     self.session = loaded.session;
@@ -2348,6 +2386,25 @@ mod tests {
         assert!(w.tick_after(Duration::from_millis(100)));
         assert_eq!(w.node.text.as_deref(), Some("ticks=2 first=t9"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn mod_hotkeys_export_and_registration() {
+        let dir = std::env::temp_dir().join(format!("rtui-hotkeys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mod.js");
+        std::fs::write(
+            &path,
+            "import { hotkey } from \"herdr\";\n\
+             export const hotkeys = { \"prefix+q\": \"quit\" };\n\
+             hotkey(\"prefix+n\", \"select_next\");\n\
+             export default function render() { return text(\"hi\"); }",
+        )
+        .unwrap();
+        let watcher = ModWatcher::new(path).unwrap();
+        assert!(watcher.hotkeys.contains(&("prefix+q".into(), "quit".into())), "{:?}", watcher.hotkeys);
+        assert!(watcher.hotkeys.contains(&("prefix+n".into(), "select_next".into())));
     }
 
     #[cfg(feature = "quickjs")]
