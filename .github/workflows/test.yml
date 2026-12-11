@@ -50,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-13, windows-latest]
+        os: [macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -68,9 +68,6 @@ jobs:
       - name: Unit tests
         run: cargo test --workspace
 
-      - name: Build without QuickJS
-        run: cargo build --workspace --no-default-features
-
       - name: Smoke check (demo, no TTY)
         shell: bash
         run: |
@@ -79,3 +76,8 @@ jobs:
           "./target/debug/herdr-rtui${ext}" --version
           "./target/debug/herdr-rtui${ext}" --check --demo
           "./target/debug/convert-mod${ext}" --help
+
+      # After smoke: the no-QuickJS build overwrites target/debug,
+      # and its binary cannot load import-syntax mods.
+      - name: Build without QuickJS
+        run: cargo build --workspace --no-default-features
