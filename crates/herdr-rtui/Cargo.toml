@@ -10,6 +10,7 @@ default = ["quickjs"]
 # Forwarded so `cargo build --no-default-features` really is
 # compiler-free (JSON-tree mods only), not just root-package-deep.
 quickjs = ["ratatui-shell/quickjs"]
+bindgen = ["ratatui-shell/bindgen"]
 
 [dependencies]
 ratatui-shell = { path = "../ratatui-shell", default-features = false }
