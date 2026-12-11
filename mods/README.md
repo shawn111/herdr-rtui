@@ -1,6 +1,7 @@
 # Example mods
 
-Small, runnable mods showing one idea each. Run any of them with:
+Small, runnable mods showing one idea each, plus six layout
+presets (`layout-*`, paired with `layouts/<name>.json`). Run any of them with:
 
 ```sh
 cargo run -p herdr-rtui -- --mod mods/<name>/mod.js
@@ -18,6 +19,7 @@ Edit a mod file while herdr-rtui runs and it hot-reloads.
 | [example-help](example-help/mod.js) | Keybinding help panel: built-in keys + legacy prefix keys | `--mod mods/example-help/mod.js` |
 | [example-theme](example-theme/mod.js) | `theme()` token palette in herdr-app compat fluent style | `--mod mods/example-theme/mod.js` |
 | [example-layout](example-layout/mod.js) | Layout: flex weights, columns, titled panels, table + lists | `--mod mods/example-layout/mod.js` |
+| [example-flowchart](example-flowchart/mod.js) | Flowchart in cells: decision diamond, needs-you loop, live `agents()` counts, clickable nodes + detail, release pipeline | `--mod mods/example-flowchart/mod.js` |
 | [example-counter](example-counter/mod.js) | `View` class click counter: `.on_click`, `cx.notify()` | `--mod mods/example-counter/mod.js` |
 | [example-async](example-async/mod.js) | Async basics: clock + counter, timers survive refresh | `--mod mods/example-async/mod.js` |
 | [example-imports](example-imports/mod.js) | ES imports + relative `./helper.js`, hot reload of helpers | `--mod mods/example-imports/mod.js` |
@@ -25,6 +27,14 @@ Edit a mod file while herdr-rtui runs and it hot-reloads.
 | [example-json](example-json/mod.js) | JSON-tree mod, works without QuickJS (`--no-default-features`) | `--mod mods/example-json/mod.js` |
 | [example-convert](example-convert/input.js) | Converter fixture: `convert-mod` report input | `cargo run -p convert-mod -- mods/example-convert/input.js` |
 | [legacy-hotkeys](legacy-hotkeys/mod.js) | Legacy prefix (`ctrl+b`) hotkeys as a mod | `--mod mods/legacy-hotkeys/mod.js` |
+| [layout-herdr](layout-herdr/mod.js) | Layout 1 **Herdr** (default): agents beside selected `pty_pane`, status line | `--mod mods/layout-herdr/mod.js` |
+| [layout-terminals](layout-terminals/mod.js) | Layout 2 **Terminals**: terminal cards grid + selected pane | `--mod mods/layout-terminals/mod.js` |
+| [layout-code](layout-code/mod.js) | Layout 3 **Code**: explorer (agents) / read-only output / terminal | `--mod mods/layout-code/mod.js` |
+| [layout-board](layout-board/mod.js) | Layout 4 **Board**: kanban columns working/blocked/idle/done | `--mod mods/layout-board/mod.js` |
+| [layout-pasture](layout-pasture/mod.js) | Layout 5 **Pasture**: agents as sheep, fence = status count | `--mod mods/layout-pasture/mod.js` |
+| [layout-1998](layout-1998/mod.js) | Layout 6 **1998**: teal/gray window chrome, Start taskbar | `--mod mods/layout-1998/mod.js` |
+| [files-diff](files-diff/mod.js) | File browser + git diff of the selected terminal's working directory: `workdir()`/`files()`/`readFile()`/`gitStatus()`/`gitDiff()`, click select, `prefix+d` preview/diff, `prefix+u` up | `--mod mods/files-diff/mod.js` |
+| [changelog](changelog/mod.js) | In-app changelog viewer: `changelog()` entries, version buttons, `herdr.action` + mod hotkeys (`prefix+]`/`prefix+[`) | `--mod mods/changelog/mod.js` (plain text: `herdr-rtui --changelog`) |
 
 Each `example-*` directory also has a `mod.json` manifest
 (`place` / `size` / `focusable` / `title`, herdr-app format) so the
@@ -36,3 +46,13 @@ Writing your own: start from `example-clock` (async) or
 from `"herdr"`. Unsupported herdr-app APIs throw a clear error;
 `convert-mod` lists supported / converted / approximated /
 not-supported with line numbers.
+
+Layout presets: each `layout-<name>` mod pairs with
+`layouts/<name>.json` in the repo root (herdr-app layout format:
+root `theme`/`colors` cascade over settings, `root` tree + `mods`
+reference the mod). To use one from config, copy the JSON to
+`<home>/layouts/`, copy the mod directory to `<home>/mods/`
+renaming `mod.js` to `main.js`, then set
+`{"layout": "<name>", "mod": "layout-<name>"}` in `settings.json`.
+Layout *structure* is not applied by rtui yet (one sidebar + mod
+panel surface); the mod itself is the layout.
