@@ -1,0 +1,109 @@
+# Release checklist — v0.1.0
+
+**Gate:** tag `v0.1.0` only after herdr-rtui runs against a real,
+running herdr-core (`hc`) — issue #3. The release workflow
+(`.github/workflows/release.yml`) exists but must not be run for
+a real tag until every box below is checked. There is no
+published release yet; the workspace version is already `0.1.0`
+(root `Cargo.toml`, inherited by all crates), so tagging needs
+no version edit.
+
+## 1. Real-hc test (the gate)
+
+On a machine with `hc` installed and a core running (or let
+`hc run` start one). From a checkout of this repo:
+
+```sh
+scripts/test-real-hc.sh 2>&1 | tee /tmp/herdr-rtui-real-hc.log
+```
+
+The script is safe: it creates one throwaway named terminal
+(`rtui-check`), echoes into it, and removes it at the end. It
+never touches other terminals. Expected, in order:
+
+- [ ] `hc --version` prints a version; `hc server status`
+      (or the first `hc run`) succeeds.
+- [ ] `hc run --bg --name rtui-check sh -c 'echo hello-from-rtui-check; sleep 600'`
+      (or the script's equivalent) creates a terminal;
+      `hc ls` lists it with an address like `t7`.
+- [ ] `cargo run -p herdr-rtui -- --check` prints
+      `hc connected (<socket path>)` — **not** demo data — and
+      lists the real terminal (address + name) and machines.
+      This verifies `terminal.list` / `machine.list` decoding
+      and the socket search order (`$HC_SOCKET`, session paths).
+- [ ] `cargo run -p herdr-rtui -- --snapshot` frame shows the
+      real terminal in the sidebar and its output
+      (`hello-from-rtui-check`) in the PTY pane
+      (`terminal.read` decoding).
+- [ ] Interactive TUI (`cargo run -p herdr-rtui`): select the
+      terminal (j/k), Enter focuses the pane, type
+      `echo sent-from-rtui`, Enter submits. The pane shows the
+      echoed line within a few seconds (`terminal.send`; it
+      waits for draft/quiet, so a delay is normal). Esc
+      unfocuses, q quits, terminal restored cleanly.
+- [ ] Live events: with the TUI open, in another shell run
+      `hc run --bg --name rtui-check-2 sleep 60` — the sidebar
+      gains the terminal without pressing `r`, and the status
+      bar shows `events: live`. `hc kill rtui-check-2` (or
+      `hc rm` once finished) removes it from the sidebar.
+- [ ] Cleanup: `hc kill rtui-check`, `hc rm rtui-check` if it
+      lingers as finished; `hc ls` back to its previous state.
+
+If any step fails, capture the exact `--check` output and the
+socket path it tried; that is the bug report for #3. Fix
+decoding in `crates/herdr-rtui/src/hc.rs`, add a mock-socket
+test pinning the real shape, and re-run this list from the top.
+
+## 2. Pre-tag checks
+
+- [ ] `cargo test --workspace` passes.
+- [ ] `cargo test --workspace --no-default-features` passes.
+- [ ] `cargo run -p herdr-rtui -- --check --demo` and
+      `--snapshot --demo` succeed.
+- [ ] `cargo run -p convert-mod -- mods/example-convert/input.js`
+      prints the four-group report and exits 2 (unsupported
+      findings in the fixture are expected).
+- [ ] CI green on `main`: test, snapshot, pages workflows.
+- [ ] README status line and CHANGELOG 0.1.0 section match
+      reality (remove the "unreleased / gated" banner and add
+      the release date when tagging).
+- [ ] No private, company, or machine-specific details in the
+      tree, README, page, or release notes. Public wording
+      stays generic (headless / no-GPU machines).
+
+## 3. Tag and release
+
+Only after sections 1–2 pass:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+(or run the release workflow manually with tag input `v0.1.0`).
+The workflow tests, builds glibc + musl-static x86_64 binaries
+(`herdr-rtui` and `convert-mod`), packages tarballs with
+README, CHANGELOG, and mods, writes `SHA256SUMS.txt`,
+smoke-tests both tarballs, and publishes the GitHub Release
+with generated notes.
+
+- [ ] Release page shows both tarballs + `SHA256SUMS.txt`.
+- [ ] Download the musl tarball on a clean machine, verify the
+      checksum, run `./herdr-rtui --version` (prints `0.1.0`)
+      and `--check` against `hc` once more from the tarball.
+- [ ] Close issue #3 with the real-hc evidence (commands +
+      output summary, no private details).
+
+## 4. Rollback
+
+If the released binaries misbehave against real `hc`:
+
+1. Mark the GitHub Release as pre-release (or delete the
+   release and the `v0.1.0` tag) so nobody installs it as
+   stable: `git push origin :refs/tags/v0.1.0` after deleting
+   the release in the UI.
+2. Reopen #3 with the failing evidence; fix on `main` with a
+   mock-socket regression test.
+3. Re-run section 1 in full, then tag `v0.1.1` (bump the
+   workspace version in root `Cargo.toml` and add a CHANGELOG
+   section) instead of reusing `v0.1.0`.
