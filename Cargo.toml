@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ratatui-shell", "crates/herdr-rtui"]
+members = ["crates/ratatui-shell", "crates/herdr-rtui", "crates/convert-mod"]
 
 [workspace.package]
 edition = "2021"
