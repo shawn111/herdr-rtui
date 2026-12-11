@@ -48,7 +48,7 @@
 //! decoding stays defensive. Nothing here invents an RPC method.
 
 use serde_json::Value;
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 use serde_json::json;
 #[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
@@ -63,6 +63,12 @@ pub struct Entry {
     pub address: String,
     /// Recent output lines for the PTY pane, oldest first.
     pub output: Vec<String>,
+    /// Working directory from the terminal record (`cwd` /
+    /// `working_directory` / `workdir`), when present. Not in
+    /// the verified schema notes, so decoding is defensive and
+    /// absence is normal — file/git bindings then fall back to
+    /// the process cwd and label it as such.
+    pub cwd: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -165,7 +171,8 @@ fn entry_from(v: &Value) -> Entry {
                 String::new()
             }
         });
-    Entry { label, detail, address, output: Vec::new() }
+    let cwd = get(&["cwd", "working_directory", "workdir"]);
+    Entry { label, detail, address, output: Vec::new(), cwd }
 }
 
 #[cfg(unix)]
@@ -569,6 +576,7 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
                     "hello from t1".into(),
                     "working… (simulated)".into(),
                 ],
+                cwd: None,
             },
             Entry {
                 label: "t2 codex".into(),
@@ -578,6 +586,7 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
                     "(demo output — no live hc)".into(),
                     "waiting for approval… (simulated)".into(),
                 ],
+                cwd: None,
             },
             Entry {
                 label: "t3 shell".into(),
@@ -587,6 +596,7 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
                     "(demo output — no live hc)".into(),
                     "$ ".into(),
                 ],
+                cwd: None,
             },
         ],
         machines: vec![Entry {
@@ -594,6 +604,7 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
             detail: "demo".into(),
             address: String::new(),
             output: Vec::new(),
+            cwd: None,
         }],
         socket: None,
     }
@@ -671,6 +682,12 @@ mod tests {
         assert_eq!(e.address, "t7");
         assert_eq!(e.label, "t7 reviewer");
         assert_eq!(e.detail, "blocked");
+        assert_eq!(e.cwd, None);
+        let e = entry_from(&json!({
+            "address":"t8","cwd":"/tmp/project",
+            "status":{"state":"working"}
+        }));
+        assert_eq!(e.cwd.as_deref(), Some("/tmp/project"));
         let e2 = entry_from(&json!({"weird":true}));
         assert_eq!(e2.label, "terminal");
     }
