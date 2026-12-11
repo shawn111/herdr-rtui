@@ -7,7 +7,7 @@ draws character cells only — no GPUI, no wgpu, no X11/Wayland — and
 works over SSH. Live state (terminals, agents) stays in headless
 herdr-core; this is a thin, fast view on it, with JS mods.
 
-[![asciicast](https://asciinema.org/a/CNOACekh3KRor9i0.svg)](https://asciinema.org/a/CNOACekh3KRor9i0)
+[![herdr-rtui preview](assets/preview.gif)](https://asciinema.org/a/CNOACekh3KRor9i0)
 
 Watch it run: [herdr-rtui --demo on asciinema](https://asciinema.org/a/CNOACekh3KRor9i0)
 (recorded 2026-12-11; claim/preserve via the asciinema account link
