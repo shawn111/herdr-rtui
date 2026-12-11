@@ -1,0 +1,19 @@
+[package]
+name = "herdr-rtui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ratatui terminal client for herdr-core (hc), for no-GPU machines"
+
+[features]
+default = ["quickjs"]
+# Forwarded so `cargo build --no-default-features` really is
+# compiler-free (JSON-tree mods only), not just root-package-deep.
+quickjs = ["ratatui-shell/quickjs"]
+
+[dependencies]
+ratatui-shell = { path = "../ratatui-shell", default-features = false }
+ratatui.workspace = true
+crossterm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
