@@ -1,0 +1,90 @@
+name: npm-publish
+
+# Publish the npm/ wrapper package (herdr-rtui) so users can
+# `npm install -g herdr-rtui` / `npx herdr-rtui`. The package
+# itself contains no binaries; its postinstall downloads the
+# matching GitHub Release archive and verifies SHA-256.
+#
+# Publishing needs an npm account and an NPM_TOKEN repository
+# secret (automation token). Without the secret the publish job
+# warns and skips instead of failing the release.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish (e.g. 0.2.0); blank = npm/package.json"
+        required: false
+        type: string
+      dry_run:
+        description: "Dry run only (npm publish --dry-run)"
+        required: false
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - "npm/**"
+      - ".github/workflows/npm-publish.yml"
+
+permissions:
+  contents: read
+  id-token: write # npm provenance
+
+jobs:
+  check:
+    name: npm package check (pack dry-run)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Syntax-check JS and pack dry-run
+        working-directory: npm
+        env:
+          HERDR_RTUI_SKIP_DOWNLOAD: "1"
+        run: |
+          set -euo pipefail
+          for f in bin/*.js lib/*.js scripts/*.js; do node --check "$f"; done
+          node scripts/install.js
+          npm pack --dry-run
+
+  publish:
+    name: npm publish
+    if: github.event_name != 'pull_request'
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: "https://registry.npmjs.org"
+      - name: Sync version from release tag / input
+        working-directory: npm
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION:-${TAG#v}}"
+          if [ -n "$version" ]; then
+            npm version "$version" --no-git-tag-version --allow-same-version
+          fi
+          node -p "require('./package.json').name + '@' + require('./package.json').version"
+      - name: Publish (skips with a warning if NPM_TOKEN is not set)
+        working-directory: npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" = "true" ]; then
+            npm publish --dry-run --access public
+          elif [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::warning::NPM_TOKEN secret is not set; skipping npm publish. Add an npm automation token as the NPM_TOKEN repository secret to enable it."
+          else
+            npm publish --provenance --access public
+          fi
