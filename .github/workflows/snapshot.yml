@@ -42,6 +42,30 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Snapshot every mod
+        run: |
+          set -euo pipefail
+          mkdir -p snapshots
+          fail=0
+          for mod in mods/*/mod.js mods/example-convert/input.js; do
+            name="$(basename "$(dirname "$mod")")"
+            echo "== $name ($mod)"
+            if ! ./target/debug/herdr-rtui --check --demo --no-config --mod "$mod" > "snapshots/${name}.check.txt" 2>&1; then
+              echo "::error::mod $name failed --check"; cat "snapshots/${name}.check.txt"; fail=1; continue
+            fi
+            if ! ./target/debug/herdr-rtui --snapshot --demo --no-config --mod "$mod" > "snapshots/${name}.txt" 2>&1; then
+              echo "::error::mod $name failed --snapshot"; cat "snapshots/${name}.txt"; fail=1; continue
+            fi
+            echo "ok: $name"
+          done
+          ls -l snapshots
+          {
+            echo '## mod snapshots'
+            echo ''
+            echo "checked + snapshotted $(ls snapshots/*.txt | grep -vc check) mods (see artifact)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $fail
+
       - name: Asciinema recording of the TUI
         env:
           SHELL: /bin/bash
@@ -66,4 +90,5 @@ jobs:
             snapshot.txt
             check.txt
             herdr-rtui.cast
+            snapshots/
           if-no-files-found: error

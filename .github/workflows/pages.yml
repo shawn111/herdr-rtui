@@ -32,9 +32,10 @@ jobs:
 
       - name: Assemble site
         run: |
-          mkdir -p _site/assets
-          cp docs/index.html _site/
+          mkdir -p _site/assets/gallery
+          cp docs/index.html docs/gallery.html _site/
           cp assets/logo.png assets/logo-icon.png assets/preview.gif assets/preview.png _site/assets/
+          cp assets/gallery/*.png _site/assets/gallery/
 
       - uses: actions/configure-pages@v5
 
