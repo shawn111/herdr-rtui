@@ -16,7 +16,9 @@ Watch it run: [herdr-rtui --demo on asciinema](https://asciinema.org/a/CNOACekh3
 if it is still unlinked, otherwise it may expire)
 
 Status: **MVP scaffold, plus herdr bindings, click dispatch,
-ES module imports for mods, and a PTY pane.**
+ES module imports for mods, a PTY pane, async mods
+(render-function export + host-driven timers), and live updates
+via `events.subscribe`.**
 It builds, tests pass, `--check` / `--snapshot` work. Mods can
 `import { terminals } from "herdr"`, import builders from
 `"ratatui-shell"` (or the `"gpui-kit"` / `"gpui-base"` aliases),
@@ -37,6 +39,8 @@ crates/herdr-rtui/      the binary: sidebar + mod panel + status bar,
                         hc socket adapter with demo fallback
 mods/example/mod.js     real-JS example mod (import style)
 mods/example-imports/   relative-import example (mod.js + helper.js)
+mods/example-async/     async mod: clock + counter (render function
+                        + setInterval)
 mods/example-json/      JSON-tree mod (no-JS-engine builds)
 .github/workflows/test.yml  CI: build + unit tests + --check smoke,
                         both default and --no-default-features
@@ -57,6 +61,7 @@ cargo run -p herdr-rtui -- --snapshot --demo  # one frame as plain text
 cargo run -p herdr-rtui -- --demo    # force demo sidebar data
 cargo run -p herdr-rtui -- --mod mods/example-json/mod.js
 cargo run -p herdr-rtui -- --mod mods/example-imports/mod.js
+cargo run -p herdr-rtui -- --mod mods/example-async/mod.js
 cargo test
 ```
 
@@ -85,8 +90,9 @@ shows reload count / last error).
 
 ## Mods
 
-A mod is a real ES module default-exporting a tree. Import style,
-herdr-app fashion:
+A mod is a real ES module default-exporting a tree — or a
+render function, for async/stateful mods (see Async mods below).
+Import style, herdr-app fashion:
 
 ```js
 import { terminals, machines, source, live } from "herdr";
@@ -113,9 +119,10 @@ Virtual modules provided by the host:
   output lines), `selected()` is the sidebar-selected terminal
   address, `focused()` whether its pane has keyboard focus,
   `source()` is a string, and `live()` says whether the data is
-  live or clearly-labelled demo. Each
-  load re-evaluates the module graph in a fresh QuickJS runtime,
-  so imported state never caches a stale snapshot.
+  live or clearly-labelled demo. Static-tree mods are
+  re-evaluated in a fresh QuickJS runtime on refresh, so their
+  tree never caches a stale snapshot; render-function mods keep
+  their runtime (state/timers) and just see the new snapshot.
 - `"ratatui-shell"` — the builders (`v_flex`, `h_flex`, `div`,
   `text`, `paragraph`, `button`, `list`, `table`, `pty_pane`) as
   named exports,
@@ -146,12 +153,62 @@ Nodes: `v_flex`, `h_flex`, `div`, `text`, `paragraph`, `button`,
 `list`, `table`, `pty_pane`. `gap`/`padding` are cells, not pixels.
 Unknown node types render as a visible placeholder instead of
 crashing.
-Not yet: async mods (no timers/async host APIs; top-level `await`
-only completes if it settles through the QuickJS job queue alone,
-otherwise it is a load error, not a hang) and
-the full gpui-shell compat adapter (style-method Proxy,
+Not yet: the full gpui-shell compat adapter (style-method Proxy,
 pixel→cell normalisation) — import *names* resolve, herdr-app
 mod *bodies* are not drop-in yet.
+
+### Async mods
+
+Export a render *function* instead of a tree, and the host keeps
+the mod's QuickJS runtime alive — module state and timers
+survive host refreshes, and `render()` is re-called when a timer
+fires, promise jobs settle, or herdr data changes:
+
+```js
+import { terminals } from "herdr";
+import { v_flex, text, list } from "ratatui-shell";
+
+let ticks = 0;
+setInterval(() => { ticks++; }, 1000);
+
+export default function render() {
+  return v_flex([
+    text("ticks: " + ticks),
+    list(terminals().map(t => t.label)),
+  ]);
+}
+```
+
+`export function render() { ... }` works too, and `render` may
+be `async`. Timers are host-driven: `setTimeout` / `setInterval`
+/ `clearTimeout` / `clearInterval` (extra callback arguments
+pass through), plus a `sleep(ms)` helper (global, and a
+`"ratatui-shell"` export). They only fire while the TUI loop
+ticks — the loop wakes at the next timer deadline, so input,
+clicks, and PTY polling are not blocked. Promise/microtask jobs
+are pumped on the same tick, so top-level `await sleep(100)`,
+`await` in timer callbacks, and async `render` all work; until
+a mod first settles it shows a `mod loading…` placeholder.
+See `mods/example-async/` for a clock + counter.
+
+Bounds, so a mod cannot hang or flood the host: at most 64 live
+timers, `setInterval` clamped to at least 50 ms, missed interval
+beats skipped (no catch-up burst), at most 256 timer firings
+and 1000 promise jobs per tick, and each JS entry (load / tick /
+render) is interrupt-bounded — a runaway callback keeps the
+last good tree, surfaces in the status bar, and the session is
+not re-entered until hot reload. A timer or render error also
+keeps the last good tree; an interval whose callback throws is
+cancelled. Hot reload always starts a fresh runtime, resetting
+state and timers. Static-tree mods keep the old semantics
+(re-evaluated on refresh; timers they set are discarded then) —
+use a render function for anything stateful. `--check` /
+`--snapshot` evaluate once and never wait for timers: a
+render-function mod shows its first render, a mod still
+awaiting a timer shows the loading placeholder, and a top-level
+`await` that can never settle (no timers pending) is a load
+error, not a hang. There are still no async *host* APIs (no
+fetch, no async hc calls from mods) — timers and promises only.
 
 ### PTY pane
 
@@ -178,6 +235,40 @@ true attach pane, along with resize (RESIZE frames) and
 scrollback beyond what `terminal.read` returns. In demo mode
 the pane shows clearly-labelled simulated output and submitted
 lines echo into it, so the interaction is testable offline.
+
+### Live updates
+
+When an hc socket answers, the TUI holds a background
+`events.subscribe {}` subscription on its own dedicated
+plain-mode connection — the documented shape: the reply is a
+snapshot (`{seq, terminals, channel: null}` in plain mode) and
+"this connection now carries only notifications"
+(`schema/README.md`, Events). No framed connection is needed.
+Notifications are JSON-RPC without an id: `event {seq, type,
+terminal, data}`, `heartbeat {seq}` every 15 s, and
+`missed {seq, terminals}` for a subscriber that fell behind.
+
+On a relevant fact change (`created`, `lost`, `restarted`,
+`keep`, `finished`, `removed`, `status`, `turn`, `title`,
+`labels`, or `missed`) the host re-snapshots
+(`terminal.list` + `machine.list` + selected `terminal.read`)
+and re-renders mods with fresh `herdr` data — deltas are not
+applied incrementally, so `missed` needs no special case.
+Bursts coalesce into at most one refresh per TUI tick.
+`foreground` (~2/s), `size`, and `doc` events are not
+displayed and do not trigger refreshes. The sidebar selection
+is preserved by terminal address across refreshes. The status
+bar shows `events: live`, `events: reconnecting (…)`, or
+`events: demo`. A dropped connection retries with backoff
+(0.5 s doubling to a 10 s cap, reset on a successful
+subscribe); 45 s without a heartbeat also reconnects. Errors
+never crash the TUI, and demo mode never subscribes.
+`--check` / `--snapshot` are one-shot and do not subscribe.
+
+Honest limits: this is verified against the schema and a mock
+socket, not a live core. Terminal *output* still arrives via
+`terminal.read` polling (events carry facts, not screen
+bytes); attach streaming remains the next step there.
 
 ## herdr-core surface: verified vs unverified
 
@@ -219,6 +310,14 @@ Verified 2026-12-11 against public master of
   `hc attach`, `hc exec`, `hc send`, `hc read`, `hc connect`,
   `hc schema`, `hc machine ls`, … No `hc invite` CLI listed there,
   though `network.invite.*` exists in RPC.
+- Live updates (schema + `schema/README.md` Events, checked
+  2026-12-11): `events.subscribe {terminal?, children_of?,
+  labels?, docs?}` replies `{seq, terminals, channel}` —
+  `channel` is null in plain mode and the connection then
+  carries only notifications (`event` / `heartbeat` every
+  15 s / `missed` + fresh snapshot), no id on notifications.
+  Event types: created, lost, restarted, keep, finished,
+  removed, status, turn, title, labels, size, foreground, doc.
 - Socket paths (`docs/security.md`): `$HC_SOCKET` overrides; else
   `$XDG_RUNTIME_DIR/herdr-core/<session>.sock`, else
   `/run/user/<uid>/herdr-core/…`, else
@@ -232,7 +331,8 @@ Unverified / not claimed:
   `terminal.attach` stream are implemented/tested only against the
   schema, a mock socket, and demo data. The adapter decodes
   defensively and falls back to raw JSON.
-- `events.subscribe` payloads, invite expiry, non-admin peer rights.
+- Invite expiry, non-admin peer rights. (`events.subscribe`
+  shapes are documented above; still not run against a live core.)
 - Anything in the Google AI Mode proposal beyond the above
   (crate layout, compatibility claims) — treated as design input,
   not fact.
@@ -248,9 +348,7 @@ it only connects to an existing socket, with an 800 ms read timeout.
 2. **Attach streaming** — framed `terminal.attach` + a VT
    emulator / cell buffer in the pane (raw bytes, RESIZE, true
    keystrokes), replacing read polling.
-3. **Live mod updates** — `events.subscribe` so `herdr` data
-   updates without a manual refresh; async mods.
-4. **gpui-shell compat adapter** — shared JS `ui.js` + Proxy for
+3. **gpui-shell compat adapter** — shared JS `ui.js` + Proxy for
    unknown style methods, pixel→cell normalisation, so one mod runs
    in herdr-app and herdr-rtui across upgrades.
 
