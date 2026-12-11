@@ -123,5 +123,10 @@ jobs:
           echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
 
-      - name: Check with QuickJS (NDK clang)
-        run: cargo check --workspace --target aarch64-linux-android
+      - name: Install libclang (bindgen)
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+
+      # rquickjs-sys has no pre-generated bindings for
+      # aarch64-linux-android, so bindgen generates them.
+      - name: Check with QuickJS (NDK clang + bindgen)
+        run: cargo check --workspace --features herdr-rtui/bindgen --target aarch64-linux-android

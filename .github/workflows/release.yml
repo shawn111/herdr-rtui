@@ -99,8 +99,18 @@ jobs:
           echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
 
+      - name: Install libclang (Android bindgen)
+        if: matrix.android
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+
       - name: Build release
-        run: cargo build --release --workspace --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          if [ "${{ matrix.android }}" = "true" ]; then
+            cargo build --release --workspace --features herdr-rtui/bindgen --target ${{ matrix.target }}
+          else
+            cargo build --release --workspace --target ${{ matrix.target }}
+          fi
 
       - name: Smoke test native binary
         if: ${{ !matrix.android }}
