@@ -38,6 +38,8 @@
 
   <div class="buttons">
     <a href="https://github.com/shawn111/herdr-rtui">GitHub</a>
+    <a class="alt" href="gallery.html">Gallery</a>
+    <a class="alt" href="https://github.com/shawn111/herdr-rtui/blob/main/docs/user-guide.md">User guide</a>
     <a class="alt" href="https://asciinema.org/a/CNOACekh3KRor9i0">Watch it run</a>
     <a class="alt" href="https://github.com/shawn111/herdr-rtui/issues">Issues</a>
   </div>
@@ -64,7 +66,11 @@
   <pre><code>git clone https://github.com/shawn111/herdr-rtui
 cd herdr-rtui
 cargo run -p herdr-rtui -- --demo   # no hc needed
-cargo run -p herdr-rtui             # against a running hc</code></pre>
+cargo run -p herdr-rtui             # against a running hc
+herdr-rtui --help                   # grouped flags + examples
+herdr-rtui --skill                  # agent-readable skill text</code></pre>
+  <p>Full manual: <a href="https://github.com/shawn111/herdr-rtui/blob/main/docs/user-guide.md">user guide</a>
+  (install, config, keys, mods, troubleshooting).</p>
 
   <h2>Write a mod</h2>
   <pre><code>import { terminals, source } from "herdr";

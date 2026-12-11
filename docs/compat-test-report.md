@@ -104,34 +104,85 @@ scope for this pass.
 
 ## Gallery (herdr.dev/gallery)
 
-The gallery page as fetched is screenshots + descriptions; the
-extracted page carried no downloadable source links for its
-entries, so gallery mod/layout code could not be downloaded
-from the page itself in this pass. Representative entries
-reviewed by description (12): Pull-Requests (`prs` mod),
-visual-novel maids, lazuli, Marherdr, Nocturne, Apollo,
-Arc-style, robot-rock, NERV console, Pip-Boy, Mexican fiesta,
-Heroes/Kingdom Map, Pond, Swiss workspace. Their described
-APIs (agent/space lists, panels, overlays/dialogs, images,
-animation, quota/file panels) map to the same unsupported
-classes above: overlays, images/animation, file/host data.
+Gallery entries tested 2026-12-11 from their source repos
+(downloaded to a scratch dir, not vendored). Same method as
+above per mod `main.js`: `convert-mod --json`, compat
+`--check --demo --no-config`, `--snapshot --demo`, converted
+output `--check`. Converter counts are distinct items in
+`main.js` only (sibling files are loaded by the runtime but
+not scanned by convert-mod).
 
-What was testable as layout/theme JSON: the shipped
-`defaults/layouts/{main,terminals,win98}.json` and
-`defaults/themes/{atom-one-dark,win98}.json`.
+**All 39 gallery/alternate mods load, snapshot, and their
+converted outputs load** (before this pass: 14/39 loaded).
+Fixes below closed the rest.
 
-- `main.json`: block/row/column/stack tree referencing mods
-  changes, files, sheet-pane, sheet-side, sheet-tabs — all five
-  load in rtui (above). No root theme/colors.
-- `terminals.json`: theme `graphite` + explicit colors +
-  font_size, mods terminals-bar/terminals-pane (both load).
-- `win98.json`: theme `win98`, font settings, mod win98 (loads).
-- Themes load through rtui config: `--theme atom-one-dark`
-  (bg #21252b, fg #abb2bf, accent #61afef) and `--theme win98`
-  (bg #c0c0c0, fg #000000, accent #000080) both applied in
-  `--check`. Layout *structure* is not applied by rtui (one
-  sidebar+panel surface; root theme/colors are read) — known
-  config limit.
+| entry | source | mods tested | supported | converted | approximated | not supported | load / converted |
+|---|---|---|---|---|---|---|---|
+| skillshare (layout) | https://github.com/runkids/skillshare (`herdr/skillshare/`) | 1 | 21 | 2 | 57 | 48 | 1/1 ✅ |
+| herdr-t3 (layout) | https://github.com/JinJieBeWater/herdr-t3 (`mods/`, `extras/mods/`) | 16 | 401 | 31 | 525 | 322 | 16/16 ✅ |
+| herdr-nvim (mod) | https://github.com/ChmaraX/herdr-nvim (`herdr-app/mods/`) | 2 | 26 | 3 | 26 | 9 | 2/2 ✅ |
+| herdr-power-tools (layout) | given source `Yash-More/herdr-power-tools` returned 404 (clone + API); alternate tested: https://github.com/stefanoginella/herdr-powertools (`packages/*/mods/`) | 19 | 369 | 38 | 708 | 657 | 19/19 ✅ |
+| agenttrail (mod) | given source `willianpinho/agenttrail` returned 404; alternate tested: https://github.com/sodiumsun/agenttrail (`herdr/agenttrail/mods/`) | 1 | 17 | 2 | 45 | 39 | 1/1 ✅ |
+| pulse (layout) | `runkids/pulse` — 404 on clone + GitHub API, not tested | — | — | — | — | — | unreachable |
+| pixel-hq (layout) | `yueyuxx/pixel-hq` — 404, not tested | — | — | — | — | — | unreachable |
+| skillsgate (mod) | `alfredi/skillsgate` — 404, not tested | — | — | — | — | — | unreachable |
+
+The 404 entries may be private, renamed, or removed; the
+alternates are different repos with matching names/purpose,
+labelled as alternates, not the gallery entries themselves.
+
+Layouts via config reading (`settings.json` naming the
+layout, layout JSON under `<app-home>/layouts/`):
+skillshare `herdr-skillshare.json`, herdr-t3
+`herdr-t3.json`, and powertools `herdr-powertools.json` all
+read cleanly (`config: read layout …`, `config applied:
+layout`, `--check` exit 0). None carries root theme/colors
+(background is a token like `canvas`/`chrome`), so the
+default graphite theme stayed; layout *structure* (row/
+column/block/stack trees, mod refs) is not applied by rtui
+— known config limit. Mod refs in the trees are the mods
+tested above (plus shipped defaults mods, all loading).
+
+Top unsupported in gallery mods: `run()` / `nextCommand()` /
+`exec()` / `notify()` / `openOverlay()` host APIs, `.hover()`,
+`.rounded()`, `.on_hover()`, `.absolute()`, file access via
+Node builtins. These degrade (no-op / rejected promise /
+clear throw) rather than crashing.
+
+### Fixes from the gallery pass
+
+- gpui-base component stubs: `Popup` / `HoverCard` /
+  `Popover` (overlay content renders inline), `Textarea` /
+  `TextareaState`, `VirtualListScrollHandle`, `Slider` /
+  `SliderState` / `SliderTrack` / `SliderThumb` /
+  `SliderIndicator`, `Select`, `NumberInput`.
+- Node builtin stub modules (`fs`, `fs/promises`, `path`,
+  `os`, `buffer`, `crypto`, `child_process`, `url`, `util`,
+  `events`, with/without `node:`): pure helpers work
+  approximately (path, Buffer.from, hash-for-cache-keys),
+  reads degrade to empty, writes/process spawning throw a
+  clear not-supported error. Gallery mods import these from
+  sibling files; previously module resolution failed.
+- State objects (`InputState`, `EditorState`, `ScrollHandle`,
+  `SliderState`) are Proxy-backed: unknown methods
+  (`set_auto_grow`, `on`, …) degrade to no-ops.
+- Promise-returning host APIs (`exec`, `hc`, `readTextFile`,
+  `writeTextFile`, pickers, `nextCommand`, `watchFolder`,
+  `terminalRows`, `updates`) reject instead of throwing
+  synchronously, so mods' `.catch()` degradation paths work.
+- Converter: Node builtin imports classified
+  (approximated; `child_process` not supported), new
+  components approximated, `.accessibility_label()` /
+  `.role()` approximated. Multi-line unsupported statement
+  calls (`openOverlay({ … })` spanning lines) are now fully
+  commented out — previously only line 1 was, orphaning the
+  rest and corrupting converted output.
+
+Earlier gallery note: the gallery page itself is screenshots
++ descriptions; shipped `defaults/layouts/{main,terminals,
+win98}.json` and `defaults/themes/{atom-one-dark,win98}.json`
+were also tested (themes apply via `--theme`; layout mod
+refs all load; structure not applied).
 
 ## Reproduce
 
