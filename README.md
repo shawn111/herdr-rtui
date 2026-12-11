@@ -13,10 +13,12 @@ Watch it run: [herdr-rtui --demo on asciinema](https://asciinema.org/a/CNOACekh3
 (recorded 2026-12-11; claim/preserve via the asciinema account link
 if it is still unlinked, otherwise it may expire)
 
-Status: **MVP scaffold, plus herdr bindings and click dispatch.**
+Status: **MVP scaffold, plus herdr bindings, click dispatch, and
+ES module imports for mods.**
 It builds, tests pass, `--check` / `--snapshot` work. Mods can
-read the current snapshot via the `herdr` global, and mod buttons
-are mouse-clickable.
+`import { terminals } from "herdr"`, import builders from
+`"ratatui-shell"` (or the `"gpui-kit"` / `"gpui-base"` aliases),
+import relative helper files, and mod buttons are mouse-clickable.
 It has **not** been tested against a real `hc` (none on the build
 machine); the hc adapter was tested against a mock Unix socket
 speaking the documented protocol. Sidebar data is demo data unless
@@ -29,7 +31,8 @@ crates/ratatui-shell/   declarative UiNode tree -> Ratatui cells,
                         QuickJS mod loader (rquickjs), hot reload
 crates/herdr-rtui/      the binary: sidebar + mod panel + status bar,
                         hc socket adapter with demo fallback
-mods/example/mod.js     real-JS example mod (builder globals)
+mods/example/mod.js     real-JS example mod (import style)
+mods/example-imports/   relative-import example (mod.js + helper.js)
 mods/example-json/      JSON-tree mod (no-JS-engine builds)
 .github/workflows/test.yml  CI: build + unit tests + --check smoke,
                         both default and --no-default-features
@@ -49,6 +52,7 @@ cargo run -p herdr-rtui -- --check   # no TTY: probe hc, load mod, print tree
 cargo run -p herdr-rtui -- --snapshot --demo  # one frame as plain text
 cargo run -p herdr-rtui -- --demo    # force demo sidebar data
 cargo run -p herdr-rtui -- --mod mods/example-json/mod.js
+cargo run -p herdr-rtui -- --mod mods/example-imports/mod.js
 cargo test
 ```
 
@@ -60,8 +64,9 @@ cargo build --no-default-features -p herdr-rtui
 ```
 
 Edit the mod file while the TUI runs — it hot-reloads on save
-(mtime polling every 250 ms tick; last good tree is kept on error,
-and the status bar shows reload count / last error).
+(mtime polling every 250 ms tick; files the mod imports are
+watched too; last good tree is kept on error, and the status bar
+shows reload count / last error).
 
 ### On headless / no-GPU machines
 
@@ -76,34 +81,67 @@ and the status bar shows reload count / last error).
 
 ## Mods
 
-Default export a tree; builder globals mirror gpui-shell names so a
-future adapter can run one mod in both herdr-app and herdr-rtui:
+A mod is a real ES module default-exporting a tree. Import style,
+herdr-app fashion:
 
 ```js
-const rows = herdr.terminals().map(t => [t.label, t.detail]);
+import { terminals, machines, source, live } from "herdr";
+import { v_flex, text, table, button } from "ratatui-shell";
+import { helper } from "./helper.js"; // relative to the mod file
+
+const rows = terminals().map(t => [t.label, t.detail]);
 export default v_flex([
-  text(herdr.live() ? "live" : "demo: " + herdr.source()),
+  text(live() ? "live" : "demo: " + source()),
   table([["terminal", "detail"], ...rows]),
   button("Refresh", "refresh"),
 ], { gap: 1 });
 ```
 
-The `herdr` global carries the host's current herdr-core snapshot,
-refreshed on load, hot reload, and refresh (key `r` or clicking a
-`refresh` button): `herdr.terminals()` / `herdr.machines()` return
-`[{label, detail}, ...]`, `herdr.source()` is a string, and
-`herdr.live()` says whether the data is live or clearly-labelled
-demo. Write mods defensively (`typeof herdr !== "undefined"`) so
-they still load where the binding is absent. Buttons record
-hitboxes while rendering; clicking one dispatches its `on_click`
-action — the host handles `refresh` and `quit`, keyboard `r`/`q`
-keep working.
+Virtual modules provided by the host:
+
+- `"herdr"` — `terminals` / `machines` / `source` / `live` named
+  exports, plus a default export object with the same four. They
+  read the host's current herdr-core snapshot, refreshed on load,
+  hot reload, and refresh (key `r` or clicking a `refresh`
+  button): `terminals()` / `machines()` return
+  `[{label, detail}, ...]`, `source()` is a string, and `live()`
+  says whether the data is live or clearly-labelled demo. Each
+  load re-evaluates the module graph in a fresh QuickJS runtime,
+  so imported state never caches a stale snapshot.
+- `"ratatui-shell"` — the builders (`v_flex`, `h_flex`, `div`,
+  `text`, `paragraph`, `button`, `list`, `table`) as named exports,
+  plus a default export object with all of them.
+- `"gpui-kit"` and `"gpui-base"` — aliases exporting the same
+  builders, so mods written herdr-app style resolve here too.
+  Builder names match; values are still cells, not pixels (below).
+
+Relative imports (`./helper.js`, `../shared.js`) resolve from the
+importing file's directory; only `.js` / `.mjs` files load (an
+extensionless specifier tries `.js`, then `.mjs`). Imported files
+are watched, so editing a helper hot-reloads the mod. Any other
+bare specifier is a load error naming the module; unknown module,
+missing file, and syntax errors all keep the last good tree and
+show in the status bar / `--check` output. See
+`mods/example-imports/` for a relative-import example.
+
+Backwards compatible: the builder globals and the `herdr` global
+are still injected, so pre-import mods keep working, and a plain
+JSON object as the default export also works — that JSON-tree form
+is the only one supported in `--no-default-features` builds,
+where imports report that they need the quickjs feature. Buttons
+record hitboxes while rendering; clicking one dispatches its
+`on_click` action — the host handles `refresh` and `quit`,
+keyboard `r`/`q` keep working.
 
 Nodes: `v_flex`, `h_flex`, `div`, `text`, `paragraph`, `button`,
 `list`, `table`. `gap`/`padding` are cells, not pixels. Unknown node
 types render as a visible placeholder instead of crashing.
-Not yet: `import { agents } from "herdr"` import syntax (builders
-and `herdr` are globals for now), async mods, PTY panes.
+Not yet: async mods (no timers/async host APIs; top-level `await`
+only completes if it settles through the QuickJS job queue alone,
+otherwise it is a load error, not a hang), PTY panes, and
+the full gpui-shell compat adapter (style-method Proxy,
+pixel→cell normalisation) — import *names* resolve, herdr-app
+mod *bodies* are not drop-in yet.
 
 ## herdr-core surface: verified vs unverified
 
@@ -160,8 +198,7 @@ it only connects to an existing socket, with an 800 ms read timeout.
    (portable-pty/vt100-style cell buffer), so a terminal is usable,
    not just listed.
 3. **Live mod updates** — `events.subscribe` so `herdr` data
-   updates without a manual refresh; module imports instead of
-   builder globals.
+   updates without a manual refresh; async mods.
 4. **gpui-shell compat adapter** — shared JS `ui.js` + Proxy for
    unknown style methods, pixel→cell normalisation, so one mod runs
    in herdr-app and herdr-rtui across upgrades.
