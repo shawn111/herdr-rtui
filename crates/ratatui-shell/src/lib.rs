@@ -7,13 +7,15 @@
 //! adapter can feed the same mod to both clients. Pixel-ish values
 //! (`padding`, `gap`) are interpreted as terminal cells here.
 //!
-//! Mod format (see `loader`): a `mod.js` file default-exporting a
-//! tree, evaluated by QuickJS (rquickjs, default feature) with
-//! builder globals and a `herdr` global (`herdr.terminals()`,
-//! `herdr.machines()`, `herdr.source()`, `herdr.live()`) carrying the
-//! current herdr-core snapshot; a plain JSON tree also works and is
-//! the fallback for `--no-default-features` builds. Buttons record
-//! click hitboxes during render (see `render::Hitbox`).
+//! Mod format (see `loader`): a `mod.js` ES module default-exporting
+//! a tree, evaluated by QuickJS (rquickjs, default feature). Mods
+//! can `import { terminals } from "herdr"` and
+//! `import { v_flex, text } from "ratatui-shell"` (aliases
+//! `"gpui-kit"` / `"gpui-base"`), import relative `./helper.js`
+//! files, or use the older builder globals + `herdr` global; a
+//! plain JSON tree also works and is the fallback for
+//! `--no-default-features` builds. Buttons record click hitboxes
+//! during render (see `render::Hitbox`).
 
 pub mod loader;
 pub mod render;
