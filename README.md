@@ -115,8 +115,8 @@ the converter all work. Config home on Windows is
 herdr-app's `~/.config` layout on every OS. Termux (Android
 arm64) is Unix, so config homes, mods, mouse/touch clicks, and
 the `hc` Unix socket all work the same way; the Android archive
-is cross-built with the NDK (bionic, API 24+) and lands in the
-next release — it is not in v0.1.0. The prebuilt Termux archive is the no-QuickJS (JSON-mod) build; for full JS mods build natively in Termux
+is cross-built with the NDK (bionic, API 24+) and ships from
+v0.2.0. The prebuilt Termux archive is the no-QuickJS (JSON-mod) build; for full JS mods build natively in Termux
 instead (also the fallback if the archive does not run on your
 device):
 
