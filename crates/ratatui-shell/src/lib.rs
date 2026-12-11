@@ -9,8 +9,11 @@
 //!
 //! Mod format (see `loader`): a `mod.js` file default-exporting a
 //! tree, evaluated by QuickJS (rquickjs, default feature) with
-//! builder globals; a plain JSON tree also works and is the fallback
-//! for `--no-default-features` builds.
+//! builder globals and a `herdr` global (`herdr.terminals()`,
+//! `herdr.machines()`, `herdr.source()`, `herdr.live()`) carrying the
+//! current herdr-core snapshot; a plain JSON tree also works and is
+//! the fallback for `--no-default-features` builds. Buttons record
+//! click hitboxes during render (see `render::Hitbox`).
 
 pub mod loader;
 pub mod render;
@@ -52,9 +55,39 @@ pub struct UiNode {
     /// Relative flex weight (default 1).
     #[serde(default = "one")]
     pub weight: u16,
-    /// Click handler name. Recorded, not yet dispatched (MVP).
+    /// Click handler name, dispatched by the host on mouse click
+    /// (see `render::Hitbox` / `render::action_at`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_click: Option<String>,
+}
+
+/// One terminal/machine row handed to mods via the `herdr` global.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HerdrEntry {
+    pub label: String,
+    pub detail: String,
+}
+
+impl HerdrEntry {
+    pub fn new(label: impl Into<String>, detail: impl Into<String>) -> Self {
+        HerdrEntry { label: label.into(), detail: detail.into() }
+    }
+}
+
+/// Snapshot of herdr-core state handed to mods on load/reload/refresh.
+///
+/// In JS this is exposed as:
+/// `herdr.terminals()` / `herdr.machines()` -> `[{label, detail}, ...]`,
+/// `herdr.source()` -> string, `herdr.live()` -> bool.
+/// `live` is false for clearly-labelled demo data.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HerdrData {
+    pub source: String,
+    pub live: bool,
+    #[serde(default)]
+    pub terminals: Vec<HerdrEntry>,
+    #[serde(default)]
+    pub machines: Vec<HerdrEntry>,
 }
 
 fn one() -> u16 {
@@ -146,5 +179,7 @@ pub fn table(rows: Vec<Vec<String>>) -> UiNode {
     n
 }
 
-pub use loader::{load_mod, parse_mod_source, ModWatcher};
-pub use render::render;
+pub use loader::{
+    load_mod, load_mod_with, parse_mod_source, parse_mod_source_with, ModWatcher,
+};
+pub use render::{action_at, render, render_with_hitboxes, Hitbox};

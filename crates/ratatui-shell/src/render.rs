@@ -8,13 +8,43 @@ use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, Borders, List, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
+/// A clickable region recorded while rendering a button.
+/// `rect` is the visible label area (one row high), `action` is the
+/// button's `on_click` name, e.g. `"refresh"` or `"quit"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hitbox {
+    pub rect: Rect,
+    pub action: String,
+}
+
+impl Hitbox {
+    pub fn contains(&self, x: u16, y: u16) -> bool {
+        x >= self.rect.x
+            && x < self.rect.x.saturating_add(self.rect.width)
+            && y >= self.rect.y
+            && y < self.rect.y.saturating_add(self.rect.height)
+    }
+}
+
+/// Map a mouse click at (`x`, `y`) to a button action, if any.
+/// Later hitboxes win, matching paint order.
+pub fn action_at<'a>(hitboxes: &'a [Hitbox], x: u16, y: u16) -> Option<&'a str> {
+    hitboxes.iter().rev().find(|h| h.contains(x, y)).map(|h| h.action.as_str())
+}
+
 pub fn render(frame: &mut Frame, area: Rect, node: &UiNode) {
+    render_with_hitboxes(frame, area, node, &mut Vec::new());
+}
+
+/// Like [`render`], but records button hitboxes for click dispatch.
+/// The caller should clear `hitboxes` before each frame.
+pub fn render_with_hitboxes(frame: &mut Frame, area: Rect, node: &UiNode, hitboxes: &mut Vec<Hitbox>) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     match node.kind.as_str() {
-        "v_flex" => flex(frame, area, node, Direction::Vertical),
-        "h_flex" => flex(frame, area, node, Direction::Horizontal),
+        "v_flex" => flex(frame, area, node, Direction::Vertical, hitboxes),
+        "h_flex" => flex(frame, area, node, Direction::Horizontal, hitboxes),
         "div" => {
             let inner = if node.title.is_some() || node.padding > 0 {
                 let block = Block::default()
@@ -29,7 +59,7 @@ pub fn render(frame: &mut Frame, area: Rect, node: &UiNode) {
             } else {
                 area
             };
-            flex(frame, inner, node, Direction::Vertical);
+            flex(frame, inner, node, Direction::Vertical, hitboxes);
         }
         "text" | "paragraph" => {
             frame.render_widget(
@@ -40,6 +70,15 @@ pub fn render(frame: &mut Frame, area: Rect, node: &UiNode) {
         }
         "button" => {
             let label = format!("[ {} ]", node.text.clone().unwrap_or_default());
+            if let Some(action) = node.on_click.as_deref().filter(|a| !a.is_empty()) {
+                let width = (label.chars().count() as u16).min(area.width);
+                if width > 0 && area.height > 0 {
+                    hitboxes.push(Hitbox {
+                        rect: Rect { x: area.x, y: area.y, width, height: 1 },
+                        action: action.to_string(),
+                    });
+                }
+            }
             frame.render_widget(
                 Paragraph::new(label).style(Style::default().add_modifier(Modifier::BOLD)),
                 area,
@@ -87,7 +126,7 @@ pub fn render(frame: &mut Frame, area: Rect, node: &UiNode) {
     }
 }
 
-fn flex(frame: &mut Frame, area: Rect, node: &UiNode, dir: Direction) {
+fn flex(frame: &mut Frame, area: Rect, node: &UiNode, dir: Direction, hitboxes: &mut Vec<Hitbox>) {
     if node.children.is_empty() {
         if let Some(t) = &node.text {
             frame.render_widget(Paragraph::new(t.clone()).wrap(Wrap { trim: false }), area);
@@ -105,7 +144,7 @@ fn flex(frame: &mut Frame, area: Rect, node: &UiNode, dir: Direction) {
         .spacing(node.gap)
         .split(area);
     for (child, chunk) in node.children.iter().zip(chunks.iter()) {
-        render(frame, *chunk, child);
+        render_with_hitboxes(frame, *chunk, child, hitboxes);
     }
 }
 
@@ -132,5 +171,37 @@ mod tests {
         let buf = format!("{:?}", term.backend().buffer());
         assert!(buf.contains("hello rtui"), "{buf}");
         assert!(buf.contains("Refresh"), "{buf}");
+    }
+
+    #[test]
+    fn records_button_hitboxes_and_maps_clicks() {
+        let tree = v_flex(vec![
+            text("hi"),
+            button("Refresh (r)").on_click("refresh"),
+            button("Quit (q)").on_click("quit"),
+            button("No action"),
+        ]);
+        let mut term = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        let mut hitboxes = Vec::new();
+        term.draw(|f| render_with_hitboxes(f, f.area(), &tree, &mut hitboxes))
+            .unwrap();
+        // Only buttons with an on_click action get a hitbox.
+        assert_eq!(hitboxes.len(), 2, "{hitboxes:?}");
+        assert_eq!(hitboxes[0].action, "refresh");
+        assert_eq!(hitboxes[1].action, "quit");
+        for h in &hitboxes {
+            assert_eq!(h.rect.height, 1);
+            // Clicking the label maps to its action...
+            assert_eq!(action_at(&hitboxes, h.rect.x, h.rect.y), Some(h.action.as_str()));
+            assert_eq!(
+                action_at(&hitboxes, h.rect.x + h.rect.width - 1, h.rect.y),
+                Some(h.action.as_str())
+            );
+            // ...but clicking right of / below the label does not.
+            assert_eq!(action_at(&hitboxes, h.rect.x + h.rect.width, h.rect.y), None);
+            assert_eq!(action_at(&hitboxes, h.rect.x, h.rect.y + 1), None);
+        }
+        assert_eq!(action_at(&hitboxes, 0, 0), None);
+        assert_eq!(action_at(&[], 0, 0), None);
     }
 }
