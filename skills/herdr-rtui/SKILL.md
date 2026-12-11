@@ -1,0 +1,167 @@
+---
+name: herdr-rtui
+description: Run, configure, diagnose, and write mods for herdr-rtui, the Ratatui character-cell client for herdr-core (hc). Use for --check/--snapshot verification, config (settings.json/keys.json/themes/mods), JS mods (imports, async, herdr-app compat), convert-mod audits, and demo-vs-live hc troubleshooting.
+---
+
+# herdr-rtui skill
+
+`herdr-rtui --skill` prints this text. Human guide:
+`docs/user-guide.md`. Short reference: `herdr-rtui --help`.
+
+## When to use
+
+- A human wants herdr-core terminals/agents on a headless, no-GPU, or
+  SSH machine where a GPU client is too slow.
+- You need machine-checkable state without a TTY: `--check`,
+  `--snapshot`.
+- Writing/debugging a JS mod, or auditing a herdr-app mod for rtui.
+
+## Core facts
+
+- Character cells only; no GPU/X11/Wayland. Works over SSH.
+- Never starts an `hc` server, never shells out to `hc`. Connects to an
+  existing herdr-core Unix socket or shows **labelled demo data**.
+  Always report which mode you observed; never present demo as live.
+- Windows: no verified hc transport yet → demo mode for live data;
+  mods/config/converter work. macOS: same Unix socket as Linux.
+- Verified against upstream `hc` 0.1.23 (v0.1.0).
+
+## Commands
+
+```sh
+herdr-rtui [--mod <path>] [--demo]            # TUI
+herdr-rtui --check [--demo] [--mod <path>]    # no TTY: config report,
+                                              # hc mode, terminals, mod tree
+herdr-rtui --snapshot [--demo] [--mod <path>] # one 100x30 text frame
+herdr-rtui --changelog               # embedded changelog, plain text
+herdr-rtui --mod mods/changelog/mod.js # in-app changelog viewer
+herdr-rtui --help | --version | --skill
+convert-mod <input.js> [-o out.js] [--report file] [--json]
+```
+
+Config flags: `--config <file>`, `--app-home <path>`, `--theme <name>`,
+`--session <name>`, `--socket <path>`, `--no-config`.
+Exit codes: herdr-rtui `0` ok, `1` runtime/mod error, `2` bad argument.
+convert-mod `0` nothing unsupported, `2` unsupported findings, `1` error.
+`--check`/`--snapshot` terminate promptly; timers are never waited on.
+
+## Verify before claiming
+
+```sh
+herdr-rtui --check --demo --no-config          # deterministic demo
+herdr-rtui --check                             # live? look for:
+#   hc: hc connected (<socket>)     -> live
+#   hc: demo data (<reason>)        -> demo, quote the reason
+herdr-rtui --snapshot --demo                   # frame renders
+cargo test --workspace                         # from a source checkout
+cargo test --workspace --no-default-features   # JSON-mod build
+scripts/test-real-hc.sh                        # real-hc end-to-end kit
+```
+
+Socket search: `--socket`/`socket` setting > `$HC_SOCKET` >
+`$XDG_RUNTIME_DIR/herdr-core/<session>.sock` >
+`/run/user/<uid>/herdr-core/<session>.sock` >
+`~/.local/state/herdr-core/<session>/<session>.sock`.
+Session: `--session` > `session` setting > `$HC_SESSION` > `default`.
+
+## Config
+
+Homes (same files/format): herdr-app home `$HERDR_APP_HOME` >
+`$XDG_CONFIG_HOME/herdr-app` > `~/.config/herdr-app`; rtui home
+`$HERDR_RTUI_HOME` > `$XDG_CONFIG_HOME/herdr-rtui` >
+`~/.config/herdr-rtui` (Windows: `%USERPROFILE%\.config\...`).
+Precedence per key: CLI > `--config` file > rtui home > herdr-app
+home > defaults. Files: `settings.json`, `keys.json`,
+`themes/<name>.json`, `layouts/<name>.json`, `mods/<name>/main.js`
++ `mod.json`.
+
+Applied settings keys: `theme`, `appearance`, `colors`, `layout`,
+`mod`, `session`, `socket`, `sidebar_width`, `prefix`, `hotkeys`.
+Recognized herdr-app keys with no cell equivalent (font, sounds, zoom,
+telemetry, …) and unknown keys are reported by `--check`, not applied
+and not silently dropped. Malformed config never crashes; that layer
+falls back. When editing config, run `--check` after and quote the
+applied/recognized/unknown lines. Examples: `config.example.json`,
+`keys.example.json`.
+
+## Mods
+
+```js
+import { terminals, machines, source, live, selected, focused } from "herdr";
+import { v_flex, h_flex, div, text, paragraph, button, list, table, pty_pane } from "ratatui-shell";
+export default v_flex([text(source()), table([["terminal","detail"],
+  ...terminals().map(t => [t.label, t.detail])]), button("Refresh","refresh")]);
+```
+
+- Relative imports `./helper.js` work; imported files hot-reload.
+  Only `herdr`, `ratatui-shell`, `gpui-kit`, `gpui-base`, `gpui`, and
+  relative `.js`/`.mjs` resolve. Errors keep the last good tree.
+- Async: export a render function; `setInterval`/`setTimeout`/`sleep`,
+  top-level `await` work (host-ticked, bounded: ≤64 timers, ≥50 ms).
+  Static-tree mods re-evaluate on refresh; render-function mods keep
+  state/timers. No fetch/async host APIs.
+- Hotkeys: `export const hotkeys = {"prefix+q":"quit"}` or
+  `hotkey(key, action)` from `"herdr"`. Host actions: `quit`,
+  `refresh`, `select_next`, `select_prev`, `select_index:<n>`,
+  `focus`, `unfocus`, `toggle_sidebar`, `help`, `reload_config`.
+  Any other name is a mod action: register it with
+  `action(name, fn)` from `"herdr"`; `button(label, name)` clicks
+  and hotkeys bound to `name` dispatch to `fn(event, cx)`.
+  Legacy prefix mod: `--mod mods/legacy-hotkeys/mod.js` (`ctrl+b`).
+- Changelog: `changelog()` from `"herdr"` (or `herdr.changelog()`)
+  returns the embedded changelog parsed as
+  `[{version, date, title, body, lines, sections, current}]`,
+  newest first, `current` marking this build. Viewer mod:
+  `mods/changelog/mod.js`; plain text: `herdr-rtui --changelog`.
+- Mouse: click mod buttons; left-drag selects frame text and
+  copies on release via OSC 52 (status `copied N chars`);
+  Ctrl+C/y re-copy a selection, Esc clears, Shift+drag is the
+  terminal's own selection fallback. Same-cell press+release is
+  a click; a drag never triggers the button under the press.
+- Examples: `mods/README.md` indexes 15 runnable mods. Verify any mod
+  with `herdr-rtui --check --demo --no-config --mod <path>`.
+
+## herdr-app compat + convert-mod
+
+Compat aliases `gpui-kit`/`gpui-base`/`gpui`: fluent chains, `View`
++ `init(props,cx)`/`render(cx)`, `cx.notify()`, pixel→cell styles,
+unknown/GPU methods no-op. `agents()`/`spaces()`/`panes()` synthesized
+from terminals; `props()` is `{}`; `platform()` is `"rtui"`.
+Unsupported host APIs (`exec`, `hc`, `run`, `openOverlay`, `notify`,
+file IO/pickers, `watchFolder`, `terminalRows`) throw clearly.
+
+Audit before porting — report is the deliverable, nothing silently
+dropped:
+
+```sh
+convert-mod mod.js -o converted.js        # exit 2 = unsupported found
+herdr-rtui --check --demo --mod converted.js
+```
+
+Report groups: Supported / Converted / Approximated / Not supported,
+each with line numbers + suggested replacement. Unsupported code is
+commented/removed with `TODO(convert-mod)` markers. Line-based scanner,
+not a full JS parser. All 24 shipped herdr-app default mods load in
+rtui; see `docs/compat-test-report.md`.
+
+## PTY pane + input model
+
+`pty_pane()` = selected terminal output (read polling ~1 s, last 100
+lines); `pty_pane("t1")`, `pty_pane({terminal, scroll})` pin/scroll.
+Keys: `j`/`k`/arrows select, `Enter` focus, typing + `Enter` submits a
+whole line via `terminal.send` (paste+Enter, may wait seconds, refuses
+blocked programs), `Esc` unfocus, `r` refresh, `q` quit unfocused.
+No raw keystrokes; no attach/VT streaming yet. Live sidebar updates
+via `events.subscribe` when connected; demo never subscribes.
+
+## Safety / privacy
+
+- Do not put private, company, machine, or account details into mods,
+  config examples, reports, or public docs. Keep examples generic.
+- `terminal.send` types into a real terminal: only submit lines the
+  user asked for; prefer demo/`--check` for verification.
+- Mods run local JS (QuickJS, bounded timers/interrupts) but have no
+  exec/file host APIs; still treat third-party mods as code — read
+  before running, audit with convert-mod.
+- Never claim live hc, a platform build, or a mod works without the
+  `--check`/snapshot/test output to show it.
