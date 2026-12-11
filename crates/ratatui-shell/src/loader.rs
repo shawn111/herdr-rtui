@@ -278,6 +278,21 @@ globalThis.__rtui_click_seq = 0;
 globalThis.__rtui_dirty = false;
 globalThis.__rtui_shared = new Map();
 globalThis.platform = "rtui";
+// herdr-app mods use web-style localStorage for small UI state
+// (pins, folded groups, panel choices). In-memory per mod
+// session: reads/writes work, nothing persists across restarts
+// (documented compat limit; converter flags it approximated).
+if (typeof globalThis.localStorage === "undefined") {
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(String(k)) ? store.get(String(k)) : null),
+    setItem: (k, v) => { store.set(String(k), String(v)); },
+    removeItem: (k) => { store.delete(String(k)); },
+    clear: () => { store.clear(); },
+    key: (i) => [...store.keys()][i] ?? null,
+    get length() { return store.size; },
+  };
+}
 (() => {
   const px = (v) => {
     if (typeof v === "string") {
@@ -616,6 +631,94 @@ globalThis.platform = "rtui";
     html: (_id, html) =>
       globalThis.paragraph(String(html ?? "").replace(/<[^>]*>/g, "")),
   };
+  // gpui-base stateful components used by shipped herdr-app
+  // mods (changes/files/help/picker/prompt/spaces/tabs/...).
+  // Cell approximations: an Input renders its value/placeholder
+  // as text (typing goes through the host pane, not the mod);
+  // Editor renders its text; scroll handles are inert.
+  globalThis.InputState = {
+    new: (opts = {}) => {
+      let value = String(opts.value ?? "");
+      const handlers = {};
+      return {
+        placeholder: String(opts.placeholder ?? ""),
+        value: () => value,
+        set_value: (v) => { value = String(v ?? ""); },
+        on: (ev, fn) => { handlers[ev] = fn; },
+        focus: () => {}, blur: () => {},
+        set_selected_range: () => {},
+        release: () => false,
+        __rtui_handlers: handlers,
+      };
+    },
+  };
+  globalThis.Input = {
+    new: (state) => {
+      const v = state && typeof state.value === "function" ? state.value() : "";
+      const node = globalThis.paragraph(v || (state && state.placeholder) || "");
+      if (!v) node.dim = true;
+      return node;
+    },
+  };
+  globalThis.EditorState = {
+    new: (opts = {}) => ({
+      value: String(opts.value ?? ""),
+      language: opts.language,
+      release: () => false,
+    }),
+  };
+  globalThis.Editor = {
+    new: (state) => globalThis.paragraph(
+      String((state && state.value) ?? "").slice(0, 4000)),
+  };
+  globalThis.ScrollHandle = {
+    new: () => ({
+      scroll_to_item: () => {},
+      scroll_to: () => {},
+      offset: () => ({ x: 0, y: 0 }),
+      viewport_size: () => ({ width: 0, height: 0 }),
+      release: () => false,
+    }),
+  };
+  globalThis.Scrollbar = {
+    vertical: (_id) => fluent({ type: "div", children: [] }),
+    horizontal: (_id) => fluent({ type: "div", children: [] }),
+  };
+  // v_virtual_list(id, count, row_height, get_key, render_range)
+  globalThis.v_virtual_list = (_id, count, _h, _key, render) => {
+    const n = Math.max(0, Math.min(Number(count) || 0, 500));
+    let kids = [];
+    if (typeof render === "function") {
+      try { kids = kids.concat(normalize(render({ start: 0, end: n })) || []); }
+      catch { kids = []; }
+    }
+    return fluent({ type: "v_flex", children: kids.flat ? kids.flat() : kids });
+  };
+  // Vector painting (machine-add/sheet-tabs/win98): no cell
+  // equivalent; build() returns an inert path, paint_path an
+  // empty div, gradients/checkerboards degrade to nothing.
+  const pathChain = () => new Proxy({}, {
+    get: (_t, prop) => {
+      if (prop === "build") return () => ({ __rtui_path: true });
+      if (prop === "then") return undefined;
+      return () => pathChain();
+    },
+  });
+  globalThis.PathBuilder = {
+    fill: () => pathChain(),
+    stroke: () => pathChain(),
+    new: () => pathChain(),
+  };
+  globalThis.Background = {
+    linear_gradient: () => ({ __rtui_bg: "gradient" }),
+    checkerboard: () => ({ __rtui_bg: "checkerboard" }),
+    solid: (c) => ({ __rtui_bg: String(c) }),
+  };
+  if (typeof globalThis.window === "undefined") {
+    globalThis.window = {
+      paint_path: () => fluent({ type: "div", children: [] }),
+    };
+  }
 })();
 "##;
 
@@ -1041,9 +1144,20 @@ export const Tabs = globalThis.Tabs;
 export const Tab = globalThis.Tab;
 export const Progress = globalThis.Progress;
 export const TextView = globalThis.TextView;
+export const InputState = globalThis.InputState;
+export const Input = globalThis.Input;
+export const EditorState = globalThis.EditorState;
+export const Editor = globalThis.Editor;
+export const ScrollHandle = globalThis.ScrollHandle;
+export const Scrollbar = globalThis.Scrollbar;
+export const v_virtual_list = globalThis.v_virtual_list;
+export const PathBuilder = globalThis.PathBuilder;
+export const Background = globalThis.Background;
 export default { v_flex, h_flex, div, text, paragraph, button, list,
   uniform_list, table, pty_pane, svg, image, sleep, View, cx, platform,
-  Button, Link, Checkbox, Switch, Tabs, Tab, Progress, TextView };
+  Button, Link, Checkbox, Switch, Tabs, Tab, Progress, TextView,
+  InputState, Input, EditorState, Editor, ScrollHandle, Scrollbar,
+  v_virtual_list, PathBuilder, Background };
 "#;
 
 #[cfg(feature = "quickjs")]
@@ -2490,6 +2604,51 @@ mod tests {
         assert_eq!(row.children[0].weight, 3, "flex_1 -> weight");
         assert!(row.children[1].dim, "text_size 11 -> dim");
         assert_eq!(n.children[2].children[0].text.as_deref(), Some("shown"));
+    }
+
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn compat_shipped_mod_components_and_local_storage() {
+        // Stubs exercised by herdr-app defaults/mods (agents,
+        // changes, files, help, picker, spaces, tabs, win98...):
+        // InputState/Input, Editor/EditorState, ScrollHandle,
+        // Scrollbar, v_virtual_list, PathBuilder/Background,
+        // window.paint_path, localStorage.
+        let n = parse_mod_source(
+            "import { div, PathBuilder, Background } from \"gpui-kit\";\n\
+             import { v_flex, InputState, Input, Editor, EditorState,\
+               ScrollHandle, Scrollbar, v_virtual_list } from \"gpui-base\";\n\
+             localStorage.setItem(\"pins\", \"[1]\");\n\
+             const pins = JSON.parse(localStorage.getItem(\"pins\"));\n\
+             localStorage.removeItem(\"pins\");\n\
+             const input = InputState.new({ placeholder: \"filter\" });\n\
+             input.on(\"change\", () => {}); input.focus(); input.blur();\n\
+             const scroll = ScrollHandle.new(); scroll.scroll_to_item(2);\n\
+             const rect = PathBuilder.fill().move_to(\"0%\", \"0%\")\
+               .line_to(\"100%\", \"0%\").close().build();\n\
+             export default v_flex()\
+               .child(div().child(\"pins=\" + pins.length))\
+               .child(Input.new(input))\
+               .child(Editor.new(EditorState.new({ value: \"code\" })))\
+               .child(v_virtual_list(\"l\", 2, 20, (i) => String(i),\
+                 (r) => [div().child(\"row\" + r.start), div().child(\"row2\")]))\
+               .child(Scrollbar.vertical(\"l\"))\
+               .child(window.paint_path(rect,\
+                 Background.linear_gradient(90, \"#000\", \"#fff\")));",
+        )
+        .unwrap();
+        let texts: Vec<String> = {
+            fn walk(n: &UiNode, out: &mut Vec<String>) {
+                if let Some(t) = &n.text { out.push(t.clone()); }
+                for c in &n.children { walk(c, out); }
+            }
+            let mut v = Vec::new(); walk(&n, &mut v); v
+        };
+        assert!(texts.iter().any(|t| t == "pins=1"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "filter"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "code"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "row0"), "{texts:?}");
     }
 
     #[cfg(feature = "quickjs")]
