@@ -19,8 +19,10 @@ Status: **MVP scaffold, plus herdr bindings, click dispatch,
 ES module imports for mods, a PTY pane, async mods
 (render-function export + host-driven timers), live updates
 via `events.subscribe`, a gpui-shell compatibility layer for
-herdr-app-style mods, and a `convert-mod` tool that reports
-what is supported / approximated / not supported.**
+herdr-app-style mods, a `convert-mod` tool that reports
+what is supported / approximated / not supported, herdr-app-like
+config (`settings.json` / `keys.json` / themes / mods discovery),
+and legacy herdr prefix hotkeys as a mod.**
 It builds, tests pass, `--check` / `--snapshot` work. Mods can
 `import { terminals } from "herdr"`, import builders from
 `"ratatui-shell"` (or the `"gpui-kit"` / `"gpui-base"` aliases),
@@ -50,6 +52,10 @@ mods/example-compat/    herdr-app-style mod (View class, fluent
                         gpui chains) running via the compat layer
 mods/example-convert/   converter fixture (mixed supported /
                         approximated / not-supported APIs)
+mods/legacy-hotkeys/    legacy herdr prefix hotkeys as a mod
+config.example.json     example settings.json (herdr-app format
+                        + rtui keys)
+keys.example.json       example keys.json (herdr-app format)
 .github/workflows/test.yml  CI: build + unit tests + --check smoke,
                         both default and --no-default-features
 .github/workflows/snapshot.yml  CI: --snapshot text frame +
@@ -72,6 +78,7 @@ cargo run -p herdr-rtui -- --mod mods/example-imports/mod.js
 cargo run -p herdr-rtui -- --mod mods/example-async/mod.js
 cargo run -p herdr-rtui -- --mod mods/example-compat/mod.js
 cargo run -p convert-mod -- mods/example-convert/input.js -o /tmp/converted.js
+cargo run -p herdr-rtui -- --mod mods/legacy-hotkeys/mod.js  # ctrl+b prefix keys
 cargo test
 ```
 
@@ -372,6 +379,88 @@ Honest limits: this is verified against the schema and a mock
 socket, not a live core. Terminal *output* still arrives via
 `terminal.read` polling (events carry facts, not screen
 bytes); attach streaming remains the next step there.
+
+### Config: herdr-app-like (`settings.json`, `keys.json`, themes)
+
+rtui reads the same config files as herdr-app (verified against
+herdrdev/herdr-app master, 2026-12-11: `src/settings.rs`,
+`src/mods.rs::app_dir`, `defaults/keys.json`,
+`defaults/AGENTS.md`):
+
+- App home: `$HERDR_APP_HOME`, else `$XDG_CONFIG_HOME/herdr-app`,
+  else `~/.config/herdr-app`, holding `settings.json` (the
+  person: theme, colors, fonts, sounds, zoom, ...), `keys.json`
+  (scoped chord -> command), `themes/<name>.json`,
+  `layouts/<name>.json`, and `mods/<name>/main.js` + `mod.json`
+  (`place`, `size`, `focusable`, `palette`, `link_handlers`).
+- rtui home: `$HERDR_RTUI_HOME`, else
+  `$XDG_CONFIG_HOME/herdr-rtui`, else `~/.config/herdr-rtui`,
+  same file names/format. Precedence per key:
+  **CLI flag > rtui home > herdr-app home > defaults**
+  (`--config <file>` layers one more settings file on top;
+  `--app-home`, `--theme`, `--session`, `--socket`, `--no-config`
+  also exist). Missing/malformed files are reported and that
+  layer falls back — never a crash. `--check` prints the full
+  report: applied keys, recognized herdr-app keys with no cell
+  equivalent (fonts, sounds, zoom, ...), unknown keys ignored,
+  keybindings accepted/ignored, and mods discovered.
+
+Applied today: `theme` (presets `graphite`/`ink`/`moss`/`paper`
+with herdr-app's palettes, `{light, dark}` pairs with
+`appearance`, or `themes/<name>.json`), `colors` token overrides
+(accent/background/foreground/chrome/selection/border/dim), a
+named `layout`'s root theme/colors, default `mod` (name or
+path; else the first docked mod discovered in either home),
+`session`/`socket` for hc, `sidebar_width`, `prefix`, and
+`hotkeys` enable/disable/remap (below). `keys.json` bindings
+whose command has an rtui equivalent dispatch live
+(`agent.next/prev/select`, `tab.next/prev/select`,
+`pane.go:down/up/left/right`, `layout.toggle`, `app.help`,
+`window.close`); the rest are listed as ignored in `--check`,
+not silently dropped. See `config.example.json` /
+`keys.example.json`.
+
+Not applied (recognized, reported): fonts/font sizes, sounds,
+zoom, terminal metrics/opacity/scroll speed, clipboard,
+telemetry, updates, worktrees, layout structure itself (rtui
+has one sidebar + mod panel surface, not herdr-app's layout
+tree), programs.json. Legacy herdr's `~/.config/herdr/config.toml`
+is **not** parsed — its hotkeys ship as a mod instead.
+
+### Mod hotkeys + legacy herdr hotkeys
+
+Mods register hotkeys two ways (host dispatch, config can
+disable/remap, `keys.json` wins conflicts):
+
+```js
+export const hotkeys = { "prefix+q": "quit", "ctrl-r": "refresh" };
+// or, during load:
+import { hotkey } from "herdr";
+hotkey("prefix+n", "select_next");
+```
+
+Key specs accept herdr-app chords (`ctrl-shift-p`, `alt-j`),
+legacy prefix sequences (`prefix+q`, `prefix+shift+n`), and
+plain keys. Actions: `quit`, `refresh`, `select_next`,
+`select_prev`, `select_index:<n>`, `focus`, `unfocus`,
+`toggle_sidebar`, `help`, `reload_config`. While the PTY pane
+is focused, plain typing is never stolen — only the prefix key
+and ctrl/alt/cmd chords are intercepted. Config:
+`"prefix": "ctrl+b"`, `"hotkeys": false`, or
+`"hotkeys": {"remap": {"prefix+q": "refresh"},
+"disable": ["prefix+b"]}` in settings.json.
+
+`mods/legacy-hotkeys/` ships the legacy herdr (TUI) defaults
+as a mod — prefix `ctrl+b` (verified against herdrdev/herdr
+master `src/config/model.rs`): `prefix+q` quit (detach),
+`prefix+n/p` next/previous, `prefix+1..9` select,
+`prefix+h/j/k/l` unfocus/next/prev/focus, `prefix+tab` cycle,
+`prefix+b` toggle sidebar, `prefix+?` help,
+`prefix+shift+r` reload config. Legacy bindings with no rtui
+equivalent yet (splits `prefix+v`/`prefix+minus`, close, zoom,
+new tab, pickers, resize, settings) are listed in the mod's
+panel, not registered.
+
 
 ## herdr-core surface: verified vs unverified
 
