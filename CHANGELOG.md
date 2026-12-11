@@ -10,9 +10,7 @@
   (start `hc` / set `HC_SOCKET`). `--check` lists every socket
   candidate tried (`not found` vs `exists but failed`) plus
   step-by-step next commands. A stale socket at an early path no
-  longer hides a live core at a later path. rtui still never
-  auto-starts hc (no documented safe server-start command;
-  `hc run` creates a terminal, so it stays an explicit step).
+  longer hides a live core at a later path.
 - Pane switching: `Tab`/`Shift-Tab` cycles sidebar → mod →
   terminal (PTY) pane, `Enter` jumps to the terminal, `Esc`
   goes back, and mouse click focuses the clicked pane (sidebar
@@ -22,6 +20,27 @@
   fire twice on terminals that report them.
 
 ### Added
+
+- Auto-launch hc (issue #33): on TUI startup, if no hc socket
+  answers, rtui runs `hc run --bg --name shell $SHELL` once
+  (`sh` fallback), retries the socket ~5 s, and connects to the
+  real terminal instead of showing demo. Config
+  `auto_launch_hc` (default `true`, rtui extension) +
+  `--auto-launch` / `--no-auto-launch`; hc binary from
+  `hc_path` / `--hc-path`, else `$HC_BIN`, else `hc` on PATH.
+  `--demo` / `--check` / `--snapshot` never launch (`--check`
+  reports auto-launch + binary found/not-found); refresh and
+  reconnect never re-launch. Missing/failing hc falls back to
+  labelled demo with the reason in the status bar.
+
+- Report-issue function (issue #38): `herdr-rtui
+  --report-issue` prints markdown diagnostics (version, OS/arch,
+  hc connected or demo reason, socket candidates tried, config
+  summary, mod, terminal/machine counts; home paths shortened
+  to `~`, no terminal contents/env/secrets) plus a prefilled
+  GitHub issue URL, exit 0, pipe-safe, never launches hc.
+  In-app guide mod `mods/report-issue/` (24th mod, gallery card
+  + snapshot preview) shows version/status and the steps.
 
 - npm package for easy install: `npm install -g herdr-rtui` or
   `npx herdr-rtui --demo`. The package in `npm/` downloads the
