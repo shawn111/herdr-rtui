@@ -13,7 +13,10 @@ Watch it run: [herdr-rtui --demo on asciinema](https://asciinema.org/a/CNOACekh3
 (recorded 2026-12-11; claim/preserve via the asciinema account link
 if it is still unlinked, otherwise it may expire)
 
-Status: **MVP scaffold.** It builds, tests pass, `--check` works.
+Status: **MVP scaffold, plus herdr bindings and click dispatch.**
+It builds, tests pass, `--check` / `--snapshot` work. Mods can
+read the current snapshot via the `herdr` global, and mod buttons
+are mouse-clickable.
 It has **not** been tested against a real `hc` (none on the build
 machine); the hc adapter was tested against a mock Unix socket
 speaking the documented protocol. Sidebar data is demo data unless
@@ -41,7 +44,7 @@ Needs a Rust toolchain; the default build also needs a C compiler
 (gcc/clang) because rquickjs compiles QuickJS.
 
 ```sh
-cargo run -p herdr-rtui              # TUI: q/Esc quit, r refresh
+cargo run -p herdr-rtui              # TUI: q/Esc quit, r refresh, click buttons
 cargo run -p herdr-rtui -- --check   # no TTY: probe hc, load mod, print tree
 cargo run -p herdr-rtui -- --snapshot --demo  # one frame as plain text
 cargo run -p herdr-rtui -- --demo    # force demo sidebar data
@@ -77,19 +80,30 @@ Default export a tree; builder globals mirror gpui-shell names so a
 future adapter can run one mod in both herdr-app and herdr-rtui:
 
 ```js
-const agents = [["t1", "working"], ["t2", "blocked"]];
+const rows = herdr.terminals().map(t => [t.label, t.detail]);
 export default v_flex([
-  text("hello"),
-  table([["terminal", "status"], ...agents]),
+  text(herdr.live() ? "live" : "demo: " + herdr.source()),
+  table([["terminal", "detail"], ...rows]),
   button("Refresh", "refresh"),
 ], { gap: 1 });
 ```
 
+The `herdr` global carries the host's current herdr-core snapshot,
+refreshed on load, hot reload, and refresh (key `r` or clicking a
+`refresh` button): `herdr.terminals()` / `herdr.machines()` return
+`[{label, detail}, ...]`, `herdr.source()` is a string, and
+`herdr.live()` says whether the data is live or clearly-labelled
+demo. Write mods defensively (`typeof herdr !== "undefined"`) so
+they still load where the binding is absent. Buttons record
+hitboxes while rendering; clicking one dispatches its `on_click`
+action — the host handles `refresh` and `quit`, keyboard `r`/`q`
+keep working.
+
 Nodes: `v_flex`, `h_flex`, `div`, `text`, `paragraph`, `button`,
 `list`, `table`. `gap`/`padding` are cells, not pixels. Unknown node
 types render as a visible placeholder instead of crashing.
-Not yet: `import { agents } from "herdr"`, async mods, click
-dispatch (`on_click` is recorded only), PTY panes.
+Not yet: `import { agents } from "herdr"` import syntax (builders
+and `herdr` are globals for now), async mods, PTY panes.
 
 ## herdr-core surface: verified vs unverified
 
@@ -145,9 +159,9 @@ it only connects to an existing socket, with an 800 ms read timeout.
 2. **PTY pane** — `terminal.attach` framed stream in a pane
    (portable-pty/vt100-style cell buffer), so a terminal is usable,
    not just listed.
-3. **`herdr` bindings for mods** — `agents()`/`terminals()` backed
-   by `terminal.list` + `events.subscribe`; module imports instead
-   of builder globals.
+3. **Live mod updates** — `events.subscribe` so `herdr` data
+   updates without a manual refresh; module imports instead of
+   builder globals.
 4. **gpui-shell compat adapter** — shared JS `ui.js` + Proxy for
    unknown style methods, pixel→cell normalisation, so one mod runs
    in herdr-app and herdr-rtui across upgrades.
