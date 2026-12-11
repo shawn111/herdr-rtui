@@ -1,0 +1,90 @@
+name: release
+
+# Build release binaries and publish a GitHub Release.
+# Trigger: push a version tag (v0.1.0) or run manually with a tag input.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install musl tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build (glibc)
+        run: cargo build --release --workspace --target x86_64-unknown-linux-gnu
+
+      - name: Build (musl static)
+        run: cargo build --release --workspace --target x86_64-unknown-linux-musl
+
+      - name: Package
+        id: package
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl; do
+            name="herdr-rtui-${TAG}-${target}"
+            mkdir -p "dist/${name}"
+            cp "target/${target}/release/herdr-rtui" "dist/${name}/"
+            cp README.md "dist/${name}/"
+            cp -r mods "dist/${name}/"
+            tar -czf "dist/${name}.tar.gz" -C dist "${name}"
+            rm -rf "dist/${name}"
+          done
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Smoke test glibc binary
+        run: |
+          tar -xzf dist/herdr-rtui-*-x86_64-unknown-linux-gnu.tar.gz -C /tmp
+          /tmp/herdr-rtui-*/herdr-rtui --version
+          /tmp/herdr-rtui-*/herdr-rtui --check --demo
+
+      - name: Smoke test musl binary
+        run: |
+          tar -xzf dist/herdr-rtui-*-x86_64-unknown-linux-musl.tar.gz -C /tmp
+          file /tmp/herdr-rtui-*-musl/herdr-rtui || true
+          /tmp/herdr-rtui-*-musl/herdr-rtui --version
+          /tmp/herdr-rtui-*-musl/herdr-rtui --check --demo
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: herdr-rtui ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
