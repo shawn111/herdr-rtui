@@ -1,24 +1,31 @@
 // Example ratatui-shell mod — real JS, evaluated by QuickJS.
 // Builder globals mirror gpui-shell names: v_flex, h_flex, div,
-// text, paragraph, button, list, table. Edit + save while
-// herdr-rtui runs: it hot-reloads. (A plain JSON tree as the
-// default export also works, incl. --no-default-features builds.)
-const agents = [
-  ["t1", "working", "build herdr-rtui"],
-  ["t2", "blocked", "needs a human"],
-  ["t3", "idle", "-"],
-];
+// text, paragraph, button, list, table. The `herdr` global carries
+// the current herdr-core snapshot: herdr.terminals() /
+// herdr.machines() -> [{label, detail}], herdr.source(),
+// herdr.live(). Buttons are clickable ("refresh" / "quit" actions);
+// keyboard r/q also work. Edit + save while herdr-rtui runs: it
+// hot-reloads. (A plain JSON tree as the default export also works,
+// incl. --no-default-features builds, where `herdr` is absent.)
+const hasHerdr = typeof herdr !== "undefined" && herdr.terminals;
+const terminals = hasHerdr
+  ? herdr.terminals()
+  : [
+      { label: "t1", detail: "working (fallback)" },
+      { label: "t2", detail: "blocked (fallback)" },
+    ];
+const rows = terminals.map((t) => [t.label, t.detail]);
+const source = hasHerdr ? herdr.source() : "no herdr binding (fallback data)";
 
 export default v_flex([
   text("herdr-rtui — character cells, no GPU"),
   paragraph(
-    "This panel is mods/example/mod.js rendered by ratatui-shell. " +
-    "The sidebar comes from herdr-core (hc) when its socket is found, " +
-    "otherwise it is clearly labelled demo data."
+    "Table below is herdr.terminals() — live hc data if found, " +
+    "otherwise labelled demo. Source: " + source, { weight: 1 }
   ),
   div(
-    [table([["terminal", "status", "task"], ...agents])],
-    { title: " agents (example mod data) ", padding: 1 }
+    [table([["terminal", "detail"], ...rows])],
+    { title: " terminals (herdr.terminals()) ", padding: 1, weight: 4 }
   ),
   h_flex(
     [button("Refresh (r)", "refresh"), button("Quit (q)", "quit")],
@@ -27,9 +34,9 @@ export default v_flex([
   list(
     [
       "PTY pane for a live terminal attach",
-      "import { agents } from \"herdr\" bindings",
+      "async mods",
       "gpui-shell compat adapter: one mod, both clients",
     ],
-    { title: " next " }
+    { title: " next ", weight: 2 }
   ),
 ], { gap: 1 });
