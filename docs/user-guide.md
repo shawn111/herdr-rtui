@@ -88,7 +88,10 @@ Two ways in:
 1. **Prebuilt archive** (next release; not in v0.1.0):
    `herdr-rtui-<tag>-aarch64-linux-android.tar.gz`, cross-built in
    CI with the Android NDK (bionic libc, API 24+ — Termux's
-   minimum). Extract it in Termux and run `./herdr-rtui --demo`.
+   minimum); it is the no-QuickJS (JSON-mod) build because
+   rquickjs-sys has no pre-generated Android bindings. Extract
+   it in Termux and run `./herdr-rtui --demo`. For full JS mods
+   use the native build below.
    It is build-verified in CI but cannot be smoke-run on the CI
    runner, so if it does not run on your device, use option 2 and
    please report it.
