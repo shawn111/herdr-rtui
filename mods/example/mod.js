@@ -9,7 +9,7 @@
 // --no-default-features builds, where imports are unavailable.)
 // Buttons are clickable ("refresh" / "quit" actions); keyboard
 // r/q also work. j/k (or arrows) select a terminal in the
-// sidebar, Enter focuses its pty_pane, typing + Enter sends a
+// sidebar, Tab/Enter focuses its pty_pane, typing + Enter sends a
 // line, Esc unfocuses. Edit + save while herdr-rtui runs: it
 // hot-reloads.
 import { terminals, source } from "herdr";
@@ -30,7 +30,7 @@ const rows = terminals().map((t) => [t.label, t.detail]);
 export default v_flex([
   text("herdr-rtui — character cells, no GPU"),
   paragraph(
-    "j/k select, Enter focus pane, Esc unfocus. Source: " + source(),
+    "Tab switch pane, j/k select, Enter terminal, Esc back. Source: " + source(),
     { weight: 1 }
   ),
   div(
