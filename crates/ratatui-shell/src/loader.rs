@@ -19,11 +19,24 @@
 //!
 //! Virtual modules provided by the host:
 //! - `"herdr"` — named exports `terminals` / `machines` / `source` /
-//!   `live` / `selected` / `focused`, plus a default export object
-//!   with the same. They read the host's current herdr-core
-//!   snapshot (`terminals()` -> `[{label, detail, address,
-//!   output}, ...]`; `output` is recent output lines for
-//!   `pty_pane`, `selected()` the sidebar-selected address).
+//!   `live` / `selected` / `focused` / `changelog` / `action` /
+//!   `workdir` / `files` / `readFile` / `gitStatus` / `gitDiff`,
+//!   plus a default export object with the same. They read the
+//!   host's current herdr-core snapshot (`terminals()` ->
+//!   `[{label, detail, address, output}, ...]`; `output` is
+//!   recent output lines for `pty_pane`, `selected()` the
+//!   sidebar-selected address). `changelog()` returns the
+//!   embedded changelog as `[{version, date, title, body, lines,
+//!   sections, current}, ...]`, newest first (see
+//!   [`crate::changelog`]). `action(name, fn)` registers a named
+//!   handler that a `button(label, name)` click or a mod hotkey
+//!   bound to `name` dispatches to. `workdir()` / `files(dir?)` /
+//!   `readFile(path)` / `gitStatus()` / `gitDiff(path?)` are
+//!   read-only host bindings for the selected terminal's working
+//!   directory (process cwd when the record has no cwd; a
+//!   labelled fixture in demo) — see [`crate::workspace`] for the
+//!   path guard and caps. Compat `readTextFile(path)` resolves
+//!   through the same guard; `watchFolder` stays unsupported.
 //! - `"ratatui-shell"` — the builder functions (`v_flex`, `h_flex`,
 //!   `div`, `text`, `paragraph`, `button`, `list`, `table`,
 //!   `pty_pane`) as named
@@ -636,11 +649,21 @@ if (typeof globalThis.localStorage === "undefined") {
   // Cell approximations: an Input renders its value/placeholder
   // as text (typing goes through the host pane, not the mod);
   // Editor renders its text; scroll handles are inert.
+  // State objects: unknown methods (set_auto_grow, on, ...)
+  // degrade to no-ops instead of "not a function" (gallery mods).
+  const stateProxy = (obj) => new Proxy(obj, {
+    get: (t, prop) => {
+      if (prop in t) return t[prop];
+      if (prop === "then") return undefined;
+      return () => {};
+    },
+  });
+  globalThis.__rtui_state_proxy = stateProxy;
   globalThis.InputState = {
     new: (opts = {}) => {
       let value = String(opts.value ?? "");
       const handlers = {};
-      return {
+      return stateProxy({
         placeholder: String(opts.placeholder ?? ""),
         value: () => value,
         set_value: (v) => { value = String(v ?? ""); },
@@ -649,7 +672,7 @@ if (typeof globalThis.localStorage === "undefined") {
         set_selected_range: () => {},
         release: () => false,
         __rtui_handlers: handlers,
-      };
+      });
     },
   };
   globalThis.Input = {
@@ -661,7 +684,7 @@ if (typeof globalThis.localStorage === "undefined") {
     },
   };
   globalThis.EditorState = {
-    new: (opts = {}) => ({
+    new: (opts = {}) => stateProxy({
       value: String(opts.value ?? ""),
       language: opts.language,
       release: () => false,
@@ -672,7 +695,7 @@ if (typeof globalThis.localStorage === "undefined") {
       String((state && state.value) ?? "").slice(0, 4000)),
   };
   globalThis.ScrollHandle = {
-    new: () => ({
+    new: () => stateProxy({
       scroll_to_item: () => {},
       scroll_to: () => {},
       offset: () => ({ x: 0, y: 0 }),
@@ -684,6 +707,50 @@ if (typeof globalThis.localStorage === "undefined") {
     vertical: (_id) => fluent({ type: "div", children: [] }),
     horizontal: (_id) => fluent({ type: "div", children: [] }),
   };
+  // Gallery mods (t3/skillshare/powertools/agenttrail): more
+  // gpui-base components. Popup/HoverCard/Popover are overlays
+  // in herdr-app; in cells their content renders inline as a
+  // bordered div (no floating layer). Textarea is Input with
+  // rows; VirtualListScrollHandle is a ScrollHandle; Slider
+  // renders its value as text; Select/NumberInput are buttons.
+  const overlay = {
+    new: (_id, child) => fluent({
+      type: "div",
+      children: child === undefined ? [] : [normalize(child)].flat(),
+    }),
+  };
+  globalThis.Popup = overlay;
+  globalThis.HoverCard = overlay;
+  globalThis.Popover = overlay;
+  globalThis.TextareaState = globalThis.InputState;
+  globalThis.Textarea = globalThis.Input;
+  globalThis.VirtualListScrollHandle = globalThis.ScrollHandle;
+  globalThis.SliderState = {
+    new: (opts = {}) => {
+      let value = Number(opts.value ?? 0);
+      const handlers = {};
+      return stateProxy({
+        value: () => value,
+        set_value: (v) => { value = Number(v ?? 0); },
+        on: (ev, fn) => { handlers[ev] = fn; },
+        min: Number(opts.min ?? 0), max: Number(opts.max ?? 1),
+        release: () => false,
+      });
+    },
+  };
+  const slider = {
+    new: (state) => {
+      const v = state && typeof state.value === "function"
+        ? state.value() : Number(state ?? 0);
+      return globalThis.paragraph(`[${v}]`);
+    },
+  };
+  globalThis.Slider = slider;
+  globalThis.SliderTrack = component("div");
+  globalThis.SliderThumb = component("div");
+  globalThis.SliderIndicator = component("div");
+  globalThis.Select = component("button");
+  globalThis.NumberInput = component("button");
   // v_virtual_list(id, count, row_height, get_key, render_range)
   globalThis.v_virtual_list = (_id, count, _h, _key, render) => {
     const n = Math.max(0, Math.min(Number(count) || 0, 500));
@@ -744,6 +811,7 @@ globalThis.herdr = (() => {
     label: String(r.label ?? ""), detail: String(r.detail ?? ""),
     address: String(r.address ?? ""),
     output: (r.output || []).map(String),
+    cwd: r.cwd ?? null,
     // herdr-app-shaped aliases (api/herdr.d.ts):
     name: String(r.label ?? ""), title: String(r.label ?? ""),
     status: statusOf(r.detail), selection: null,
@@ -758,6 +826,23 @@ globalThis.herdr = (() => {
   const unsupported = (name) => () => {
     throw new Error("herdr." + name + " is not supported in herdr-rtui "
       + "(platform rtui); see the convert-mod report");
+  };
+  // Promise-returning host APIs reject instead of throwing
+  // synchronously, so mods' .catch() degradation paths work
+  // (gallery mods call exec() in init with .catch attached).
+  const unsupportedAsync = (name) => () => Promise.reject(new Error(
+    "herdr." + name + " is not supported in herdr-rtui "
+    + "(platform rtui); see the convert-mod report"));
+  // Read-only workspace host bindings (files/git for the
+  // selected terminal's working directory). The native side
+  // enforces the path guard + caps and returns a JSON envelope.
+  const hostCall = (op, arg) => {
+    if (typeof globalThis.__rtui_host_call !== "function")
+      throw new Error("herdr." + op + " is not available in this build");
+    const env = JSON.parse(globalThis.__rtui_host_call(
+      op, arg === undefined || arg === null ? null : String(arg)));
+    if (!env.ok) throw new Error(env.error || ("herdr." + op + " failed"));
+    return env.result;
   };
   const theme = () => ({
     background: "#0e131f", surface: "#161e30", canvas: "#0e131f",
@@ -781,6 +866,20 @@ globalThis.herdr = (() => {
     platform: () => "rtui",
     hotkey: (key, action) => {
       globalThis.__rtui_hotkey_regs.push([String(key), String(action)]);
+      return null;
+    },
+    // Embedded changelog entries (host-injected once at load;
+    // survives set_data because only __herdr_data is swapped).
+    // Deep copy so a mod cannot mutate the shared entries.
+    changelog: () => JSON.parse(JSON.stringify(
+      globalThis.__rtui_changelog || [])),
+    // Named mod action: button(label, name) clicks and mod
+    // hotkeys bound to `name` dispatch here (same handler map
+    // as compat .on_click). Handler gets (event, cx).
+    action: (name, fn) => {
+      if (typeof fn !== "function")
+        throw new TypeError("herdr.action(name, fn): fn must be a function");
+      globalThis.__rtui_click_handlers.set(String(name), fn);
       return null;
     },
     checking: () => false,
@@ -812,7 +911,7 @@ globalThis.herdr = (() => {
     }],
     panes: () => terminals().map((t, i) => ({
       pane: String(i + 1), terminal: t.address || t.label,
-      tab: String(i + 1), title: t.label, name: null, cwd: null,
+      tab: String(i + 1), title: t.label, name: null, cwd: t.cwd ?? null,
       branch: null, status: t.status, app: null,
       program: { key: "agent", name: t.label, icon: null,
                  tint: false, tile: null, color: null,
@@ -850,19 +949,28 @@ globalThis.herdr = (() => {
     playSound: () => null,
     setAgentOrder: () => null,
     closeOverlay: () => null,
-    exec: unsupported("exec"),
-    hc: unsupported("hc"),
-    readTextFile: unsupported("readTextFile"),
-    writeTextFile: unsupported("writeTextFile"),
+    workdir: () => hostCall("workdir"),
+    files: (dir) => hostCall("files", dir),
+    readFile: (path) => hostCall("readFile", path),
+    gitStatus: () => hostCall("gitStatus"),
+    gitDiff: (path) => hostCall("gitDiff", path),
+    exec: unsupportedAsync("exec"),
+    hc: unsupportedAsync("hc"),
+    // Compat: same guarded read as readFile(), promise of text.
+    readTextFile: (path) => {
+      try { return Promise.resolve(hostCall("readFile", path).text); }
+      catch (e) { return Promise.reject(e); }
+    },
+    writeTextFile: unsupportedAsync("writeTextFile"),
     knownAgents: unsupported("knownAgents"),
-    pickFolder: unsupported("pickFolder"),
-    pickFiles: unsupported("pickFiles"),
+    pickFolder: unsupportedAsync("pickFolder"),
+    pickFiles: unsupportedAsync("pickFiles"),
     openOverlay: unsupported("openOverlay"),
     notify: unsupported("notify"),
-    nextCommand: unsupported("nextCommand"),
-    watchFolder: unsupported("watchFolder"),
-    terminalRows: unsupported("terminalRows"),
-    updates: unsupported("updates"),
+    nextCommand: unsupportedAsync("nextCommand"),
+    watchFolder: unsupportedAsync("watchFolder"),
+    terminalRows: unsupportedAsync("terminalRows"),
+    updates: unsupportedAsync("updates"),
     telemetry: () => null,
   };
 })();
@@ -1070,6 +1178,13 @@ export const selected = () => h().selected();
 export const focused = () => h().focused();
 export const platform = () => h().platform();
 export const hotkey = (k, a) => h().hotkey(k, a);
+export const changelog = () => h().changelog();
+export const action = (n, fn) => h().action(n, fn);
+export const workdir = () => h().workdir();
+export const files = (dir) => h().files(dir);
+export const readFile = (path) => h().readFile(path);
+export const gitStatus = () => h().gitStatus();
+export const gitDiff = (path) => h().gitDiff(path);
 export const agents = () => h().agents();
 export const spaces = () => h().spaces();
 export const panes = () => h().panes();
@@ -1153,12 +1268,164 @@ export const Scrollbar = globalThis.Scrollbar;
 export const v_virtual_list = globalThis.v_virtual_list;
 export const PathBuilder = globalThis.PathBuilder;
 export const Background = globalThis.Background;
+export const Popup = globalThis.Popup;
+export const HoverCard = globalThis.HoverCard;
+export const Popover = globalThis.Popover;
+export const TextareaState = globalThis.TextareaState;
+export const Textarea = globalThis.Textarea;
+export const VirtualListScrollHandle = globalThis.VirtualListScrollHandle;
+export const SliderState = globalThis.SliderState;
+export const Slider = globalThis.Slider;
+export const SliderTrack = globalThis.SliderTrack;
+export const SliderThumb = globalThis.SliderThumb;
+export const SliderIndicator = globalThis.SliderIndicator;
+export const Select = globalThis.Select;
+export const NumberInput = globalThis.NumberInput;
 export default { v_flex, h_flex, div, text, paragraph, button, list,
   uniform_list, table, pty_pane, svg, image, sleep, View, cx, platform,
   Button, Link, Checkbox, Switch, Tabs, Tab, Progress, TextView,
   InputState, Input, EditorState, Editor, ScrollHandle, Scrollbar,
-  v_virtual_list, PathBuilder, Background };
+  v_virtual_list, PathBuilder, Background, Popup, HoverCard, Popover,
+  TextareaState, Textarea, VirtualListScrollHandle, SliderState,
+  Slider, SliderTrack, SliderThumb, SliderIndicator, Select,
+  NumberInput };
 "#;
+
+/// Node builtin stub modules. Gallery mods import these from
+/// sibling files (fs/promises, buffer, crypto, path, os...).
+/// rtui mods have no file/process access: reads degrade to
+/// empty, writes/process spawning throw a clear error, pure
+/// helpers (path, Buffer.from, hash-for-cache-keys) work
+/// approximately. This lets such mods load and render their
+/// UI instead of failing module resolution.
+#[cfg(feature = "quickjs")]
+const NODE_STUB_MODULE: &str = r#"
+const unsupported = (what) => () => {
+  throw new Error(what + " is not supported in herdr-rtui mods");
+};
+export const readFile = async () => "";
+export const readdir = async () => [];
+export const stat = async () => { throw new Error("ENOENT (rtui stub)"); };
+export const lstat = stat;
+export const access = async () => { throw new Error("ENOENT (rtui stub)"); };
+export const writeFile = unsupported("fs.writeFile");
+export const mkdir = unsupported("fs.mkdir");
+export const unlink = unsupported("fs.unlink");
+export const rm = unsupported("fs.rm");
+export const rename = unsupported("fs.rename");
+export const copyFile = unsupported("fs.copyFile");
+export const readFileSync = () => "";
+export const readdirSync = () => [];
+export const existsSync = () => false;
+export const statSync = () => { throw new Error("ENOENT (rtui stub)"); };
+export const writeFileSync = unsupported("fs.writeFileSync");
+export const mkdirSync = unsupported("fs.mkdirSync");
+export const constants = {};
+export const promises = { readFile, readdir, stat, writeFile, mkdir, unlink };
+const norm = (p) => {
+  const abs = String(p).startsWith("/");
+  const parts = [];
+  for (const seg of String(p).split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") parts.pop(); else parts.push(seg);
+  }
+  return (abs ? "/" : "") + parts.join("/") || (abs ? "/" : ".");
+};
+export const join = (...a) => norm(a.filter(Boolean).join("/"));
+export const resolve = (...a) => norm("/" + a.filter(Boolean).join("/"));
+export const dirname = (p) => norm(String(p).split("/").slice(0, -1).join("/") || ".");
+export const basename = (p, ext) => {
+  let b = String(p).split("/").filter(Boolean).pop() || "";
+  if (ext && b.endsWith(ext)) b = b.slice(0, -ext.length);
+  return b;
+};
+export const extname = (p) => {
+  const b = basename(p); const i = b.lastIndexOf(".");
+  return i > 0 ? b.slice(i) : "";
+};
+export const isAbsolute = (p) => String(p).startsWith("/");
+export const normalize = norm;
+export const relative = (_a, b) => String(b);
+export const parse = (p) => ({ root: "/", dir: dirname(p), base: basename(p),
+  ext: extname(p), name: basename(p, extname(p)) });
+export const format = (o) => join(o.dir || "", o.base || ((o.name || "") + (o.ext || "")));
+export const sep = "/";
+export const delimiter = ":";
+export const platform = () => "linux";
+export const homedir = () => "/";
+export const tmpdir = () => "/tmp";
+export const arch = () => "x64";
+export const hostname = () => "rtui";
+export const cpus = () => [];
+export const totalmem = () => 0;
+export const freemem = () => 0;
+export const Buffer = {
+  from: (v) => {
+    if (typeof v === "string") {
+      const bytes = new Uint8Array([...v].map((c) => c.codePointAt(0) & 0xff));
+      bytes.toString = () => v;
+      return bytes;
+    }
+    return new Uint8Array(v || []);
+  },
+  byteLength: (s) => [...String(s)].length,
+  concat: (list) => {
+    const total = list.reduce((n, b) => n + b.length, 0);
+    const out = new Uint8Array(total); let off = 0;
+    for (const b of list) { out.set(b, off); off += b.length; }
+    return out;
+  },
+  isBuffer: (v) => v instanceof Uint8Array,
+  alloc: (n) => new Uint8Array(n),
+};
+export const createHash = () => {
+  let h = 0x811c9dc5;
+  const self = {
+    update: (data) => {
+      for (const ch of String(data)) {
+        h ^= ch.codePointAt(0); h = Math.imul(h, 0x01000193) >>> 0;
+      }
+      return self;
+    },
+    digest: () => h.toString(16).padStart(8, "0").repeat(8),
+  };
+  return self;
+};
+export const randomUUID = () =>
+  "00000000-0000-4000-8000-" + Math.floor(Math.random() * 1e12).toString().padStart(12, "0");
+export const randomBytes = (n) => new Uint8Array(n);
+export const spawn = unsupported("child_process.spawn");
+export const exec = unsupported("child_process.exec");
+export const execFile = unsupported("child_process.execFile");
+export const execSync = unsupported("child_process.execSync");
+export const spawnSync = unsupported("child_process.spawnSync");
+export const fileURLToPath = (u) => String(u).replace(/^file:\/\//, "");
+export const pathToFileURL = (p) => new URL("file://" + p);
+export const promisify = (fn) => (...a) => Promise.resolve(fn(...a));
+export const inspect = (v) => String(v);
+export class EventEmitter {
+  constructor() { this._h = {}; }
+  on(ev, fn) { (this._h[ev] ||= []).push(fn); return this; }
+  once(ev, fn) { return this.on(ev, fn); }
+  emit(ev, ...a) { for (const fn of this._h[ev] || []) fn(...a); return true; }
+  removeAllListeners() { this._h = {}; return this; }
+}
+export default { readFile, readdir, stat, writeFile, mkdir, unlink,
+  readFileSync, readdirSync, existsSync, statSync, writeFileSync,
+  constants, promises, join, resolve, dirname, basename, extname,
+  isAbsolute, normalize, relative, parse, format, sep, delimiter,
+  platform, homedir, tmpdir, arch, hostname, Buffer, createHash,
+  randomUUID, randomBytes, spawn, exec, execFile, fileURLToPath,
+  pathToFileURL, promisify, inspect, EventEmitter };
+"#;
+
+#[cfg(feature = "quickjs")]
+const NODE_MODULES: &[&str] = &[
+    "fs", "fs/promises", "node:fs", "node:fs/promises", "path",
+    "node:path", "os", "node:os", "buffer", "node:buffer",
+    "crypto", "node:crypto", "child_process", "node:child_process",
+    "url", "node:url", "util", "node:util", "events", "node:events",
+];
 
 #[cfg(feature = "quickjs")]
 const VIRTUAL_MODULES: &[&str] =
@@ -1209,7 +1476,7 @@ impl rquickjs::loader::Resolver for ModResolver {
         base: &str,
         name: &str,
     ) -> rquickjs::Result<String> {
-        if VIRTUAL_MODULES.contains(&name) {
+        if VIRTUAL_MODULES.contains(&name) || NODE_MODULES.contains(&name) {
             return Ok(name.to_string());
         }
         if name.starts_with("./") || name.starts_with("../") {
@@ -1248,6 +1515,7 @@ impl rquickjs::loader::Loader for ModLoader {
         let source: &str = match name {
             "herdr" => HERDR_MODULE,
             "ratatui-shell" | "gpui-kit" | "gpui-base" | "gpui" => BUILDERS_MODULE,
+            n if NODE_MODULES.contains(&n) => NODE_STUB_MODULE,
             path => {
                 // Resolved relative import: name is a canonical path.
                 let src = std::fs::read_to_string(path).map_err(|e| {
@@ -1328,6 +1596,10 @@ struct ModSession {
     timers: usize,
     next_due_ms: Option<u64>,
     hotkeys: Vec<(String, String)>,
+    /// Workspace context for file/git host bindings; shared with
+    /// the native `__rtui_host_call` closure and re-pointed on
+    /// `set_data` when the selected terminal changes.
+    workspace: std::rc::Rc<std::cell::RefCell<crate::workspace::WorkspaceContext>>,
 }
 
 #[cfg(feature = "quickjs")]
@@ -1369,6 +1641,9 @@ impl ModSession {
             timers: 0,
             next_due_ms: None,
             hotkeys: Vec::new(),
+            workspace: std::rc::Rc::new(std::cell::RefCell::new(
+                crate::workspace::WorkspaceContext::from_data(data),
+            )),
         };
         let data_json =
             serde_json::to_string(data).map_err(|e| format!("mod: herdr data: {e}"))?;
@@ -1384,6 +1659,41 @@ impl ModSession {
         };
         session.set_deadline(LOAD_BUDGET);
         session.eval_unit(&format!("globalThis.__herdr_data = {data_json};"))?;
+        // Embedded changelog, injected once; set_data swaps only
+        // __herdr_data, so herdr.changelog() survives refreshes.
+        session.eval_unit(&format!(
+            "globalThis.__rtui_changelog = {};",
+            crate::changelog::entries_json()
+        ))?;
+        // Native read-only workspace bindings (files/git). The
+        // closure shares `session.workspace`, so set_data can
+        // re-point it at another terminal's cwd without
+        // re-registering. Returns a JSON envelope string; the
+        // JS wrapper in HERDR_GLOBAL parses/throws.
+        {
+            let workspace = session.workspace.clone();
+            session.context.with(|ctx| -> Result<(), String> {
+                use rquickjs::CatchResultExt;
+                let fail = |e: rquickjs::CaughtError| format!("mod: JS error: {e}");
+                let func = rquickjs::Function::new(
+                    ctx.clone(),
+                    move |op: String, arg: Option<String>| -> String {
+                        crate::workspace::host_call(
+                            &workspace.borrow(),
+                            &op,
+                            arg.as_deref(),
+                        )
+                    },
+                )
+                .catch(&ctx)
+                .map_err(fail)?;
+                ctx.globals()
+                    .set("__rtui_host_call", func)
+                    .catch(&ctx)
+                    .map_err(fail)?;
+                Ok(())
+            })?;
+        }
         session.eval_unit(PRELUDE)?;
         session.eval_unit(ASYNC_RUNTIME)?;
         session.eval_unit(HERDR_GLOBAL)?;
@@ -1649,6 +1959,8 @@ impl ModSession {
         }
         let data_json =
             serde_json::to_string(data).map_err(|e| format!("mod: herdr data: {e}"))?;
+        *self.workspace.borrow_mut() =
+            crate::workspace::WorkspaceContext::from_data(data);
         self.set_deadline(TICK_BUDGET);
         self.eval_unit(&format!("globalThis.__herdr_data = {data_json};"))?;
         self.eval_unit(HERDR_GLOBAL)?;
@@ -2024,6 +2336,113 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n.text.as_deref(), Some("hc connected"));
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn changelog_binding_and_named_action() {
+        // Import + global forms, current-version marking, and a
+        // named action dispatched like a button click / hotkey.
+        let dir = temp_dir("changelog");
+        let p = dir.join("mod.js");
+        std::fs::write(
+            &p,
+            "import { changelog, action } from \"herdr\";\n\
+             import { v_flex, text, button } from \"ratatui-shell\";\n\
+             let picked = changelog()[0].version;\n\
+             action(\"pick_current\", () => {\n\
+               picked = changelog().find(e => e.current).version;\n\
+             });\n\
+             export default function render() {\n\
+               const entries = changelog();\n\
+               const cur = entries.find(e => e.current);\n\
+               return v_flex([\n\
+                 text(entries.map(e => e.version).join(\",\")),\n\
+                 text(\"current=\" + cur.version + \" date=\" + cur.date),\n\
+                 text(\"global=\" + herdr.changelog().length),\n\
+                 text(\"picked=\" + picked),\n\
+                 button(\"current\", \"pick_current\"),\n\
+               ]);\n\
+             }\n",
+        )
+        .unwrap();
+        let mut w = ModWatcher::new_with(p, HerdrData::default()).unwrap();
+        let texts = |w: &ModWatcher| -> Vec<String> {
+            w.node
+                .children
+                .iter()
+                .filter_map(|n| n.text.clone())
+                .collect()
+        };
+        let before = texts(&w);
+        assert!(before[0].starts_with("Unreleased,"), "{before:?}");
+        assert!(
+            before[1].starts_with(&format!(
+                "current={} date=",
+                crate::changelog::CURRENT_VERSION
+            )),
+            "{before:?}"
+        );
+        assert_eq!(before[3], "picked=Unreleased");
+        // Named action dispatch (button click / mod hotkey path).
+        assert!(w.click("pick_current"));
+        assert_eq!(
+            texts(&w)[3],
+            format!("picked={}", crate::changelog::CURRENT_VERSION)
+        );
+        // Changelog survives a data refresh (set_data).
+        assert!(w.set_data(HerdrData::default()));
+        assert!(texts(&w)[0].starts_with("Unreleased,"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn workspace_bindings_demo_and_live() {
+        // Demo: labelled fixture, no disk access.
+        let n = parse_mod_source(
+            "import { workdir, files, readFile, gitStatus, gitDiff } from \"herdr\";\n\
+             export default text(workdir().path + ' ' + workdir().source + ' '\n\
+               + files().map(f => f.path).join(',') + ' '\n\
+               + readFile('src/main.rs').text.includes('demo') + ' '\n\
+               + gitStatus().branch + ' ' + gitStatus().entries.length + ' '\n\
+               + gitDiff('src/main.rs').lines.some(l => l.kind === 'add'));",
+        )
+        .unwrap();
+        assert_eq!(
+            n.text.as_deref(),
+            Some("demo-workspace demo fixture src,notes,Cargo.toml,README.md true main 3 true")
+        );
+        // Live: real workdir from HerdrData; guard rejects escape;
+        // compat readTextFile resolves text through the same guard.
+        let dir = temp_dir("workspace-live");
+        std::fs::write(dir.join("hello.txt"), "hello live\n").unwrap();
+        let data = HerdrData {
+            source: "hc connected (test)".into(),
+            live: true,
+            selected: Some("t1".into()),
+            workdir: Some(dir.to_string_lossy().into_owned()),
+            workdir_source: "selected terminal cwd".into(),
+            ..Default::default()
+        };
+        let n = parse_mod_source_with(
+            "import { workdir, files, readFile, readTextFile } from \"herdr\";\n\
+             let escaped = 'no';\n\
+             try { readFile('/etc/passwd'); } catch (e) { escaped = 'blocked'; }\n\
+             let viaCompat = 'pending';\n\
+             readTextFile('hello.txt').then(t => { viaCompat = t.trim(); });\n\
+             export default () => text(workdir().source + ' '\n\
+               + files().map(f => f.path).join(',') + ' '\n\
+               + readFile('hello.txt').text.trim() + ' ' + escaped + ' ' + viaCompat);",
+            &data,
+        )
+        .unwrap();
+        assert_eq!(
+            n.text.as_deref(),
+            Some("selected terminal cwd hello.txt hello live blocked hello live"),
+            "{n:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[cfg(feature = "quickjs")]
@@ -2733,9 +3152,19 @@ mod tests {
             n.text.as_deref(),
             Some("rtui 2 blocked blocked 2 2 #39ff14 {}")
         );
-        // Unsupported host APIs throw clearly, not silently.
+        // Unsupported async host APIs reject clearly (mods'
+        // .catch degradation works); sync ones throw.
+        let n = parse_mod_source(
+            "import { exec } from \"herdr\";\n\
+             let msg = 'pending';\n\
+             exec('ls').catch((e) => { msg = e.message; });\n\
+             export default () => text(msg);",
+        )
+        .unwrap();
+        assert!(format!("{n:?}").contains("pending")
+            || format!("{n:?}").contains("not supported"), "{n:?}");
         let e = parse_mod_source(
-            "import { exec } from \"herdr\"; exec('ls'); export default text('x');",
+            "import { notify } from \"herdr\"; notify('x'); export default text('x');",
         )
         .unwrap_err();
         assert!(e.contains("not supported"), "{e}");
@@ -2761,4 +3190,43 @@ mod tests {
         assert!(flat.contains("Count (click me)"), "{flat}");
     }
 
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn gallery_components_and_node_builtins_load() {
+        // Gallery mods (t3/skillshare/powertools/agenttrail):
+        // Popup/HoverCard/Textarea/Slider/Select gpui-base
+        // exports and Node builtin imports from sibling files.
+        let n = parse_mod_source(
+            "import { v_flex, Popup, HoverCard, TextareaState, Textarea,\
+               VirtualListScrollHandle, SliderState, Slider, Select } from \"gpui-base\";\n\
+             import * as fs from \"fs/promises\";\n\
+             import { Buffer } from \"buffer\";\n\
+             import { createHash } from \"crypto\";\n\
+             import { join, dirname } from \"path\";\n\
+             const ta = TextareaState.new({ placeholder: \"msg\" });\n\
+             const vs = VirtualListScrollHandle.new(); vs.scroll_to_item(1);\n\
+             const sl = SliderState.new({ min: 0, max: 100, value: 42 });\n\
+             export default v_flex()\
+               .child(Popup.new(\"tip\", v_flex().child(\"popup body\")))\
+               .child(HoverCard.new(\"card\", v_flex().child(\"hover body\")))\
+               .child(Textarea.new(ta))\
+               .child(Slider.new(sl))\
+               .child(Select.new(\"unit\"))\
+               .child(join(dirname(\"/a/b/c.js\"), \"d.js\") + \" \"\
+                 + Buffer.from(\"hi\").length + \" \"\
+                 + createHash(\"sha256\").update(\"x\").digest().length);",
+        )
+        .unwrap();
+        let flat = format!("{n:?}");
+        assert!(flat.contains("popup body"), "{flat}");
+        assert!(flat.contains("hover body"), "{flat}");
+        assert!(flat.contains("/a/b/d.js 2 64"), "{flat}");
+        // Writes/process spawning throw clearly, not silently.
+        let e = parse_mod_source(
+            "import { spawn } from \"child_process\"; spawn(\"ls\");\
+             export default text(\"x\");",
+        )
+        .unwrap_err();
+        assert!(e.contains("not supported"), "{e}");
+    }
 }

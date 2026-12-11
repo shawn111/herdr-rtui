@@ -21,8 +21,12 @@
 //! `--no-default-features` builds. Buttons record click hitboxes
 //! during render (see `render::Hitbox`).
 
+pub mod changelog;
+pub mod workspace;
 pub mod loader;
 pub mod render;
+
+pub use changelog::{ChangelogEntry, ChangelogSection};
 
 use serde::{Deserialize, Serialize};
 
@@ -111,6 +115,11 @@ pub struct HerdrEntry {
     /// Empty until the host has read this terminal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output: Vec<String>,
+    /// Terminal working directory, when the hc record carries
+    /// one (`cwd`); None when unverified/absent — the host then
+    /// labels file/git bindings as process cwd instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 impl HerdrEntry {
@@ -120,6 +129,7 @@ impl HerdrEntry {
             detail: detail.into(),
             address: String::new(),
             output: Vec::new(),
+            cwd: None,
         }
     }
 }
@@ -147,6 +157,17 @@ pub struct HerdrData {
     /// Whether the selected terminal's pane has keyboard focus.
     #[serde(default, skip_serializing_if = "is_false")]
     pub focused: bool,
+    /// Working directory for file/git bindings: the selected
+    /// terminal's cwd when its record carries one, else the
+    /// process cwd. None in demo (bindings use a fixture).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    /// Honest label for `workdir`'s origin, shown in UI/check.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workdir_source: String,
+    /// Extra read-only roots for file bindings (config homes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_roots: Vec<String>,
 }
 
 fn one() -> u16 {
@@ -271,4 +292,6 @@ pub use loader::{
     load_mod, load_mod_with, parse_mod_source, parse_mod_source_with, ModKind,
     ModWatcher,
 };
-pub use render::{action_at, render, render_with_hitboxes, Hitbox};
+pub use render::{
+    action_at, render, render_styled, render_with_hitboxes, BorderStyle, Hitbox, PaneStyle,
+};

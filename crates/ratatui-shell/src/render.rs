@@ -5,8 +5,122 @@
 use crate::UiNode;
 use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Block, Borders, List, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, List, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
+
+/// Pane border line style, Zellij-inspired: rounded corners by
+/// default, the pane title embedded in the top border, the
+/// focused pane's border accent-colored + bold and unfocused
+/// panes dim (see [`PaneStyle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BorderStyle {
+    #[default]
+    Rounded,
+    Plain,
+    Heavy,
+    Double,
+    None,
+}
+
+impl BorderStyle {
+    /// Parse `rounded|plain|heavy|double|none` (aliases:
+    /// `thick` = heavy, `square` = plain, `off` = none).
+    pub fn parse(s: &str) -> Result<BorderStyle, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rounded" => Ok(BorderStyle::Rounded),
+            "plain" | "square" => Ok(BorderStyle::Plain),
+            "heavy" | "thick" => Ok(BorderStyle::Heavy),
+            "double" => Ok(BorderStyle::Double),
+            "none" | "off" => Ok(BorderStyle::None),
+            other => Err(format!(
+                "invalid border_style {other:?} (rounded|plain|heavy|double|none)"
+            )),
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            BorderStyle::Rounded => "rounded",
+            BorderStyle::Plain => "plain",
+            BorderStyle::Heavy => "heavy",
+            BorderStyle::Double => "double",
+            BorderStyle::None => "none",
+        }
+    }
+    /// Ratatui border type, or `None` for borderless panes.
+    pub fn border_type(&self) -> Option<BorderType> {
+        match self {
+            BorderStyle::Rounded => Some(BorderType::Rounded),
+            BorderStyle::Plain => Some(BorderType::Plain),
+            BorderStyle::Heavy => Some(BorderType::Thick),
+            BorderStyle::Double => Some(BorderType::Double),
+            BorderStyle::None => None,
+        }
+    }
+}
+
+/// How pane borders are drawn: line style + focused/unfocused
+/// colors. The host passes its theme accent/border colors;
+/// the default is rounded with a cyan accent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaneStyle {
+    pub border: BorderStyle,
+    pub accent: Color,
+    pub unfocused: Color,
+    /// Horizontal cells between a pane border and its content.
+    /// Default 0 (tight, Zellij-like); vertical padding is
+    /// always 0. Host-configurable 0..=2.
+    pub padding: u16,
+}
+
+impl Default for PaneStyle {
+    fn default() -> Self {
+        PaneStyle {
+            border: BorderStyle::Rounded,
+            accent: Color::Cyan,
+            unfocused: Color::DarkGray,
+            padding: 0,
+        }
+    }
+}
+
+impl PaneStyle {
+    /// Border style for one pane: focused = accent + bold,
+    /// unfocused = dim.
+    pub fn border_style(&self, focused: bool) -> Style {
+        if focused {
+            Style::default().fg(self.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(self.unfocused).add_modifier(Modifier::DIM)
+        }
+    }
+    /// Content area inside `block` for `area`: border inset,
+    /// then `padding` cells horizontally, 0 vertically.
+    pub fn inner_area(&self, block: &Block<'_>, area: Rect) -> Rect {
+        block.inner(area).inner(Margin {
+            horizontal: self.padding.min(2),
+            vertical: 0,
+        })
+    }
+    /// A pane block with the title embedded in the top border
+    /// (`╭─ title ───╮`), Zellij-style. Borderless panes keep
+    /// the title as a heading row (Block renders it, inner
+    /// starts below it).
+    pub fn block(&self, title: &str, focused: bool) -> Block<'_> {
+        let title = title.trim();
+        let block = Block::default()
+            .border_style(self.border_style(focused))
+            .title_style(self.border_style(focused));
+        let block = match self.border.border_type() {
+            Some(t) => block.borders(Borders::ALL).border_type(t),
+            None => block.borders(Borders::NONE),
+        };
+        if title.is_empty() {
+            block
+        } else {
+            block.title(format!(" {title} "))
+        }
+    }
+}
 
 /// A clickable region recorded while rendering a button.
 /// `rect` is the visible label area (one row high), `action` is the
@@ -81,23 +195,37 @@ pub fn render(frame: &mut Frame, area: Rect, node: &UiNode) {
 /// Like [`render`], but records button hitboxes for click dispatch.
 /// The caller should clear `hitboxes` before each frame.
 pub fn render_with_hitboxes(frame: &mut Frame, area: Rect, node: &UiNode, hitboxes: &mut Vec<Hitbox>) {
+    render_styled(frame, area, node, hitboxes, &PaneStyle::default());
+}
+
+/// Like [`render_with_hitboxes`], with host pane styling
+/// (border line style + focused accent / unfocused dim).
+pub fn render_styled(
+    frame: &mut Frame,
+    area: Rect,
+    node: &UiNode,
+    hitboxes: &mut Vec<Hitbox>,
+    pane: &PaneStyle,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     match node.kind.as_str() {
-        "v_flex" => flex(frame, area, node, Direction::Vertical, hitboxes),
-        "h_flex" => flex(frame, area, node, Direction::Horizontal, hitboxes),
+        "v_flex" => flex(frame, area, node, Direction::Vertical, hitboxes, pane),
+        "h_flex" => flex(frame, area, node, Direction::Horizontal, hitboxes, pane),
         "div" => {
             let inner = if node.title.is_some() || node.padding > 0 {
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .style(node_style(node))
-                    .title(node.title.clone().unwrap_or_default());
+                let block = pane
+                    .block(node.title.as_deref().unwrap_or_default(), node.focused)
+                    .style(node_style(node));
                 let inner = block.inner(area);
                 frame.render_widget(block, area);
+                // Tight: horizontal padding only, 0 vertical.
+                // A mod's explicit padding and the host padding
+                // combine as a minimum, not a sum.
                 inner.inner(Margin {
-                    horizontal: node.padding,
-                    vertical: node.padding.min(1),
+                    horizontal: node.padding.max(pane.padding.min(2)),
+                    vertical: 0,
                 })
             } else {
                 if node.bg.is_some() {
@@ -108,7 +236,7 @@ pub fn render_with_hitboxes(frame: &mut Frame, area: Rect, node: &UiNode, hitbox
                 }
                 area
             };
-            flex(frame, inner, node, Direction::Vertical, hitboxes);
+            flex(frame, inner, node, Direction::Vertical, hitboxes, pane);
         }
         "text" | "paragraph" => {
             frame.render_widget(
@@ -145,11 +273,15 @@ pub fn render_with_hitboxes(frame: &mut Frame, area: Rect, node: &UiNode, hitbox
                 node.items.clone()
             };
             let list = List::new(items).style(node_style(node));
-            let list = match &node.title {
-                Some(t) => list.block(Block::default().borders(Borders::ALL).title(t.clone())),
-                None => list,
-            };
-            frame.render_widget(list, area);
+            match &node.title {
+                Some(t) => {
+                    let block = pane.block(t, node.focused);
+                    let inner = pane.inner_area(&block, area);
+                    frame.render_widget(block, area);
+                    frame.render_widget(list, inner);
+                }
+                None => frame.render_widget(list, area),
+            }
         }
         "table" => {
             if node.rows.is_empty() {
@@ -162,19 +294,23 @@ pub fn render_with_hitboxes(frame: &mut Frame, area: Rect, node: &UiNode, hitbox
                 .style(Style::default().add_modifier(Modifier::BOLD));
             let body: Vec<Row> = node.rows[1..].iter().map(|r| Row::new(r.clone())).collect();
             let table = Table::new(body, widths).header(header);
-            let table = match &node.title {
-                Some(t) => table.block(Block::default().borders(Borders::ALL).title(t.clone())),
-                None => table,
-            };
-            frame.render_widget(table, area);
+            match &node.title {
+                Some(t) => {
+                    let block = pane.block(t, node.focused);
+                    let inner = pane.inner_area(&block, area);
+                    frame.render_widget(block, area);
+                    frame.render_widget(table, inner);
+                }
+                None => frame.render_widget(table, area),
+            }
         }
         "pty_pane" => {
             let term = node.terminal.clone().unwrap_or_else(|| "?".into());
             let title = node.title.clone().unwrap_or_else(|| {
                 format!(" pty: {term}{} ", if node.focused { " [focused: type, Enter send, Esc unfocus]" } else { "" })
             });
-            let block = Block::default().borders(Borders::ALL).title(title);
-            let inner = block.inner(area);
+            let block = pane.block(&title, node.focused);
+            let inner = pane.inner_area(&block, area);
             frame.render_widget(block, area);
             if inner.width == 0 || inner.height == 0 {
                 return;
@@ -205,7 +341,7 @@ pub fn render_with_hitboxes(frame: &mut Frame, area: Rect, node: &UiNode, hitbox
     }
 }
 
-fn flex(frame: &mut Frame, area: Rect, node: &UiNode, dir: Direction, hitboxes: &mut Vec<Hitbox>) {
+fn flex(frame: &mut Frame, area: Rect, node: &UiNode, dir: Direction, hitboxes: &mut Vec<Hitbox>, pane: &PaneStyle) {
     if node.children.is_empty() {
         if let Some(t) = &node.text {
             frame.render_widget(
@@ -228,7 +364,7 @@ fn flex(frame: &mut Frame, area: Rect, node: &UiNode, dir: Direction, hitboxes: 
         .spacing(node.gap)
         .split(area);
     for (child, chunk) in node.children.iter().zip(chunks.iter()) {
-        render_with_hitboxes(frame, *chunk, child, hitboxes);
+        render_styled(frame, *chunk, child, hitboxes, pane);
     }
 }
 
@@ -298,6 +434,94 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn border_style_parsing() {
+        assert_eq!(BorderStyle::default(), BorderStyle::Rounded);
+        for (input, want) in [
+            ("rounded", BorderStyle::Rounded),
+            (" Plain ", BorderStyle::Plain),
+            ("square", BorderStyle::Plain),
+            ("heavy", BorderStyle::Heavy),
+            ("thick", BorderStyle::Heavy),
+            ("double", BorderStyle::Double),
+            ("none", BorderStyle::None),
+            ("off", BorderStyle::None),
+        ] {
+            assert_eq!(BorderStyle::parse(input).unwrap(), want, "{input}");
+            assert_eq!(BorderStyle::parse(want.name()).unwrap(), want);
+        }
+        assert!(BorderStyle::parse("wavy").is_err());
+        assert!(BorderStyle::parse("").is_err());
+    }
+
+    #[test]
+    fn border_symbols_title_and_focus() {
+        // Zellij-style: title embedded in the top border,
+        // focused border accent+bold, unfocused dim.
+        for (style, corners) in [
+            (BorderStyle::Rounded, "╭╮╰╯"),
+            (BorderStyle::Plain, "┌┐└┘"),
+            (BorderStyle::Heavy, "┏┓┗┛"),
+            (BorderStyle::Double, "╔╗╚╝"),
+        ] {
+            let pane = PaneStyle { border: style, ..Default::default() };
+            let mut node = pty_pane("t1", vec!["hello".into()]);
+            node.focused = true;
+            let mut term = Terminal::new(TestBackend::new(40, 5)).unwrap();
+            term.draw(|f| render_styled(f, f.area(), &node, &mut Vec::new(), &pane))
+                .unwrap();
+            let buf = buffer_text(&term);
+            for c in corners.chars() {
+                assert!(buf.contains(c), "{style:?} missing {c}: {buf}");
+            }
+            assert!(buf.lines().next().unwrap().contains("pty: t1"), "{buf}");
+            let cell = &term.backend().buffer()[(0, 0)];
+            assert_eq!(cell.fg, Color::Cyan, "{style:?} focused accent");
+            assert!(cell.modifier.contains(Modifier::BOLD), "{style:?}");
+            // Unfocused: dim, not accent/bold.
+            node.focused = false;
+            let mut term = Terminal::new(TestBackend::new(40, 5)).unwrap();
+            term.draw(|f| render_styled(f, f.area(), &node, &mut Vec::new(), &pane))
+                .unwrap();
+            let cell = &term.backend().buffer()[(0, 0)];
+            assert_eq!(cell.fg, Color::DarkGray, "{style:?} unfocused");
+            assert!(cell.modifier.contains(Modifier::DIM), "{style:?}");
+            assert!(!cell.modifier.contains(Modifier::BOLD), "{style:?}");
+        }
+        // Borderless: no box glyphs, title + content still show.
+        let pane = PaneStyle { border: BorderStyle::None, ..Default::default() };
+        let node = pty_pane("t1", vec!["hello".into()]);
+        let mut term = Terminal::new(TestBackend::new(40, 5)).unwrap();
+        term.draw(|f| render_styled(f, f.area(), &node, &mut Vec::new(), &pane))
+            .unwrap();
+        let buf = buffer_text(&term);
+        assert!(!buf.contains('╭') && !buf.contains('│'), "{buf}");
+        assert!(buf.contains("pty: t1") && buf.contains("hello"), "{buf}");
+    }
+
+    #[test]
+    fn padding_is_horizontal_only_and_tight_by_default() {
+        assert_eq!(PaneStyle::default().padding, 0);
+        let node = pty_pane("t1", vec!["hello".into()]);
+        // Default: content flush against the border, first
+        // inner row (0 vertical padding, 0 outer margin).
+        let mut term = Terminal::new(TestBackend::new(20, 4)).unwrap();
+        term.draw(|f| render(f, f.area(), &node)).unwrap();
+        let buf = buffer_text(&term);
+        assert!(buf.lines().nth(1).unwrap().starts_with("│hello"), "{buf}");
+        // padding=2: 2 cells in horizontally, still row 1.
+        let pane = PaneStyle { padding: 2, ..Default::default() };
+        let mut term = Terminal::new(TestBackend::new(20, 4)).unwrap();
+        term.draw(|f| render_styled(f, f.area(), &node, &mut Vec::new(), &pane))
+            .unwrap();
+        let buf = buffer_text(&term);
+        assert!(buf.lines().nth(1).unwrap().starts_with("│  hello"), "{buf}");
+        // inner_area: width shrinks by border+2*padding only.
+        let block = pane.block("t", false);
+        let inner = pane.inner_area(&block, Rect::new(0, 0, 20, 4));
+        assert_eq!((inner.x, inner.y, inner.width, inner.height), (3, 1, 14, 2));
     }
 
     #[test]
