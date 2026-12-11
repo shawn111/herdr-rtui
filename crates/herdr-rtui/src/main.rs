@@ -1,5 +1,5 @@
 //! herdr-rtui: a Ratatui client for herdr-core, for machines where
-//! herdr-app (GPUI/wgpu) is too slow — e.g. a 2-core RHEL 8 VM, no GPU.
+//! herdr-app (GPUI/wgpu) is too slow on headless / no-GPU machines.
 //!
 //! Keys: q / Esc / Ctrl-C quit, r refresh hc + mod. Mod file hot-reloads.
 
