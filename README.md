@@ -93,6 +93,22 @@ cargo run -p herdr-rtui -- --mod mods/legacy-hotkeys/mod.js  # ctrl+b prefix key
 cargo test
 ```
 
+### Install via npm (easiest)
+
+```sh
+npm install -g herdr-rtui   # downloads + SHA-256-verifies the binary for your platform
+herdr-rtui --demo
+# or run without installing:
+npx herdr-rtui --demo
+```
+
+Supported via npm: Linux x86_64 (glibc; musl/Alpine/old glibc:
+`HERDR_RTUI_TARGET=x86_64-unknown-linux-musl npm install -g herdr-rtui`),
+macOS Apple Silicon + Intel, Windows x86_64. `convert-mod` is
+installed too. Update with `npm update -g herdr-rtui`, remove with
+`npm uninstall -g herdr-rtui`. Termux/Android is not via npm —
+see the archive/native options below.
+
 ### Downloads
 
 Prebuilt archives on the
