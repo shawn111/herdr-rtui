@@ -1,0 +1,71 @@
+// Legacy herdr hotkeys, as a mod.
+//
+// Legacy herdr (the TUI, herdrdev/herdr) uses a tmux-like prefix
+// mode: default prefix ctrl+b, then a key. Defaults verified
+// 2026-12-11 against herdrdev/herdr master
+// src/config/model.rs (KeysConfig::default) and
+// docs/next/website/src/content/docs/configuration.mdx:
+//   prefix+q detach, prefix+n/p next/previous tab,
+//   prefix+1..9 switch tab, prefix+h/j/k/l pane focus,
+//   prefix+tab / prefix+shift+tab cycle pane,
+//   prefix+v split vertical, prefix+minus split horizontal,
+//   prefix+x close pane, prefix+shift+x close tab,
+//   prefix+z zoom, prefix+b toggle sidebar, prefix+? help,
+//   prefix+s settings, prefix+r resize mode,
+//   prefix+shift+r reload config, prefix+c new tab,
+//   prefix+w workspace picker, prefix+g session navigator.
+//
+// Only bindings with an rtui equivalent are registered below.
+// The rest (splits, close, zoom, new tab/workspace, pickers,
+// resize, settings) have no rtui action yet and are listed in
+// the panel instead of being silently dropped.
+//
+// Config: settings.json "prefix" changes the prefix key;
+// "hotkeys": false disables mod hotkeys entirely, and
+// "hotkeys": {"remap": {"prefix+q": "refresh"},
+//             "disable": ["prefix+b"]} remaps/disables singles.
+// keys.json bindings win conflicts over these.
+
+import { terminals, source } from "herdr";
+import { v_flex, div, paragraph, table } from "ratatui-shell";
+
+export const hotkeys = {
+  "prefix+q": "quit", // legacy detach
+  "prefix+n": "select_next", // legacy next tab
+  "prefix+p": "select_prev", // legacy previous tab
+  "prefix+1": "select_index:1",
+  "prefix+2": "select_index:2",
+  "prefix+3": "select_index:3",
+  "prefix+4": "select_index:4",
+  "prefix+5": "select_index:5",
+  "prefix+6": "select_index:6",
+  "prefix+7": "select_index:7",
+  "prefix+8": "select_index:8",
+  "prefix+9": "select_index:9",
+  "prefix+j": "select_next", // legacy focus pane down
+  "prefix+k": "select_prev", // legacy focus pane up
+  "prefix+l": "focus", // legacy focus pane right -> focus pane
+  "prefix+h": "unfocus", // legacy focus pane left -> back to list
+  "prefix+tab": "select_next", // legacy cycle pane
+  "prefix+shift+tab": "select_prev",
+  "prefix+b": "toggle_sidebar",
+  "prefix+?": "help",
+  "prefix+shift+r": "reload_config",
+};
+
+const UNSUPPORTED = [
+  "prefix+c new tab, prefix+v / prefix+minus splits",
+  "prefix+x close pane, prefix+shift+x close tab, prefix+z zoom",
+  "prefix+w workspace picker, prefix+g navigator, prefix+s settings",
+  "prefix+r resize mode, prefix+e scrollback, prefix+[ copy mode",
+];
+
+export default function render() {
+  const rows = Object.entries(hotkeys).map(([key, action]) => [key, action]);
+  return v_flex([
+    paragraph("legacy herdr hotkeys (prefix = ctrl+b by default)"),
+    paragraph("source: " + source() + " · terminals: " + terminals().length),
+    div([table([["key", "action"], ...rows])], { weight: 5 }),
+    paragraph("no rtui equivalent yet: " + UNSUPPORTED.join("; ")),
+  ]);
+}
