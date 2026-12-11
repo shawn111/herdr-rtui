@@ -46,7 +46,7 @@ export default v_flex([
   ),
   list(
     [
-      "gpui-shell compat adapter: one mod, both clients",
+      "test against a real hc",
     ],
     { title: " next ", weight: 4 }
   ),
