@@ -28,10 +28,13 @@
 //!   `div`, `text`, `paragraph`, `button`, `list`, `table`,
 //!   `pty_pane`) as named
 //!   exports, plus a default export object with all of them.
-//! - `"gpui-kit"` and `"gpui-base"` — aliases exporting the same
-//!   builders, so mods written herdr-app style resolve here too.
-//!   (Builder *names* match; pixel-ish style values are still
-//!   interpreted as terminal cells — see crate docs.)
+//! - `"gpui-kit"`, `"gpui-base"`, `"gpui"` — herdr-app compat
+//!   aliases: fluent builders (`.child()`, pixel styles mapped
+//!   to cells, unknown methods no-op via Proxy), `View` class,
+//!   `cx` (notify/spawn/timer/sleep), gpui-base components.
+//!   `"herdr"` also carries compat `agents`/`spaces`/`panes`/
+//!   `props`/`theme`/`platform` mappings; unsupported host APIs
+//!   throw clearly. See README compat + convert-mod sections.
 //!
 //! Relative imports (`./helper.js`, `../shared.js`) resolve from the
 //! importing file's directory on disk. Only `.js` / `.mjs` files are
@@ -248,63 +251,510 @@ fn parse_json_tree(src: &str) -> Result<UiNode, String> {
         .map_err(|e| format!("mod: invalid tree JSON: {e}"))
 }
 
-/// Builder + `herdr` globals injected before the mod runs, for
-/// backwards compatibility with pre-import mods. They return plain
-/// objects in exactly the [`UiNode`] JSON shape. The virtual
-/// modules below delegate to these same globals, so imported and
-/// global styles can be mixed in one mod.
+/// Builder + `herdr` globals and the gpui-shell compatibility
+/// layer, injected before the mod runs. Builders return fluent
+/// Proxy-wrapped node objects in exactly the [`UiNode`] JSON
+/// shape: the rtui call style (`v_flex([children], {gap: 1})`)
+/// and the herdr-app/gpui fluent style (`v_flex().gap(12)
+/// .child("text")`, verified against herdrdev/herdr-app
+/// `api/gpui-kit.d.ts` + `defaults/mods/toast/main.js`) both
+/// work, and can be mixed. Pixel lengths map to cells
+/// (~8 px per cell horizontally; tailwind suffixes are 4 px
+/// units, so `gap_2` = 8 px = 1 cell). Known style methods with
+/// no cell equivalent are no-ops; *unknown* methods are also
+/// no-ops returning the element (Proxy), so a herdr-app mod
+/// degrades instead of crashing — the `convert-mod` tool lists
+/// what was approximated / not supported. The virtual modules
+/// delegate to these globals.
 #[cfg(feature = "quickjs")]
-const PRELUDE: &str = r#"
-globalThis.v_flex = (children, o={}) => ({type:"v_flex", children, ...o});
-globalThis.h_flex = (children, o={}) => ({type:"h_flex", children, ...o});
-globalThis.div = (children, o={}) => ({type:"div", children, ...o});
-globalThis.text = (text, o={}) => ({type:"text", text:String(text), ...o});
-globalThis.paragraph = (text, o={}) => ({type:"paragraph", text:String(text), ...o});
-globalThis.button = (text, on_click, o={}) => ({type:"button", text:String(text), on_click, ...o});
-globalThis.list = (items, o={}) => ({type:"list", items:items.map(String), ...o});
-globalThis.table = (rows, o={}) => ({type:"table", rows:rows.map(r=>r.map(String)), ...o});
-// pty_pane() | pty_pane("t1") | pty_pane({terminal:"t1", title, scroll, ...})
-// No terminal = host-selected, else first. Output lines are copied
-// from the host snapshot at evaluation time (refresh re-evaluates).
-globalThis.pty_pane = (arg, o={}) => {
-  const opts = (arg && typeof arg === "object") ? {...arg, ...o} : {...o};
-  const d = globalThis.__herdr_data || {};
-  const terms = d.terminals || [];
-  const wanted = (typeof arg === "string" ? arg : opts.terminal) || d.selected || (terms[0] && (terms[0].address || terms[0].label)) || "";
-  const term = terms.find(t => t.address === wanted || t.label === wanted)
-    || terms.find(t => t.label && t.label.startsWith(wanted + " "));
-  const {terminal: _t, ...rest} = opts;
-  return {type:"pty_pane", terminal: term ? (term.address || term.label) : String(wanted),
-          lines: term && term.output ? term.output.map(String) : [],
-          focused: !!d.focused && !!term && (term.address || term.label) === d.selected,
-          ...rest};
-};
-"#;
+const PRELUDE: &str = r##"
+globalThis.__rtui_click_handlers = new Map();
+globalThis.__rtui_click_seq = 0;
+globalThis.__rtui_dirty = false;
+globalThis.__rtui_shared = new Map();
+globalThis.platform = "rtui";
+(() => {
+  const px = (v) => {
+    if (typeof v === "string") {
+      const n = parseFloat(v);
+      if (!Number.isFinite(n)) return 0;
+      return v.includes("rem") ? n * 16 : n;
+    }
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+  };
+  // ~8px per terminal cell; at least 1 cell for a positive length.
+  const cells = (v) => { const p = px(v); return p <= 0 ? 0 : Math.max(1, Math.round(p / 8)); };
+  const tailwindPx = (suffix) => {
+    if (suffix === "px") return 1;
+    if (suffix === "full" || suffix === "auto") return 0;
+    const n = parseFloat(String(suffix).replace("p", "."));
+    return Number.isFinite(n) ? n * 4 : 0;
+  };
+  const inherit = (t, child) => {
+    if (child && typeof child === "object") {
+      for (const k of ["fg", "bg", "bold", "dim", "italic", "underline"])
+        if (t[k] !== undefined && child[k] === undefined) child[k] = t[k];
+    }
+    return child;
+  };
+  const normalize = (c) => {
+    if (c === null || c === undefined || c === false) return null;
+    if (typeof c === "string" || typeof c === "number" || c === true)
+      return { type: "text", text: String(c === true ? "" : c) };
+    if (Array.isArray(c)) return c.map(normalize).filter(Boolean);
+    if (c && c.type) return c;
+    if (c && c.__rtui_entity) return normalize(c.instance.render(globalThis.__rtui_cx));
+    if (c && typeof c.render === "function")
+      return normalize(c.render(globalThis.__rtui_cx));
+    return c;
+  };
+  const addChild = (t, c) => {
+    const n = normalize(c);
+    if (n === null) return;
+    if (Array.isArray(n)) { n.forEach((x) => addChild(t, x)); return; }
+    if (t.type === "button" && n.type === "text" && !t.text) { t.text = n.text; return; }
+    if (!Array.isArray(t.children)) t.children = [];
+    t.children.push(inherit(t, n));
+  };
+  const styleKids = (t) => {
+    for (const c of t.children || []) inherit(t, c);
+  };
+  const METHODS = {
+    child: (t, c) => addChild(t, c),
+    children: (t, cs) => { for (const c of cs || []) addChild(t, c); },
+    when: (t, cond, fn) => { if (cond && typeof fn === "function") fn(fluent(t)); },
+    content: (t, c) => addChild(t, c),
+    header: (t, c) => addChild(t, c),
+    footer: (t, c) => addChild(t, c),
+    panel: (t, c) => addChild(t, c),
+    trigger: (t, c) => addChild(t, c),
+    fallback: (t, c) => addChild(t, c),
+    id: (t, v) => { t.id = String(v); },
+    key: () => {},
+    gap: (t, v) => { t.gap = cells(v); },
+    p: (t, v) => { t.padding = cells(v); },
+    px: (t, v) => { t.padding = Math.max(t.padding || 0, cells(v)); },
+    py: (t, v) => { t.padding = Math.max(t.padding || 0, Math.min(1, cells(v))); },
+    pt: (t, v) => { t.padding = Math.max(t.padding || 0, Math.min(1, cells(v))); },
+    pb: (t, v) => { t.padding = Math.max(t.padding || 0, Math.min(1, cells(v))); },
+    pl: (t, v) => { t.padding = Math.max(t.padding || 0, cells(v)); },
+    pr: (t, v) => { t.padding = Math.max(t.padding || 0, cells(v)); },
+    m: () => {}, mx: () => {}, my: () => {}, mt: () => {}, mb: () => {},
+    ml: () => {}, mr: () => {},
+    flex_1: (t) => { t.weight = 3; },
+    flex_auto: (t) => { t.weight = 1; },
+    flex_initial: (t) => { t.weight = 1; },
+    flex_none: (t) => { t.weight = 1; },
+    flex_grow: (t, n) => { t.weight = Math.max(1, (Number(n) || 1) + 1); },
+    flex_grow_0: (t) => { t.weight = 1; },
+    flex_grow_1: (t) => { t.weight = 2; },
+    flex_shrink: () => {}, flex_shrink_0: () => {}, flex_shrink_1: () => {},
+    flex_col: (t) => { if (t.type === "div") t.type = "v_flex"; },
+    flex_row: (t) => { if (t.type === "div") t.type = "h_flex"; },
+    flex: () => {}, flex_wrap: () => {}, flex_nowrap: () => {},
+    w: (t, v) => { t.weight = Math.min(5, Math.max(1, Math.round(px(v) / 80) || 1)); },
+    h: (t, v) => { t.weight = Math.min(5, Math.max(1, Math.round(px(v) / 80) || 1)); },
+    size: (t, v) => { t.weight = Math.min(5, Math.max(1, Math.round(px(v) / 80) || 1)); },
+    w_full: (t) => { t.weight = 5; },
+    h_full: (t) => { t.weight = 5; },
+    size_full: (t) => { t.weight = 5; },
+    min_w: () => {}, min_h: () => {}, max_w: () => {}, max_h: () => {},
+    bg: (t, c) => { t.bg = String(c); styleKids(t); },
+    text_color: (t, c) => { t.fg = String(c); styleKids(t); },
+    border_color: (t, c) => { t.fg = String(c); },
+    font_bold: (t) => { t.bold = true; styleKids(t); },
+    font_semibold: (t) => { t.bold = true; styleKids(t); },
+    font_extrabold: (t) => { t.bold = true; styleKids(t); },
+    font_black: (t) => { t.bold = true; styleKids(t); },
+    font_medium: () => {},
+    font_normal: () => {},
+    font_light: (t) => { t.dim = true; styleKids(t); },
+    font_thin: (t) => { t.dim = true; styleKids(t); },
+    font_extralight: (t) => { t.dim = true; styleKids(t); },
+    font_family: () => {},
+    font_weight: (t, n) => { if (Number(n) >= 600) { t.bold = true; styleKids(t); } },
+    italic: (t) => { t.italic = true; styleKids(t); },
+    underline: (t) => { t.underline = true; styleKids(t); },
+    text_size: (t, n) => {
+      const s = px(n);
+      if (s >= 16) { t.bold = true; styleKids(t); }
+      else if (s > 0 && s <= 11) { t.dim = true; styleKids(t); }
+    },
+    text_xs: (t) => { t.dim = true; styleKids(t); },
+    text_sm: () => {}, text_base: () => {},
+    text_lg: (t) => { t.bold = true; styleKids(t); },
+    text_xl: (t) => { t.bold = true; styleKids(t); },
+    border: (t) => { if (t.title === undefined) t.title = ""; },
+    selected: (t, v) => { if (v === undefined || v) { t.bold = true; styleKids(t); } },
+    checked: (t, v) => { if (v === undefined || v) { t.bold = true; styleKids(t); } },
+    disabled: (t, v) => { if (v === undefined || v) { t.dim = true; styleKids(t); } },
+    on_click: (t, fn) => {
+      if (typeof fn === "string") { t.on_click = fn; return; }
+      if (typeof fn === "function") {
+        const id = "compat-click-" + (++globalThis.__rtui_click_seq);
+        globalThis.__rtui_click_handlers.set(id, fn);
+        t.on_click = id;
+        if (t.type === "div" || t.type === "v_flex" || t.type === "h_flex") {
+          // Clickable container: render as a button row carrying
+          // its text, keeping children for the tree shape.
+          const firstText = (t.children || []).find((c) => c.type === "text");
+          if (!t.text && firstText) t.text = firstText.text;
+          t.type = "button";
+        }
+      }
+    },
+    // Known gpui methods with no cell equivalent: deliberate
+    // no-ops (the converter lists them as approximated / not
+    // supported). Handlers other than on_click are not called.
+    hover: () => {}, active: () => {}, focus: () => {},
+    on_mouse_down: () => {}, on_mouse_up: () => {},
+    on_mouse_down_out: () => {}, on_mouse_move: () => {},
+    on_key_down: () => {}, on_key_up: () => {},
+    on_scroll_wheel: () => {}, on_hover: () => {},
+    tooltip: () => {}, truncate: () => {},
+    overflow_hidden: () => {}, overflow_scroll: () => {},
+    overflow_x_scroll: () => {}, overflow_y_scroll: () => {},
+    items_center: () => {}, items_start: () => {}, items_end: () => {},
+    items_baseline: () => {}, items_stretch: () => {},
+    justify_center: () => {}, justify_start: () => {},
+    justify_end: () => {}, justify_between: () => {},
+    justify_around: () => {}, justify_evenly: () => {},
+    relative: () => {}, absolute: () => {}, inset_0: () => {},
+    opacity: () => {}, shadow: () => {}, shadow_sm: () => {},
+    shadow_md: () => {}, shadow_lg: () => {},
+    track_focus: () => {}, tab_index: () => {},
+    role: () => {}, aria_label: () => {},
+    visible: () => {}, invisible: () => {},
+  };
+  const fluent = (node) => {
+    const p = new Proxy(node, {
+      get(t, prop) {
+        if (typeof prop !== "string") return undefined;
+        // Method names win over same-named fields (.children()
+        // vs the children array); data fields keep working.
+        if (METHODS[prop] && !["type","text","title","gap","padding",
+            "weight","items","rows","lines","scroll","focused",
+            "terminal","on_click","fg","bg","bold","dim","italic",
+            "underline","id"].includes(prop))
+          return (...args) => { METHODS[prop](t, ...args); return p; };
+        if (prop in t) return t[prop];
+        if (prop === "then") return undefined;
+        if (prop === "toJSON") return () => {
+          const out = {};
+          for (const k of Object.keys(t)) {
+            const v = t[k];
+            if (v === undefined || typeof v === "function") continue;
+            out[k] = k === "children" && Array.isArray(v)
+              ? v.map((c) => (c && typeof c === "object"
+                  ? JSON.parse(JSON.stringify(c)) : c))
+              : v;
+          }
+          return out;
+        };
+        if (prop === "map") return (fn) => fn(p);
+        const tw = /^(gap|p|px|py|pt|pb|pl|pr|m|mx|my|mt|mb|ml|mr|w|h|size)_(.+)$/.exec(prop);
+        if (tw && METHODS[tw[1]])
+          return () => { METHODS[tw[1]](t, tailwindPx(tw[2])); return p; };
+        if (/^(rounded|border|cursor|z|inset|top|bottom|left|right|leading|tracking|line_clamp|whitespace|text_align|object|grid|col|row|basis|order|self|content|place|stroke|fill|rotate|scale|translate|transition|duration|ease|delay|animate|origin|pointer|select|resize|scroll|snap|touch|will|break|hyphens|list_style|decoration|outline|ring|divide|space|gap_x|gap_y)(_|$)/.test(prop))
+          return () => p;
+        const m = METHODS[prop];
+        if (m) return (...args) => { m(t, ...args); return p; };
+        // Unknown method: no-op, keep the chain alive.
+        return () => p;
+      },
+    });
+    return p;
+  };
+  globalThis.__rtui_fluent = fluent;
+  const kids = (children) => {
+    if (children === undefined || children === null) return [];
+    const arr = Array.isArray(children) ? children : [children];
+    const out = [];
+    for (const c of arr) {
+      const n = normalize(c);
+      if (Array.isArray(n)) out.push(...n);
+      else if (n !== null) out.push(n);
+    }
+    return out;
+  };
+  const container = (kind) => (children, o = {}) => {
+    if (children && typeof children === "object" && !Array.isArray(children)
+        && !children.type && o && Object.keys(o).length === 0
+        && ("gap" in children || "padding" in children || "title" in children
+            || "weight" in children)) {
+      o = children; children = [];
+    }
+    return fluent({ type: kind, children: kids(children), ...o });
+  };
+  globalThis.v_flex = container("v_flex");
+  globalThis.h_flex = container("h_flex");
+  globalThis.div = container("div");
+  globalThis.text = (text, o = {}) => fluent({ type: "text", text: String(text ?? ""), ...o });
+  globalThis.paragraph = (text, o = {}) =>
+    fluent({ type: "paragraph", text: String(text ?? ""), ...o });
+  globalThis.button = (text, on_click, o = {}) => {
+    const node = { type: "button", text: String(text ?? ""), ...o };
+    const p = fluent(node);
+    if (on_click !== undefined) p.on_click(on_click);
+    return p;
+  };
+  globalThis.list = (...args) => {
+    // gpui-kit list(id, item_count, get_key, render)
+    if (typeof args[3] === "function") {
+      const items = [];
+      const count = Math.max(0, Math.min(Number(args[1]) || 0, 500));
+      for (let i = 0; i < count; i++) {
+        const el = normalize(args[3](i, globalThis.__rtui_cx));
+        const texts = [];
+        const walk = (n) => {
+          if (!n || typeof n !== "object") return;
+          if (n.text) texts.push(n.text);
+          (n.children || []).forEach(walk);
+        };
+        walk(el);
+        items.push(texts.join(" ") || String(args[2] ? args[2](i) : i));
+      }
+      return fluent({ type: "list", items });
+    }
+    const [items, o = {}] = args;
+    return fluent({ type: "list", items: (items || []).map(String), ...o });
+  };
+  globalThis.uniform_list = globalThis.list;
+  globalThis.table = (rows, o = {}) =>
+    fluent({ type: "table", rows: (rows || []).map((r) => r.map(String)), ...o });
+  globalThis.svg = (path) => globalThis.text("[svg: " + String(path) + "]");
+  globalThis.image = (path) => globalThis.text("[image: " + String(path) + "]");
+  // pty_pane() | pty_pane("t1") | pty_pane({terminal:"t1", title, scroll, ...})
+  globalThis.pty_pane = (arg, o = {}) => {
+    const opts = (arg && typeof arg === "object") ? { ...arg, ...o } : { ...o };
+    const d = globalThis.__herdr_data || {};
+    const terms = d.terminals || [];
+    const wanted = (typeof arg === "string" ? arg : opts.terminal) || d.selected
+      || (terms[0] && (terms[0].address || terms[0].label)) || "";
+    const term = terms.find((t) => t.address === wanted || t.label === wanted)
+      || terms.find((t) => t.label && t.label.startsWith(wanted + " "));
+    const { terminal: _t, ...rest } = opts;
+    return fluent({ type: "pty_pane",
+      terminal: term ? (term.address || term.label) : String(wanted),
+      lines: term && term.output ? term.output.map(String) : [],
+      focused: !!d.focused && !!term && (term.address || term.label) === d.selected,
+      ...rest });
+  };
+  // gpui View base class + cx (herdr-app: subclass View,
+  // default-export it, render(cx) returns an element/string;
+  // cx.notify() re-renders, cx.spawn/timer/sleep for tasks).
+  globalThis.View = class View {
+    constructor(props) { this.props = props; }
+    render(_cx) { return ""; }
+  };
+  const cx = {
+    platform: "rtui",
+    notify: () => { globalThis.__rtui_dirty = true; },
+    spawn: (fn) => {
+      let done = false;
+      Promise.resolve().then(() => fn(cx)).then(
+        () => { done = true; }, () => { done = true; });
+      return { cancel: () => {}, is_done: () => done };
+    },
+    sleep: (ms) => globalThis.sleep(ms || 0),
+    timer: {
+      after: (ms, fn) => {
+        const id = setTimeout(() => fn(cx), ms);
+        return { cancel: () => clearTimeout(id), is_done: () => false };
+      },
+      every: (ms, fn) => {
+        const id = setInterval(() => fn(cx), ms);
+        return { cancel: () => clearInterval(id), is_done: () => false };
+      },
+    },
+    theme: () => globalThis.herdr.theme(),
+    stop_propagation: () => {},
+    propagate: () => {},
+    write_to_clipboard: () => {},
+    read_from_clipboard: () => undefined,
+    focus_handle: () => ({
+      focus: () => {}, is_focused: () => false, release: () => false,
+    }),
+    bind_keys: () => 0,
+    open_url: () => {},
+    new: (Cls, props) => {
+      const instance = new Cls(props);
+      if (typeof instance.init === "function") instance.init(props, cx);
+      return {
+        __rtui_entity: true,
+        instance,
+        set_props: (p) => {
+          instance.props = p;
+          if (typeof instance.update === "function") instance.update(p);
+          globalThis.__rtui_dirty = true;
+        },
+        release: () => false,
+      };
+    },
+  };
+  globalThis.__rtui_cx = cx;
+  globalThis.cx = cx;
+  // gpui-base components (Button.new(id).child("Save")...).
+  const component = (kind) => ({
+    new: (id) => fluent({ type: kind, text: "", children: [], id: String(id ?? "") }),
+  });
+  globalThis.Button = component("button");
+  globalThis.Link = component("button");
+  globalThis.Checkbox = component("button");
+  globalThis.Switch = component("button");
+  globalThis.Tabs = component("h_flex");
+  globalThis.Tab = component("button");
+  globalThis.Progress = component("div");
+  globalThis.TextView = {
+    markdown: (_id, md) => globalThis.paragraph(String(md ?? "")),
+    html: (_id, html) =>
+      globalThis.paragraph(String(html ?? "").replace(/<[^>]*>/g, "")),
+  };
+})();
+"##;
 
 /// The `herdr` global, (re-)built from `globalThis.__herdr_data`.
 /// Re-evaluated on host refresh for render-function mods, so
 /// `herdr.terminals()` and the `"herdr"` module (which delegates
 /// to this global at call time) see the new snapshot without
-/// re-evaluating the mod.
+/// re-evaluating the mod. Includes the gpui/herdr-app compat
+/// mappings (`agents` / `spaces` / `panes` / `props` / `theme` /
+/// `platform`); host APIs with no rtui equivalent throw a clear
+/// "not supported" error instead of silently doing nothing.
 #[cfg(feature = "quickjs")]
-const HERDR_GLOBAL: &str = r#"
+const HERDR_GLOBAL: &str = r##"
 globalThis.herdr = (() => {
   const d = globalThis.__herdr_data || {};
-  const copy = rows => (rows || []).map(r => ({
+  const statusOf = (detail) => {
+    const s = String(detail || "").toLowerCase();
+    for (const w of ["blocked", "working", "done", "idle"])
+      if (s.includes(w)) return w;
+    return "idle";
+  };
+  const copy = (rows) => (rows || []).map((r) => ({
     label: String(r.label ?? ""), detail: String(r.detail ?? ""),
     address: String(r.address ?? ""),
     output: (r.output || []).map(String),
+    // herdr-app-shaped aliases (api/herdr.d.ts):
+    name: String(r.label ?? ""), title: String(r.label ?? ""),
+    status: statusOf(r.detail), selection: null,
   }));
+  const terminals = () => copy(d.terminals);
+  const machines = () => (d.machines || []).map((r) => ({
+    label: String(r.label ?? ""), detail: String(r.detail ?? ""),
+    address: String(r.address ?? ""), output: [],
+    name: String(r.label ?? ""),
+    layout: d.live ? "ready" : "unavailable",
+  }));
+  const unsupported = (name) => () => {
+    throw new Error("herdr." + name + " is not supported in herdr-rtui "
+      + "(platform rtui); see the convert-mod report");
+  };
+  const theme = () => ({
+    background: "#0e131f", surface: "#161e30", canvas: "#0e131f",
+    chrome: "#161e30", popover: "#1c2740", raised: "#26324d",
+    hover: "#26324d", selected: "#2e3d5f", border: "#26324d",
+    input: "#161e30", foreground: "#e8ecf4", muted: "#9aa7bd",
+    dim: "#6b7a94", accent: "#39ff14", accent_foreground: "#0e131f",
+    solid: "#e8ecf4", solid_foreground: "#0e131f",
+    selection: "#2e3d5f", working: "#39ff14", blocked: "#ff5555",
+    done: "#00d4ff", idle: "#9aa7bd", unknown: "#9aa7bd",
+  });
   return {
-    terminals: () => copy(d.terminals),
-    machines: () => copy(d.machines),
+    terminals, machines, theme,
     source: () => String(d.source ?? ""),
     live: () => !!d.live,
     selected: () => d.selected ?? null,
+    // NOTE: rtui focused() is a bool (pane keyboard focus);
+    // herdr-app focused() returns an object|null. Documented
+    // difference; converter flags it as approximated.
     focused: () => !!d.focused,
+    platform: () => "rtui",
+    checking: () => false,
+    props: () => ({}),
+    agents: () => terminals().map((t, i) => ({
+      address: t.address || t.label, pane: "", space: "rtui",
+      space_name: String(d.source ?? ""), tab: String(i + 1),
+      tab_index: i + 1, tab_name: t.label, status: t.status,
+      since: null, app: null,
+      program: { key: "agent", name: t.label, icon: null,
+                 tint: false, tile: null, color: null,
+                 shell: false, agent: true },
+      title: t.label, pane_name: null, seq: i, pinned: false,
+      focused: !!d.selected && (t.address || t.label) === d.selected,
+    })),
+    spaces: () => [{
+      id: "rtui", index: 1, name: String(d.source ?? "rtui"),
+      named: false, folder: "", machine: null, branch: null,
+      active: true,
+      status: terminals().some((t) => t.status === "blocked") ? "blocked"
+        : terminals().some((t) => t.status === "working") ? "working"
+        : terminals().length ? "idle" : null,
+      tabs: terminals().map((t, i) => ({
+        id: String(i + 1), index: i + 1, name: t.label, named: false,
+        active: !!d.selected && (t.address || t.label) === d.selected,
+        status: t.status, panes: 1, zoomed: false, settled: false,
+        settled_at: null, changed_at: null, working_since: null,
+      })),
+    }],
+    panes: () => terminals().map((t, i) => ({
+      pane: String(i + 1), terminal: t.address || t.label,
+      tab: String(i + 1), title: t.label, name: null, cwd: null,
+      branch: null, status: t.status, app: null,
+      program: { key: "agent", name: t.label, icon: null,
+                 tint: false, tile: null, color: null,
+                 shell: false, agent: true },
+      focused: !!d.focused
+        && !!d.selected && (t.address || t.label) === d.selected,
+      zoomed: false, movable: false, scroll: null,
+      program_background: null,
+    })),
+    shared: (k) => globalThis.__rtui_shared.get(String(k)),
+    setShared: (k, v) => {
+      globalThis.__rtui_shared.set(String(k), v);
+      globalThis.__rtui_dirty = true;
+      return null;
+    },
+    run: (name) => {
+      if (name === "refresh") { globalThis.__rtui_dirty = true; return null; }
+      throw new Error("herdr.run(" + String(name)
+        + ") is not supported in herdr-rtui (platform rtui)");
+    },
+    home: () => "",
+    appHome: () => "",
+    layouts: () => [],
+    layout: () => null,
+    layoutOptions: () => ({}),
+    commands: () => [],
+    keys: () => [],
+    fonts: () => [],
+    themes: () => [{ name: "rtui", light: false, colors: theme() }],
+    settings: () => ({}),
+    window: () => null,
+    placement: () => null,
+    setWindowTitle: () => null,
+    setBadge: () => null,
+    playSound: () => null,
+    setAgentOrder: () => null,
+    closeOverlay: () => null,
+    exec: unsupported("exec"),
+    hc: unsupported("hc"),
+    readTextFile: unsupported("readTextFile"),
+    writeTextFile: unsupported("writeTextFile"),
+    knownAgents: unsupported("knownAgents"),
+    pickFolder: unsupported("pickFolder"),
+    pickFiles: unsupported("pickFiles"),
+    openOverlay: unsupported("openOverlay"),
+    notify: unsupported("notify"),
+    nextCommand: unsupported("nextCommand"),
+    watchFolder: unsupported("watchFolder"),
+    terminalRows: unsupported("terminalRows"),
+    updates: unsupported("updates"),
+    telemetry: () => null,
   };
 })();
-"#;
+"##;
 
 /// Host-driven timers + render extraction, injected before the
 /// mod runs. The clock is virtual (`__rtui_now`, ms since load):
@@ -375,6 +825,7 @@ globalThis.__rtui_render_state = null;
       render_pending: !!rs && !rs.done,
       render_done: !!rs && rs.done,
       timers: timers.size,
+      dirty: !!globalThis.__rtui_dirty,
       next_due: nextDue,
       now: globalThis.__rtui_now,
     });
@@ -395,19 +846,46 @@ globalThis.__rtui_render_state = null;
         if (rs.error) return JSON.stringify({ error: rs.error });
         return JSON.stringify({ tree: rs.json, kind: "render" });
       }
+      globalThis.__rtui_dirty = false;
       const ns = m.ns || {};
-      const cand = ns.default !== undefined ? ns.default
+      let cand = ns.default !== undefined ? ns.default
         : ns.render !== undefined ? ns.render : ns.tree;
       if (cand === undefined)
         return JSON.stringify({ error: "mod: JS error: mod has no default export" });
+      const normTree = (v) => {
+        if (typeof v === "string" || typeof v === "number")
+          return { type: "text", text: String(v) };
+        if (v && v.type) return v;
+        if (v && v.__rtui_entity) return normTree(v.instance.render(globalThis.__rtui_cx));
+        if (v && typeof v.render === "function")
+          return normTree(v.render(globalThis.__rtui_cx));
+        return v;
+      };
+      globalThis.__rtui_norm_tree = normTree;
+      // gpui View subclass default export: instantiate once,
+      // init(props, cx) once, render(cx) on each extract.
+      if (typeof cand === "function" && cand.prototype
+          && typeof cand.prototype.render === "function") {
+        if (!globalThis.__rtui_view_instance) {
+          const inst = new cand({});
+          globalThis.__rtui_view_instance = inst;
+          if (typeof inst.init === "function")
+            inst.init({}, globalThis.__rtui_cx);
+        }
+        const inst = globalThis.__rtui_view_instance;
+        cand = () => inst.render(globalThis.__rtui_cx);
+      } else if (cand && typeof cand.render === "function" && !cand.type && cand.constructor !== Object) {
+        const inst = cand;
+        cand = () => inst.render(globalThis.__rtui_cx);
+      }
       if (typeof cand === "function") {
-        const result = cand();
+        const result = cand(globalThis.__rtui_cx);
         if (result && typeof result.then === "function") {
           const state = { done: false, error: null, json: null };
           globalThis.__rtui_render_state = state;
           result.then(
             (v) => { state.done = true;
-                     try { state.json = JSON.stringify(v); }
+                     try { state.json = JSON.stringify(globalThis.__rtui_norm_tree(v)); }
                      catch (e) { state.error = "mod: JS error: " + errText(e); }
                      if (state.json === undefined && !state.error)
                        state.error = "mod: JS error: render() returned undefined"; },
@@ -415,12 +893,12 @@ globalThis.__rtui_render_state = null;
                      state.error = "mod: JS error: " + errText(e); });
           return JSON.stringify({ pending: true, kind: "render" });
         }
-        const json = JSON.stringify(result);
+        const json = JSON.stringify(normTree(result));
         if (json === undefined)
           return JSON.stringify({ error: "mod: JS error: render() returned undefined" });
         return JSON.stringify({ tree: json, kind: "render" });
       }
-      const json = JSON.stringify(cand);
+      const json = JSON.stringify(normTree(cand));
       if (json === undefined)
         return JSON.stringify({ error: "mod: JS error: default export is not a tree" });
       return JSON.stringify({ tree: json, kind: "static" });
@@ -428,25 +906,91 @@ globalThis.__rtui_render_state = null;
       return JSON.stringify({ error: "mod: JS error: " + errText(e) });
     }
   };
+  // Dispatch a compat on_click handler by its generated id.
+  // Handler receives (event, cx) herdr-app style; cx.notify()
+  // marks dirty so the host re-renders.
+  globalThis.__rtui_click = (action) => {
+    const fn = globalThis.__rtui_click_handlers.get(action);
+    if (!fn) return JSON.stringify({ handled: false });
+    try {
+      const r = fn({ click_count: 1,
+                     modifiers: { shift: false, control: false,
+                                  alt: false, platform: false,
+                                  function: false } },
+                   globalThis.__rtui_cx);
+      if (r && typeof r.catch === "function")
+        r.catch((e) => { globalThis.__rtui_dirty = true; });
+      return JSON.stringify({ handled: true });
+    } catch (e) {
+      return JSON.stringify({ handled: true, error: errText(e) });
+    }
+  };
 })();
 "#;
 
-/// Source of the virtual `"herdr"` module. Functions delegate to the
-/// `herdr` global at call time, so they always see this load's
-/// snapshot data.
+/// Source of the virtual `"herdr"` module. Functions delegate to
+/// the `herdr` global at call time, so they always see this
+/// load's snapshot data. Includes herdr-app compat exports
+/// (`agents` / `spaces` / `panes` / `props` / `theme` /
+/// `platform`); unsupported host APIs throw clearly.
 #[cfg(feature = "quickjs")]
 const HERDR_MODULE: &str = r#"
-export const terminals = () => globalThis.herdr.terminals();
-export const machines = () => globalThis.herdr.machines();
-export const source = () => globalThis.herdr.source();
-export const live = () => globalThis.herdr.live();
-export const selected = () => globalThis.herdr.selected();
-export const focused = () => globalThis.herdr.focused();
-export default { terminals, machines, source, live, selected, focused };
+const h = () => globalThis.herdr;
+export const terminals = () => h().terminals();
+export const machines = () => h().machines();
+export const source = () => h().source();
+export const live = () => h().live();
+export const selected = () => h().selected();
+export const focused = () => h().focused();
+export const platform = () => h().platform();
+export const agents = () => h().agents();
+export const spaces = () => h().spaces();
+export const panes = () => h().panes();
+export const props = () => h().props();
+export const theme = () => h().theme();
+export const themes = () => h().themes();
+export const shared = (k) => h().shared(k);
+export const setShared = (k, v) => h().setShared(k, v);
+export const run = (n, a) => h().run(n, a);
+export const checking = () => h().checking();
+export const home = () => h().home();
+export const appHome = () => h().appHome();
+export const layouts = () => h().layouts();
+export const layout = () => h().layout();
+export const layoutOptions = () => h().layoutOptions();
+export const commands = () => h().commands();
+export const keys = () => h().keys();
+export const fonts = () => h().fonts();
+export const settings = () => h().settings();
+export const window = () => h().window();
+export const placement = () => h().placement();
+export const setWindowTitle = (x) => h().setWindowTitle(x);
+export const setBadge = (x) => h().setBadge(x);
+export const playSound = (x) => h().playSound(x);
+export const setAgentOrder = (x) => h().setAgentOrder(x);
+export const closeOverlay = (x) => h().closeOverlay(x);
+export const telemetry = () => h().telemetry();
+export const exec = (...a) => h().exec(...a);
+export const hc = (...a) => h().hc(...a);
+export const readTextFile = (...a) => h().readTextFile(...a);
+export const writeTextFile = (...a) => h().writeTextFile(...a);
+export const knownAgents = (...a) => h().knownAgents(...a);
+export const pickFolder = (...a) => h().pickFolder(...a);
+export const pickFiles = (...a) => h().pickFiles(...a);
+export const openOverlay = (...a) => h().openOverlay(...a);
+export const notify = (...a) => h().notify(...a);
+export const nextCommand = (...a) => h().nextCommand(...a);
+export const watchFolder = (...a) => h().watchFolder(...a);
+export const terminalRows = (...a) => h().terminalRows(...a);
+export const updates = () => h().updates();
+export default globalThis.herdr;
 "#;
 
-/// Source of the virtual builder modules (`"ratatui-shell"` and the
-/// `"gpui-kit"` / `"gpui-base"` aliases).
+/// Virtual builder modules. `"ratatui-shell"` is the native
+/// vocabulary; `"gpui-kit"` / `"gpui"` / `"gpui-base"` are the
+/// herdr-app compat aliases (fluent builders, `View`, `cx`
+/// helpers, gpui-base components). Extra exports beyond the
+/// real gpui modules are harmless conveniences.
 #[cfg(feature = "quickjs")]
 const BUILDERS_MODULE: &str = r#"
 export const v_flex = globalThis.v_flex;
@@ -456,14 +1000,31 @@ export const text = globalThis.text;
 export const paragraph = globalThis.paragraph;
 export const button = globalThis.button;
 export const list = globalThis.list;
+export const uniform_list = globalThis.uniform_list;
 export const table = globalThis.table;
 export const pty_pane = globalThis.pty_pane;
+export const svg = globalThis.svg;
+export const image = globalThis.image;
 export const sleep = globalThis.sleep;
-export default { v_flex, h_flex, div, text, paragraph, button, list, table, pty_pane, sleep };
+export const View = globalThis.View;
+export const cx = globalThis.__rtui_cx;
+export const platform = "rtui";
+export const Button = globalThis.Button;
+export const Link = globalThis.Link;
+export const Checkbox = globalThis.Checkbox;
+export const Switch = globalThis.Switch;
+export const Tabs = globalThis.Tabs;
+export const Tab = globalThis.Tab;
+export const Progress = globalThis.Progress;
+export const TextView = globalThis.TextView;
+export default { v_flex, h_flex, div, text, paragraph, button, list,
+  uniform_list, table, pty_pane, svg, image, sleep, View, cx, platform,
+  Button, Link, Checkbox, Switch, Tabs, Tab, Progress, TextView };
 "#;
 
 #[cfg(feature = "quickjs")]
-const VIRTUAL_MODULES: &[&str] = &["herdr", "ratatui-shell", "gpui-kit", "gpui-base"];
+const VIRTUAL_MODULES: &[&str] =
+    &["herdr", "ratatui-shell", "gpui-kit", "gpui-base", "gpui"];
 
 /// Resolve a relative specifier against the importing module's
 /// path. Returns the canonical file path. Only `.js` / `.mjs`
@@ -548,7 +1109,7 @@ impl rquickjs::loader::Loader for ModLoader {
     ) -> rquickjs::Result<rquickjs::Module<'js, rquickjs::module::Declared>> {
         let source: &str = match name {
             "herdr" => HERDR_MODULE,
-            "ratatui-shell" | "gpui-kit" | "gpui-base" => BUILDERS_MODULE,
+            "ratatui-shell" | "gpui-kit" | "gpui-base" | "gpui" => BUILDERS_MODULE,
             path => {
                 // Resolved relative import: name is a canonical path.
                 let src = std::fs::read_to_string(path).map_err(|e| {
@@ -593,6 +1154,8 @@ struct StatusEnvelope {
     module_error: Option<String>,
     #[serde(default)]
     render_done: bool,
+    #[serde(default)]
+    dirty: bool,
     timers: usize,
     #[serde(default)]
     next_due: Option<u64>,
@@ -874,6 +1437,7 @@ impl ModSession {
         }
         let need_extract = fire.fired > 0
             || jobs > 0
+            || status.dirty
             || status.render_done
             || (status.module_done && !was_module_done);
         if !need_extract {
@@ -888,6 +1452,44 @@ impl ModSession {
                 (node, None)
             }
             Err(e) => (None, Some(e)),
+        }
+    }
+
+    /// Dispatch a compat `on_click` handler (generated
+    /// `compat-click-N` id). Returns (handled, new tree, error).
+    fn click(&mut self, action: &str) -> (bool, Option<UiNode>, Option<String>) {
+        if let Some(e) = &self.poisoned {
+            return (false, None, Some(e.clone()));
+        }
+        #[derive(serde::Deserialize)]
+        struct ClickEnvelope {
+            handled: bool,
+            #[serde(default)]
+            error: Option<String>,
+        }
+        self.set_deadline(TICK_BUDGET);
+        let arg = serde_json::to_string(action).unwrap_or_else(|_| "\"\"".into());
+        let json = match self.eval_string(&format!("globalThis.__rtui_click({arg})")) {
+            Ok(j) => j,
+            Err(e) => return (false, None, Some(e)),
+        };
+        let env: ClickEnvelope = match serde_json::from_str(&json) {
+            Ok(e) => e,
+            Err(e) => return (false, None, Some(format!("mod: click: {e}"))),
+        };
+        if !env.handled {
+            return (false, None, None);
+        }
+        let _ = self.pump_jobs();
+        match self.extract() {
+            Ok((node, kind, _pending)) => {
+                if kind != ModKind::Pending {
+                    self.kind = kind;
+                }
+                self.refresh_status_cache();
+                (true, node, env.error.map(|e| format!("mod: JS error: {e}")))
+            }
+            Err(e) => (true, None, Some(e)),
         }
     }
 
@@ -1044,6 +1646,27 @@ impl ModWatcher {
 
     pub fn data(&self) -> &HerdrData {
         &self.data
+    }
+
+    /// Dispatch a button action to a compat `on_click` handler
+    /// registered by the mod (fluent `.on_click(fn)`). Returns
+    /// true if a handler ran (tree updated in place); false for
+    /// plain named actions ("refresh" / "quit") the host owns.
+    pub fn click(&mut self, action: &str) -> bool {
+        #[cfg(feature = "quickjs")]
+        if let Some(session) = &mut self.session {
+            let (handled, node, error) = session.click(action);
+            if handled {
+                self.kind = session.kind;
+                if let Some(node) = node {
+                    self.node = node;
+                }
+                self.last_error = error;
+                return true;
+            }
+        }
+        let _ = action;
+        false
     }
 
     /// Hot-reload if a watched file changed, else tick timers
@@ -1388,10 +2011,10 @@ mod tests {
 
         // Importing a name the virtual module does not export.
         let e = parse_mod_source(
-            "import { agents } from \"herdr\"; export default text('hi');",
+            "import { nopeExport } from \"herdr\"; export default text('hi');",
         )
         .unwrap_err();
-        assert!(e.contains("agents"), "error should name export: {e}");
+        assert!(e.contains("nopeExport"), "error should name export: {e}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1775,6 +2398,151 @@ mod tests {
         assert!(!w.tick_after(Duration::from_millis(100)));
         assert_eq!(w.node.text.as_deref(), Some("alive"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn compat_fluent_chains_and_style_mapping() {
+        // herdr-app fluent style: no-arg builders, .child(string),
+        // pixel gap/padding -> cells, hex colors, font weight.
+        let n = parse_mod_source(
+            "import { div } from \"gpui-kit\";\n\
+             import { v_flex, h_flex } from \"gpui-base\";\n\
+             export default v_flex().p(16).gap(12).bg(\"#0e131f\")\n\
+               .child(div().font_semibold().text_size(16)\n\
+                 .text_color(\"#e8ecf4\").child(\"title\"))\n\
+               .child(h_flex().gap_2().items_center()\n\
+                 .child(div().flex_1().truncate().child(\"row\"))\n\
+                 .child(div().text_size(11).child(\"idle\")))\n\
+               .when(true, (el) => el.child(div().child(\"shown\")))\n\
+               .when(false, (el) => el.child(div().child(\"hidden\")));",
+        )
+        .unwrap();
+        assert_eq!(n.kind, "v_flex");
+        assert_eq!(n.padding, 2, "16px -> 2 cells");
+        assert_eq!(n.gap, 2, "12px -> 2 cells (rounded)");
+        assert_eq!(n.bg.as_deref(), Some("#0e131f"));
+        assert_eq!(n.children.len(), 3);
+        let title = &n.children[0];
+        assert!(title.bold, "font_semibold/text_size 16 -> bold");
+        assert_eq!(title.fg.as_deref(), Some("#e8ecf4"));
+        assert_eq!(title.children[0].text.as_deref(), Some("title"));
+        assert!(title.children[0].bold, "style inherits to text child");
+        let row = &n.children[1];
+        assert_eq!(row.gap, 1, "gap_2 = 8px -> 1 cell");
+        assert_eq!(row.children[0].weight, 3, "flex_1 -> weight");
+        assert!(row.children[1].dim, "text_size 11 -> dim");
+        assert_eq!(n.children[2].children[0].text.as_deref(), Some("shown"));
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn compat_unknown_methods_are_noops() {
+        // Unknown / GPU-only methods degrade, never crash.
+        let n = parse_mod_source(
+            "import { div } from \"gpui-kit\";\n\
+             export default div().rounded(8).shadow_lg().cursor_pointer()\n\
+               .hover((s) => s.bg(\"#ffffff\")).some_future_method(1, 2)\n\
+               .child(\"still here\");",
+        )
+        .unwrap();
+        assert_eq!(n.children[0].text.as_deref(), Some("still here"));
+        assert_eq!(n.bg, None, "hover style is not applied");
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn compat_view_class_click_and_notify() {
+        let dir = temp_dir("compat-view");
+        let p = dir.join("mod.js");
+        std::fs::write(
+            &p,
+            "import { View, div } from \"gpui-kit\";\n\
+             import { v_flex, Button } from \"gpui-base\";\n\
+             export default class M extends View {\n\
+               init(props, cx) { this.n = 0; }\n\
+               render(cx) {\n\
+                 return v_flex()\n\
+                   .child(div().child(\"n=\" + this.n))\n\
+                   .child(Button.new(\"b\")\n\
+                     .on_click((_e, cx) => { this.n++; cx.notify(); })\n\
+                     .child(\"Count\"));\n\
+               }\n\
+             }",
+        )
+        .unwrap();
+        let mut w = ModWatcher::new(p).unwrap();
+        assert_eq!(w.kind(), ModKind::Render);
+        assert_eq!(w.node.children[0].children[0].text.as_deref(), Some("n=0"));
+        let button = &w.node.children[1];
+        assert_eq!(button.kind, "button");
+        assert_eq!(button.text.as_deref(), Some("Count"));
+        let action = button.on_click.clone().expect("compat click id");
+        assert!(action.starts_with("compat-click-"), "{action}");
+        // Host dispatch runs the handler; cx.notify re-renders.
+        assert!(w.click(&action));
+        assert_eq!(w.node.children[0].children[0].text.as_deref(), Some("n=1"));
+        assert!(w.click(&action));
+        assert_eq!(w.node.children[0].children[0].text.as_deref(), Some("n=2"));
+        // Plain named actions are not claimed by the watcher.
+        assert!(!w.click("refresh"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn compat_herdr_agents_spaces_platform() {
+        use crate::HerdrEntry;
+        let data = HerdrData {
+            source: "demo data (test)".into(),
+            live: false,
+            terminals: vec![
+                HerdrEntry::new("t1 claude", "working (demo)"),
+                HerdrEntry::new("t2 codex", "blocked (demo)"),
+            ],
+            machines: vec![HerdrEntry::new("this machine", "demo")],
+            selected: Some("t1 claude".into()),
+            ..Default::default()
+        };
+        let n = parse_mod_source_with(
+            "import { agents, spaces, panes, theme, platform, props } from \"herdr\";\n\
+             export default text(platform() + ' ' + agents().length + ' '\n\
+               + agents()[1].status + ' ' + spaces()[0].status + ' '\n\
+               + spaces()[0].tabs.length + ' ' + panes().length + ' '\n\
+               + theme().accent + ' ' + JSON.stringify(props()));",
+            &data,
+        )
+        .unwrap();
+        assert_eq!(
+            n.text.as_deref(),
+            Some("rtui 2 blocked blocked 2 2 #39ff14 {}")
+        );
+        // Unsupported host APIs throw clearly, not silently.
+        let e = parse_mod_source(
+            "import { exec } from \"herdr\"; exec('ls'); export default text('x');",
+        )
+        .unwrap_err();
+        assert!(e.contains("not supported"), "{e}");
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn compat_example_mod_loads() {
+        use crate::HerdrEntry;
+        let data = HerdrData {
+            source: "demo data (test)".into(),
+            live: false,
+            terminals: vec![HerdrEntry::new("t1 claude", "working (demo)")],
+            machines: vec![HerdrEntry::new("this machine", "demo")],
+            ..Default::default()
+        };
+        let path = Path::new("../../mods/example-compat/mod.js");
+        let n = load_mod_with(path, &data).unwrap();
+        assert_eq!(n.kind, "v_flex");
+        let flat = format!("{n:?}");
+        assert!(flat.contains("herdr-app style, in cells (rtui)"), "{flat}");
+        assert!(flat.contains("t1 claude"), "{flat}");
+        assert!(flat.contains("Count (click me)"), "{flat}");
     }
 
 }

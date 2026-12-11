@@ -4,9 +4,10 @@
 //! The node vocabulary deliberately mirrors the gpui-shell / gpui-kit
 //! builder names herdr-app mods already use (`v_flex`, `h_flex`, `div`,
 //! `text`, `button`, `list`, `table`), plus `pty_pane` for a
-//! terminal-output pane, so a future compatibility
-//! adapter can feed the same mod to both clients. Pixel-ish values
-//! (`padding`, `gap`) are interpreted as terminal cells here.
+//! terminal-output pane. The gpui-shell compatibility layer in
+//! `loader` runs herdr-app-style fluent mods (`View` subclass,
+//! `.child()` chains, pixel styles) in cells: pixel-ish values
+//! (`padding`, `gap`) map to terminal cells here.
 //!
 //! Mod format (see `loader`): a `mod.js` ES module default-exporting
 //! a tree — or a render function for async/stateful mods, with
@@ -79,6 +80,20 @@ pub struct UiNode {
     /// A `pty_pane` the host has keyboard focus on (title marker).
     #[serde(default, skip_serializing_if = "is_false")]
     pub focused: bool,
+    /// Foreground color, `#rrggbb` (gpui `text_color` compat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg: Option<String>,
+    /// Background color, `#rrggbb` (gpui `bg` compat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dim: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub italic: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub underline: bool,
 }
 
 fn is_zero(n: &u16) -> bool { *n == 0 }
@@ -155,6 +170,12 @@ impl UiNode {
             lines: Vec::new(),
             scroll: 0,
             focused: false,
+            fg: None,
+            bg: None,
+            bold: false,
+            dim: false,
+            italic: false,
+            underline: false,
         }
     }
     fn container(kind: &str, children: Vec<UiNode>) -> Self {
@@ -173,6 +194,12 @@ impl UiNode {
             lines: Vec::new(),
             scroll: 0,
             focused: false,
+            fg: None,
+            bg: None,
+            bold: false,
+            dim: false,
+            italic: false,
+            underline: false,
         }
     }
     pub fn title(mut self, t: impl Into<String>) -> Self {

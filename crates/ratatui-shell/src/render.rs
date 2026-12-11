@@ -4,7 +4,7 @@
 
 use crate::UiNode;
 use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, Borders, List, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
@@ -32,6 +32,48 @@ pub fn action_at<'a>(hitboxes: &'a [Hitbox], x: u16, y: u16) -> Option<&'a str> 
     hitboxes.iter().rev().find(|h| h.contains(x, y)).map(|h| h.action.as_str())
 }
 
+/// Cell style from a node's compat style fields (`#rrggbb` fg/bg,
+/// bold/dim/italic/underline). Unparseable colors are ignored.
+fn node_style(node: &UiNode) -> Style {
+    fn hex(s: &str) -> Option<Color> {
+        let h = s.strip_prefix('#')?;
+        let v = u32::from_str_radix(h, 16).ok()?;
+        match h.len() {
+            3 => Some(Color::Rgb(
+                ((v >> 8) & 0xf) as u8 * 17,
+                ((v >> 4) & 0xf) as u8 * 17,
+                (v & 0xf) as u8 * 17,
+            )),
+            6 | 8 => Some(Color::Rgb(
+                (v >> 16) as u8,
+                (v >> 8) as u8,
+                v as u8,
+            )),
+            _ => None,
+        }
+    }
+    let mut style = Style::default();
+    if let Some(c) = node.fg.as_deref().and_then(hex) {
+        style = style.fg(c);
+    }
+    if let Some(c) = node.bg.as_deref().and_then(hex) {
+        style = style.bg(c);
+    }
+    if node.bold {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if node.dim {
+        style = style.add_modifier(Modifier::DIM);
+    }
+    if node.italic {
+        style = style.add_modifier(Modifier::ITALIC);
+    }
+    if node.underline {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    style
+}
+
 pub fn render(frame: &mut Frame, area: Rect, node: &UiNode) {
     render_with_hitboxes(frame, area, node, &mut Vec::new());
 }
@@ -49,6 +91,7 @@ pub fn render_with_hitboxes(frame: &mut Frame, area: Rect, node: &UiNode, hitbox
             let inner = if node.title.is_some() || node.padding > 0 {
                 let block = Block::default()
                     .borders(Borders::ALL)
+                    .style(node_style(node))
                     .title(node.title.clone().unwrap_or_default());
                 let inner = block.inner(area);
                 frame.render_widget(block, area);
@@ -57,6 +100,12 @@ pub fn render_with_hitboxes(frame: &mut Frame, area: Rect, node: &UiNode, hitbox
                     vertical: node.padding.min(1),
                 })
             } else {
+                if node.bg.is_some() {
+                    frame.render_widget(
+                        Block::default().style(node_style(node)),
+                        area,
+                    );
+                }
                 area
             };
             flex(frame, inner, node, Direction::Vertical, hitboxes);
@@ -64,6 +113,7 @@ pub fn render_with_hitboxes(frame: &mut Frame, area: Rect, node: &UiNode, hitbox
         "text" | "paragraph" => {
             frame.render_widget(
                 Paragraph::new(node.text.clone().unwrap_or_default())
+                    .style(node_style(node))
                     .wrap(Wrap { trim: false }),
                 area,
             );
@@ -80,7 +130,8 @@ pub fn render_with_hitboxes(frame: &mut Frame, area: Rect, node: &UiNode, hitbox
                 }
             }
             frame.render_widget(
-                Paragraph::new(label).style(Style::default().add_modifier(Modifier::BOLD)),
+                Paragraph::new(label)
+                    .style(node_style(node).add_modifier(Modifier::BOLD)),
                 area,
             );
         }
@@ -93,7 +144,7 @@ pub fn render_with_hitboxes(frame: &mut Frame, area: Rect, node: &UiNode, hitbox
             } else {
                 node.items.clone()
             };
-            let list = List::new(items);
+            let list = List::new(items).style(node_style(node));
             let list = match &node.title {
                 Some(t) => list.block(Block::default().borders(Borders::ALL).title(t.clone())),
                 None => list,
@@ -157,7 +208,12 @@ pub fn render_with_hitboxes(frame: &mut Frame, area: Rect, node: &UiNode, hitbox
 fn flex(frame: &mut Frame, area: Rect, node: &UiNode, dir: Direction, hitboxes: &mut Vec<Hitbox>) {
     if node.children.is_empty() {
         if let Some(t) = &node.text {
-            frame.render_widget(Paragraph::new(t.clone()).wrap(Wrap { trim: false }), area);
+            frame.render_widget(
+                Paragraph::new(t.clone())
+                    .style(node_style(node))
+                    .wrap(Wrap { trim: false }),
+                area,
+            );
         }
         return;
     }
