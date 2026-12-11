@@ -20,4 +20,7 @@ quickjs = ["dep:rquickjs"]
 
 [dependencies.rquickjs]
 version = "0.8"
+# "loader" = ES module resolver/loader hooks, for
+# `import { terminals } from "herdr"` etc. in mods.
+features = ["loader"]
 optional = true
