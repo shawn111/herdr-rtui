@@ -109,7 +109,7 @@ jobs:
         shell: bash
         run: |
           if [ "${{ matrix.android }}" = "true" ]; then
-            cargo build --release --workspace --features herdr-rtui/bindgen --target ${{ matrix.target }}
+            cargo build --release --workspace --no-default-features --target ${{ matrix.target }} # prebuilt Termux = JSON mods; full JS via install-termux.sh
           else
             cargo build --release --workspace --target ${{ matrix.target }}
           fi
