@@ -73,9 +73,25 @@ pub struct Snapshot {
     pub socket: Option<PathBuf>,
 }
 
+#[allow(dead_code)]
 pub fn socket_candidates() -> Vec<PathBuf> {
-    let session = std::env::var("HC_SESSION").unwrap_or_else(|_| "default".into());
+    socket_candidates_with(None, None)
+}
+
+/// Candidates with config/CLI overrides: explicit socket first,
+/// then $HC_SOCKET, then session-derived paths (session from
+/// override, else $HC_SESSION, else "default").
+pub fn socket_candidates_with(
+    socket_override: Option<&std::path::Path>,
+    session_override: Option<&str>,
+) -> Vec<PathBuf> {
+    let session = session_override
+        .map(str::to_string)
+        .unwrap_or_else(|| std::env::var("HC_SESSION").unwrap_or_else(|_| "default".into()));
     let mut out = Vec::new();
+    if let Some(p) = socket_override {
+        out.push(p.to_path_buf());
+    }
     if let Ok(p) = std::env::var("HC_SOCKET") {
         out.push(PathBuf::from(p));
     }
@@ -565,12 +581,21 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
 
 /// Live hc if a socket answers, otherwise clearly-labelled demo data.
 /// Never starts a server, never runs `hc` as a subprocess.
+#[allow(dead_code)]
 pub fn snapshot(force_demo: bool) -> Snapshot {
+    snapshot_with(force_demo, None, None)
+}
+
+pub fn snapshot_with(
+    force_demo: bool,
+    socket_override: Option<&std::path::Path>,
+    session_override: Option<&str>,
+) -> Snapshot {
     if force_demo {
         return demo_snapshot("--demo");
     }
     #[cfg(unix)]
-    for path in socket_candidates() {
+    for path in socket_candidates_with(socket_override, session_override) {
         if path.exists() {
             match rpc_over_socket(&path) {
                 Ok((terminals, machines)) => {

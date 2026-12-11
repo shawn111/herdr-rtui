@@ -1,0 +1,1003 @@
+//! herdr-app-like configuration.
+//!
+//! Verified against herdrdev/herdr-app master (2026-12-11):
+//! - App home: `$HERDR_APP_HOME`, else `$XDG_CONFIG_HOME/herdr-app`,
+//!   else `~/.config/herdr-app` (`src/mods.rs::app_dir`).
+//! - `settings.json` — the person (`src/settings.rs::Person`):
+//!   zoom, sounds, core, wsl, font/font_size/font_weight*,
+//!   font_ligatures, terminal_rtl, terminal_line_height,
+//!   terminal_cell_width, terminal_scroll_speed, ui_font,
+//!   telemetry, clipboard_write, copy_on_select, pane_scrollbars,
+//!   minimum_contrast, option_as_alt, appearance, updates, theme
+//!   (name or `{light, dark}`), colors (token -> `#rrggbb`),
+//!   layouts (per-layout choices), worktrees.directory.
+//! - `keys.json` — scoped chord -> command
+//!   (`defaults/keys.json`, `defaults/AGENTS.md` "Keys"): sections
+//!   `global`, `terminal`, `layout:<name>`, `mod:<name>`; chords
+//!   like `ctrl-shift-p`, `alt-j`, `cmd-,`; actions are command
+//!   strings (`agent.next`, `pane.go:down`), `send:<text>`,
+//!   `terminal`, or `{command, args}` objects.
+//! - `themes/<name>.json` — `{background, foreground, selection,
+//!   cursor?, ansi[16], colors?}`; presets graphite/ink/moss
+//!   (dark) and paper (light) with the palettes in
+//!   `src/settings.rs`.
+//! - `layouts/<name>.json` — whole-window tree; its root look
+//!   (theme/colors/font) cascades over settings.json. rtui reads
+//!   only the root look + which mods the layout references.
+//! - `mods/<name>/main.js` + `mod.json` (`place`, `size`,
+//!   `focusable`, `palette`, `link_handlers`, `overlay`).
+//!
+//! Legacy herdr (herdrdev/herdr, the TUI) verified separately:
+//! `~/.config/herdr/config.toml`, `[keys]` with a tmux-like prefix
+//! (default `ctrl+b`, `prefix+q` detach, `prefix+n/p` tabs,
+//! `prefix+h/j/k/l` pane focus, `prefix+v`/`prefix+minus` splits,
+//! `prefix+z` zoom, `prefix+b` sidebar, `prefix+?` help,
+//! `prefix+s` settings, `prefix+shift+r` reload config —
+//! `src/config/model.rs::KeysConfig::default`). rtui does not
+//! parse that TOML; the legacy bindings ship as a mod instead
+//! (`mods/legacy-hotkeys/`), using the mod hotkey API.
+//!
+//! rtui layering, per key: CLI flag > rtui home
+//! (`$HERDR_RTUI_HOME`, else `$XDG_CONFIG_HOME/herdr-rtui`, else
+//! `~/.config/herdr-rtui`) > herdr-app home > built-in defaults.
+//! The rtui home uses the same file names/format, plus rtui-only
+//! settings keys (`mod`, `layout`, `session`, `socket`,
+//! `sidebar_width`, `hotkeys` enable/disable/remap). Unknown keys
+//! are ignored and reported, never fatal; malformed files are
+//! reported and that layer falls back to defaults.
+
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Actions rtui can dispatch from a keybinding / mod hotkey.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Quit,
+    Refresh,
+    SelectNext,
+    SelectPrev,
+    SelectIndex(usize),
+    Focus,
+    Unfocus,
+    ToggleSidebar,
+    Help,
+    /// Reload config files (legacy `prefix+shift+r`).
+    ReloadConfig,
+    /// Named action with no rtui equivalent (reported, no-op).
+    Unsupported(String),
+}
+
+impl Action {
+    pub fn name(&self) -> String {
+        match self {
+            Action::Quit => "quit".into(),
+            Action::Refresh => "refresh".into(),
+            Action::SelectNext => "select_next".into(),
+            Action::SelectPrev => "select_prev".into(),
+            Action::SelectIndex(i) => format!("select_index:{}", i + 1),
+            Action::Focus => "focus".into(),
+            Action::Unfocus => "unfocus".into(),
+            Action::ToggleSidebar => "toggle_sidebar".into(),
+            Action::Help => "help".into(),
+            Action::ReloadConfig => "reload_config".into(),
+            Action::Unsupported(s) => format!("unsupported:{s}"),
+        }
+    }
+}
+
+/// Map a command/action string (herdr-app command, legacy action
+/// name, or rtui action name) to an rtui action.
+pub fn action_for_command(cmd: &str) -> Action {
+    let (name, arg) = match cmd.split_once(':') {
+        Some((n, a)) => (n, Some(a)),
+        None => (cmd, None),
+    };
+    match name {
+        // rtui names (mod hotkeys use these)
+        "quit" | "detach" => Action::Quit,
+        "refresh" => Action::Refresh,
+        "select_next" | "next" => Action::SelectNext,
+        "select_prev" | "previous" | "prev" => Action::SelectPrev,
+        "focus" => Action::Focus,
+        "unfocus" => Action::Unfocus,
+        "toggle_sidebar" => Action::ToggleSidebar,
+        "help" => Action::Help,
+        "reload_config" | "reload" => Action::ReloadConfig,
+        // herdr-app commands with an rtui equivalent
+        "window.close" | "app.quit" => Action::Quit,
+        "agent.next" | "tab.next" | "space.next" => Action::SelectNext,
+        "agent.prev" | "tab.prev" | "space.prev" => Action::SelectPrev,
+        "select_index" | "agent.select" | "tab.select" | "space.select" => arg
+            .and_then(|a| a.parse::<usize>().ok())
+            .filter(|i| *i >= 1)
+            .map(|i| Action::SelectIndex(i - 1))
+            .unwrap_or_else(|| Action::Unsupported(cmd.into())),
+        "pane.go" => match arg {
+            Some("down") | Some("right") => Action::SelectNext,
+            Some("up") | Some("left") => Action::SelectPrev,
+            _ => Action::Unsupported(cmd.into()),
+        },
+        "pane.focus" | "agent.focus" => Action::Focus,
+        "layout.toggle" => Action::ToggleSidebar,
+        "app.help" => Action::Help,
+        _ => Action::Unsupported(cmd.into()),
+    }
+}
+
+/// A parsed key chord. `prefix` means: after the prefix key
+/// (legacy herdr style, e.g. `prefix+q`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Chord {
+    pub prefix: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    /// cmd/super/meta/platform (herdr-app macOS spelling).
+    pub cmd: bool,
+    pub key: String,
+}
+
+impl Chord {
+    pub fn plain(key: &str) -> Chord {
+        Chord { prefix: false, ctrl: false, alt: false, shift: false, cmd: false, key: key.into() }
+    }
+    pub fn describe(&self) -> String {
+        let mut s = String::new();
+        if self.prefix {
+            s.push_str("prefix+");
+        }
+        if self.ctrl {
+            s.push_str("ctrl-");
+        }
+        if self.alt {
+            s.push_str("alt-");
+        }
+        if self.shift {
+            s.push_str("shift-");
+        }
+        if self.cmd {
+            s.push_str("cmd-");
+        }
+        s.push_str(&self.key);
+        s
+    }
+}
+
+/// Parse a chord in any of the three spellings:
+/// herdr-app `ctrl-shift-p` / `alt-j` / `cmd-,`,
+/// legacy `prefix+q` / `ctrl+b` / `prefix+shift+n` / `prefix+?`,
+/// rtui/plain `q`, `esc`, `enter`, `down`.
+pub fn parse_chord(spec: &str) -> Result<Chord, String> {
+    let spec = spec.trim().to_lowercase();
+    if spec.is_empty() {
+        return Err("empty key spec".into());
+    }
+    let mut chord = Chord::plain("");
+    let mut rest = spec.as_str();
+    if let Some(r) = rest.strip_prefix("prefix+") {
+        chord.prefix = true;
+        rest = r;
+    }
+    // Legacy '+'-joined modifiers, then herdr-app '-'-joined.
+    let mut parts: Vec<&str> = Vec::new();
+    for chunk in rest.split('+') {
+        // Keep a trailing '-' as the key itself (ctrl--, prefix+minus is named).
+        let mut segs: Vec<&str> = chunk.split('-').collect();
+        if chunk.ends_with('-') && segs.len() > 1 {
+            segs.pop();
+            segs.push("-");
+        }
+        parts.extend(segs.into_iter().filter(|s| !s.is_empty() || chunk == "-"));
+    }
+    if parts.is_empty() {
+        return Err(format!("bad key spec: {spec}"));
+    }
+    let (mods, key) = parts.split_at(parts.len() - 1);
+    for m in mods {
+        match *m {
+            "ctrl" | "control" => chord.ctrl = true,
+            "alt" | "option" | "opt" => chord.alt = true,
+            "shift" => chord.shift = true,
+            "cmd" | "command" | "super" | "meta" | "platform" | "win" => chord.cmd = true,
+            other => return Err(format!("unknown modifier {other} in key spec: {spec}")),
+        }
+    }
+    chord.key = normalize_key(key[0]);
+    if chord.key.is_empty() {
+        return Err(format!("bad key spec: {spec}"));
+    }
+    // A shifted printable implies shift (prefix+? is shift+/ on US
+    // layouts; crossterm reports '?' with SHIFT). Keep explicit
+    // shift for letters (prefix+shift+n == prefix+N).
+    if chord.key.chars().count() == 1 {
+        let c = chord.key.chars().next().unwrap();
+        if c.is_ascii_uppercase() {
+            chord.shift = true;
+            chord.key = c.to_ascii_lowercase().to_string();
+        }
+    }
+    Ok(chord)
+}
+
+fn normalize_key(k: &str) -> String {
+    match k {
+        "escape" => "esc".into(),
+        "return" => "enter".into(),
+        "minus" => "-".into(),
+        "plus" => "+".into(),
+        "space" => " ".into(),
+        "pgup" => "pageup".into(),
+        "pgdn" => "pagedown".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Cell palette resolved from theme + colors overrides.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Palette {
+    pub name: String,
+    pub background: String,
+    pub foreground: String,
+    pub chrome: String,
+    pub accent: String,
+    pub selection: String,
+    pub border: String,
+    pub dim: String,
+}
+
+impl Default for Palette {
+    fn default() -> Self {
+        preset_palette("graphite").unwrap()
+    }
+}
+
+fn hex(c: u32) -> String {
+    format!("#{c:06x}")
+}
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    [16, 8, 0].iter().fold(0, |acc, s| {
+        let (x, y) = (((a >> s) & 255) as f32, ((b >> s) & 255) as f32);
+        acc | (((x * (1.0 - t) + y * t).round() as u32) << s)
+    })
+}
+fn parse_hex(s: &str) -> Option<u32> {
+    let h = s.trim().trim_start_matches('#');
+    if h.len() >= 6 {
+        u32::from_str_radix(&h[..6], 16).ok()
+    } else {
+        None
+    }
+}
+
+/// Built-in presets, palettes verified from herdr-app
+/// `src/settings.rs` (graphite/ink/moss/paper).
+pub fn preset_palette(name: &str) -> Option<Palette> {
+    // (background, foreground, selection, accent=ansi4)
+    let (bg, fg, sel, accent) = match name {
+        "graphite" => (0x17191d, 0xd2d4d9, 0x394454, 0x96b2d7),
+        "ink" => (0x111720, 0xcdd6e4, 0x344861, 0x91b6ee),
+        "moss" => (0x151c19, 0xcdd7ce, 0x354a40, 0x99b9cd),
+        "paper" => (0xffffff, 0x25272c, 0xcfdcf5, 0x1f62d0),
+        _ => return None,
+    };
+    let light = name == "paper";
+    Some(Palette {
+        name: name.into(),
+        background: hex(bg),
+        foreground: hex(fg),
+        chrome: hex(if light { mix(bg, 0xe8e8e2, 0.6) } else { mix(bg, 0, 0.32) }),
+        accent: hex(accent),
+        selection: hex(sel),
+        border: hex(mix(bg, fg, 0.25)),
+        dim: hex(mix(bg, fg, 0.45)),
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModInfo {
+    pub name: String,
+    pub dir: PathBuf,
+    pub main: Option<PathBuf>,
+    pub place: Option<String>,
+    pub size: Option<f64>,
+    pub focusable: bool,
+    pub manifest_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Report {
+    /// Settings keys rtui applied.
+    pub applied: Vec<String>,
+    /// Recognized herdr-app keys with no cell equivalent.
+    pub recognized: Vec<String>,
+    /// Unknown keys, ignored.
+    pub unknown: Vec<String>,
+    /// Keybindings accepted (chord -> action, with source).
+    pub bindings: Vec<String>,
+    /// Keybindings with no rtui equivalent / bad specs.
+    pub bindings_ignored: Vec<String>,
+    pub errors: Vec<String>,
+    pub sources: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub app_home: PathBuf,
+    pub rtui_home: PathBuf,
+    pub palette: Palette,
+    pub sidebar_width: u16,
+    pub sidebar_visible: bool,
+    /// Default mod path from config/discovery, if any.
+    pub default_mod: Option<PathBuf>,
+    pub session: Option<String>,
+    pub socket: Option<PathBuf>,
+    /// Prefix chord (legacy style), default ctrl+b.
+    pub prefix: Chord,
+    /// chord -> action, later layers win.
+    pub bindings: BTreeMap<Chord, Action>,
+    /// Mod hotkeys disabled by config (`hotkeys: false` or
+    /// `hotkeys: {"disable": [...]}` / remap entries).
+    pub hotkeys_enabled: bool,
+    pub hotkey_remap: BTreeMap<String, String>,
+    pub mods: Vec<ModInfo>,
+    pub report: Report,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            app_home: PathBuf::new(),
+            rtui_home: PathBuf::new(),
+            palette: Palette::default(),
+            sidebar_width: 30,
+            sidebar_visible: true,
+            default_mod: None,
+            session: None,
+            socket: None,
+            prefix: parse_chord("ctrl+b").unwrap(),
+            bindings: BTreeMap::new(),
+            hotkeys_enabled: true,
+            hotkey_remap: BTreeMap::new(),
+            mods: Vec::new(),
+            report: Report::default(),
+        }
+    }
+}
+
+/// CLI overrides that beat every config layer.
+#[derive(Debug, Default, Clone)]
+pub struct Overrides {
+    pub config_file: Option<PathBuf>,
+    pub app_home: Option<PathBuf>,
+    pub rtui_home: Option<PathBuf>,
+    pub theme: Option<String>,
+    pub session: Option<String>,
+    pub socket: Option<PathBuf>,
+    pub no_config: bool,
+}
+
+fn env_path(var: &str) -> Option<PathBuf> {
+    std::env::var(var).ok().filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+pub fn app_home(over: &Overrides) -> PathBuf {
+    if let Some(p) = &over.app_home {
+        return p.clone();
+    }
+    if let Some(p) = env_path("HERDR_APP_HOME") {
+        return p;
+    }
+    let base = env_path("XDG_CONFIG_HOME")
+        .unwrap_or_else(|| env_path("HOME").unwrap_or_default().join(".config"));
+    base.join("herdr-app")
+}
+
+pub fn rtui_home(over: &Overrides) -> PathBuf {
+    if let Some(p) = &over.rtui_home {
+        return p.clone();
+    }
+    if let Some(p) = env_path("HERDR_RTUI_HOME") {
+        return p;
+    }
+    let base = env_path("XDG_CONFIG_HOME")
+        .unwrap_or_else(|| env_path("HOME").unwrap_or_default().join(".config"));
+    base.join("herdr-rtui")
+}
+
+const APPLIED_KEYS: &[&str] = &[
+    "theme", "appearance", "colors", "layout", "mod", "session", "socket",
+    "sidebar_width", "hotkeys", "prefix",
+];
+const RECOGNIZED_KEYS: &[&str] = &[
+    "zoom", "sounds", "core", "wsl", "font", "font_size", "font_weight",
+    "font_weight_bold", "font_ligatures", "terminal_rtl",
+    "terminal_line_height", "terminal_cell_width", "terminal_scroll_speed",
+    "ui_font", "telemetry", "clipboard_write", "copy_on_select",
+    "pane_scrollbars", "minimum_contrast", "option_as_alt", "updates",
+    "layouts", "worktrees",
+];
+
+fn read_json_file(path: &Path, report: &mut Report) -> Option<Map<String, Value>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(map)) => {
+            report.sources.push(path.display().to_string());
+            Some(map)
+        }
+        Ok(_) => {
+            report.errors.push(format!("{}: expected a JSON object", path.display()));
+            None
+        }
+        Err(e) => {
+            report.errors.push(format!("{}: {e}", path.display()));
+            None
+        }
+    }
+}
+
+fn merge_into(dst: &mut Map<String, Value>, src: Map<String, Value>) {
+    for (k, v) in src {
+        // colors merge per token; everything else: later layer wins.
+        if k == "colors" {
+            if let (Some(Value::Object(d)), Value::Object(s)) = (dst.get_mut("colors"), &v) {
+                for (ck, cv) in s {
+                    d.insert(ck.clone(), cv.clone());
+                }
+                continue;
+            }
+        }
+        dst.insert(k, v);
+    }
+}
+
+fn discover_mods(home: &Path) -> Vec<ModInfo> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(home.join("mods")) else {
+        return out;
+    };
+    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    for dir in dirs {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let main = dir.join("main.js");
+        let manifest = dir.join("mod.json");
+        if !main.is_file() && !manifest.is_file() {
+            continue;
+        }
+        let mut info = ModInfo {
+            name,
+            main: main.is_file().then_some(main),
+            dir: dir.clone(),
+            ..Default::default()
+        };
+        if let Ok(text) = std::fs::read_to_string(&manifest) {
+            match serde_json::from_str::<Value>(&text) {
+                Ok(v) => {
+                    info.place = v.get("place").and_then(|x| x.as_str()).map(str::to_string);
+                    info.size = v.get("size").and_then(|x| x.as_f64());
+                    info.focusable = v.get("focusable").and_then(|x| x.as_bool()).unwrap_or(false);
+                }
+                Err(e) => info.manifest_error = Some(format!("mod.json: {e}")),
+            }
+        }
+        out.push(info);
+    }
+    out
+}
+
+impl Config {
+    pub fn load(over: &Overrides) -> Config {
+        let mut cfg = Config {
+            app_home: app_home(over),
+            rtui_home: rtui_home(over),
+            ..Default::default()
+        };
+        if over.no_config {
+            cfg.report.sources.push("(--no-config)".into());
+            cfg.apply_cli(over);
+            return cfg;
+        }
+        // settings.json: app home, then rtui home, then --config file.
+        let mut settings = Map::new();
+        for path in [
+            cfg.app_home.join("settings.json"),
+            cfg.rtui_home.join("settings.json"),
+        ] {
+            if let Some(map) = read_json_file(&path, &mut cfg.report) {
+                merge_into(&mut settings, map);
+            }
+        }
+        if let Some(path) = &over.config_file {
+            match read_json_file(path, &mut cfg.report) {
+                Some(map) => merge_into(&mut settings, map),
+                None if !path.exists() => cfg
+                    .report
+                    .errors
+                    .push(format!("{}: not found", path.display())),
+                None => {}
+            }
+        }
+        cfg.apply_settings(&settings);
+        // keys.json: same layering, merged per section+chord.
+        let mut keys = Map::new();
+        for path in [cfg.app_home.join("keys.json"), cfg.rtui_home.join("keys.json")] {
+            if let Some(map) = read_json_file(&path, &mut cfg.report) {
+                for (section, bindings) in map {
+                    let entry = keys
+                        .entry(section)
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let (Value::Object(dst), Value::Object(src)) = (entry, bindings) {
+                        for (chord, action) in src {
+                            dst.insert(chord, action);
+                        }
+                    }
+                }
+            }
+        }
+        cfg.apply_keys(&keys);
+        // Mod discovery: rtui home wins on name clash.
+        let mut mods = discover_mods(&cfg.app_home);
+        for m in discover_mods(&cfg.rtui_home) {
+            mods.retain(|x| x.name != m.name);
+            mods.push(m);
+        }
+        mods.sort_by(|a, b| a.name.cmp(&b.name));
+        cfg.mods = mods;
+        if cfg.default_mod.is_none() {
+            // A mod the layout/settings names, else first docked
+            // (place != none) mod with a view.
+            cfg.default_mod = cfg
+                .mods
+                .iter()
+                .find(|m| m.main.is_some() && m.place.as_deref() != Some("none"))
+                .and_then(|m| m.main.clone());
+        }
+        cfg.apply_cli(over);
+        cfg
+    }
+
+    fn apply_cli(&mut self, over: &Overrides) {
+        if let Some(theme) = &over.theme {
+            self.set_theme(theme, None);
+            self.report.applied.push(format!("theme={theme} (cli)"));
+        }
+        if let Some(s) = &over.session {
+            self.session = Some(s.clone());
+        }
+        if let Some(s) = &over.socket {
+            self.socket = Some(s.clone());
+        }
+    }
+
+    fn set_theme(&mut self, name: &str, appearance: Option<&str>) {
+        if let Some(p) = preset_palette(name) {
+            self.palette = p;
+            return;
+        }
+        // themes/<name>.json in rtui home, then app home.
+        for home in [self.rtui_home.clone(), self.app_home.clone()] {
+            let path = home.join("themes").join(format!("{name}.json"));
+            let mut report = Report::default();
+            if let Some(map) = read_json_file(&path, &mut report) {
+                let get = |k: &str| map.get(k).and_then(|v| v.as_str()).map(str::to_string);
+                if let (Some(bg), Some(fg)) = (get("background"), get("foreground")) {
+                    let bgv = parse_hex(&bg).unwrap_or(0);
+                    let fgv = parse_hex(&fg).unwrap_or(0xffffff);
+                    let ansi4 = map
+                        .get("ansi")
+                        .and_then(|a| a.get(4))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    self.palette = Palette {
+                        name: name.into(),
+                        chrome: hex(mix(bgv, 0, 0.32)),
+                        accent: ansi4.unwrap_or_else(|| fg.clone()),
+                        selection: get("selection").unwrap_or_else(|| hex(mix(bgv, fgv, 0.3))),
+                        border: hex(mix(bgv, fgv, 0.25)),
+                        dim: hex(mix(bgv, fgv, 0.45)),
+                        background: bg,
+                        foreground: fg,
+                    };
+                    if let Some(Value::Object(colors)) = map.get("colors") {
+                        self.apply_colors(colors);
+                    }
+                    return;
+                }
+                self.report
+                    .errors
+                    .push(format!("{}: theme needs background+foreground", path.display()));
+                return;
+            }
+        }
+        let _ = appearance;
+        self.report
+            .errors
+            .push(format!("theme {name:?} not found (preset or themes/{name}.json); keeping {}", self.palette.name));
+    }
+
+    fn apply_colors(&mut self, colors: &Map<String, Value>) {
+        for (token, value) in colors {
+            let Some(v) = value.as_str() else { continue };
+            match token.as_str() {
+                "background" | "canvas" | "surface" => self.palette.background = v.into(),
+                "foreground" | "terminal_foreground" | "text" => self.palette.foreground = v.into(),
+                "chrome" => self.palette.chrome = v.into(),
+                "accent" => self.palette.accent = v.into(),
+                "selection" | "selected" => self.palette.selection = v.into(),
+                "border" => self.palette.border = v.into(),
+                "dim" | "muted" => self.palette.dim = v.into(),
+                _ => {}
+            }
+        }
+    }
+
+    fn apply_settings(&mut self, settings: &Map<String, Value>) {
+        for key in settings.keys() {
+            if APPLIED_KEYS.contains(&key.as_str()) {
+                self.report.applied.push(key.clone());
+            } else if RECOGNIZED_KEYS.contains(&key.as_str()) {
+                self.report.recognized.push(key.clone());
+            } else {
+                self.report.unknown.push(key.clone());
+            }
+        }
+        let appearance = settings.get("appearance").and_then(|v| v.as_str());
+        // Layout root look cascades over settings (theme/colors).
+        let mut theme_name: Option<String> = match settings.get("theme") {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Object(pair)) => {
+                let half = if appearance == Some("light") { "light" } else { "dark" };
+                pair.get(half).and_then(|v| v.as_str()).map(str::to_string)
+            }
+            _ => None,
+        };
+        let mut layout_colors: Option<Map<String, Value>> = None;
+        if let Some(layout) = settings.get("layout").and_then(|v| v.as_str()) {
+            for home in [self.rtui_home.clone(), self.app_home.clone()] {
+                let path = home.join("layouts").join(format!("{layout}.json"));
+                let mut report = Report::default();
+                if let Some(map) = read_json_file(&path, &mut report) {
+                    self.report.sources.push(format!("layout {}", path.display()));
+                    if let Some(t) = map.get("theme").and_then(|v| v.as_str()) {
+                        theme_name = Some(t.to_string());
+                    }
+                    if let Some(Value::Object(c)) = map.get("colors") {
+                        layout_colors = Some(c.clone());
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(name) = theme_name {
+            self.set_theme(&name, appearance);
+        }
+        if let Some(Value::Object(colors)) = settings.get("colors") {
+            self.apply_colors(colors);
+        }
+        if let Some(colors) = &layout_colors {
+            self.apply_colors(colors);
+        }
+        if let Some(m) = settings.get("mod").and_then(|v| v.as_str()) {
+            // Name (mods/<name>/main.js) or path.
+            let as_path = PathBuf::from(m);
+            self.default_mod = Some(if as_path.extension().is_some() {
+                as_path
+            } else {
+                self.rtui_home.join("mods").join(m).join("main.js")
+            });
+        }
+        self.session = settings.get("session").and_then(|v| v.as_str()).map(str::to_string);
+        self.socket = settings.get("socket").and_then(|v| v.as_str()).map(PathBuf::from);
+        if let Some(w) = settings.get("sidebar_width").and_then(|v| v.as_u64()) {
+            self.sidebar_width = (w as u16).clamp(12, 60);
+        }
+        if let Some(p) = settings.get("prefix").and_then(|v| v.as_str()) {
+            match parse_chord(p) {
+                Ok(c) => self.prefix = c,
+                Err(e) => self.report.errors.push(format!("prefix: {e}")),
+            }
+        }
+        match settings.get("hotkeys") {
+            Some(Value::Bool(b)) => self.hotkeys_enabled = *b,
+            Some(Value::Object(map)) => {
+                if let Some(b) = map.get("enabled").and_then(|v| v.as_bool()) {
+                    self.hotkeys_enabled = b;
+                }
+                if let Some(Value::Object(remap)) = map.get("remap") {
+                    for (k, v) in remap {
+                        if let Some(v) = v.as_str() {
+                            // "prefix+q": "refresh" remaps, "": disables.
+                            self.hotkey_remap.insert(k.clone(), v.to_string());
+                        }
+                    }
+                }
+                if let Some(Value::Array(disable)) = map.get("disable") {
+                    for k in disable.iter().filter_map(|v| v.as_str()) {
+                        self.hotkey_remap.insert(k.to_string(), String::new());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_keys(&mut self, keys: &Map<String, Value>) {
+        // global first, then terminal/layout/mod sections override
+        // (rtui has one surface; specificity order documented).
+        let mut sections: Vec<&String> = keys.keys().collect();
+        sections.sort_by_key(|s| match s.as_str() {
+            "global" => 0,
+            _ if s.starts_with("layout:") => 1,
+            _ if s.starts_with("mod:") => 2,
+            "terminal" => 3,
+            _ => 4,
+        });
+        for section in sections {
+            let Some(Value::Object(bindings)) = keys.get(section) else {
+                continue;
+            };
+            for (spec, value) in bindings {
+                let cmd = match value {
+                    Value::String(s) => s.clone(),
+                    Value::Object(o) => match o.get("command").and_then(|v| v.as_str()) {
+                        Some(c) => c.to_string(),
+                        None => {
+                            self.report
+                                .bindings_ignored
+                                .push(format!("{section} {spec}: object without command"));
+                            continue;
+                        }
+                    },
+                    _ => {
+                        self.report
+                            .bindings_ignored
+                            .push(format!("{section} {spec}: not a string/object action"));
+                        continue;
+                    }
+                };
+                if cmd == "terminal" || cmd.starts_with("send:") {
+                    self.report
+                        .bindings_ignored
+                        .push(format!("{section} {spec} -> {cmd} (terminal input, not bound)"));
+                    continue;
+                }
+                let action = action_for_command(&cmd);
+                match parse_chord(spec) {
+                    Ok(chord) => {
+                        if matches!(action, Action::Unsupported(_)) {
+                            self.report
+                                .bindings_ignored
+                                .push(format!("{section} {spec} -> {cmd} (no rtui equivalent)"));
+                        } else {
+                            self.report
+                                .bindings
+                                .push(format!("{section} {} -> {}", chord.describe(), action.name()));
+                            self.bindings.insert(chord, action);
+                        }
+                    }
+                    Err(e) => self
+                        .report
+                        .bindings_ignored
+                        .push(format!("{section} {spec}: {e}")),
+                }
+            }
+        }
+    }
+
+    /// Resolve mod-registered hotkeys against config
+    /// enable/disable/remap. Returns (bindings, conflicts/ignored).
+    /// Config keys.json bindings win conflicts over mod hotkeys.
+    pub fn resolve_mod_hotkeys(
+        &self,
+        mod_hotkeys: &[(String, String)],
+    ) -> (BTreeMap<Chord, Action>, Vec<String>) {
+        let mut out = BTreeMap::new();
+        let mut notes = Vec::new();
+        if !self.hotkeys_enabled {
+            if !mod_hotkeys.is_empty() {
+                notes.push("mod hotkeys disabled by config (hotkeys: false)".into());
+            }
+            return (out, notes);
+        }
+        for (spec, action_name) in mod_hotkeys {
+            let remapped = self.hotkey_remap.get(spec);
+            let effective_action = match remapped {
+                Some(v) if v.is_empty() => {
+                    notes.push(format!("{spec}: disabled by config"));
+                    continue;
+                }
+                Some(v) => v.clone(),
+                None => action_name.clone(),
+            };
+            match parse_chord(spec) {
+                Ok(chord) => {
+                    let action = action_for_command(&effective_action);
+                    if matches!(action, Action::Unsupported(_)) {
+                        notes.push(format!("{spec} -> {effective_action}: unsupported action"));
+                    } else if self.bindings.contains_key(&chord) {
+                        notes.push(format!(
+                            "{} -> {}: shadowed by keys.json binding",
+                            chord.describe(),
+                            action.name()
+                        ));
+                    } else if out.contains_key(&chord) {
+                        notes.push(format!("{}: duplicate mod hotkey, first wins", chord.describe()));
+                    } else {
+                        out.insert(chord, action);
+                    }
+                }
+                Err(e) => notes.push(format!("{spec}: {e}")),
+            }
+        }
+        (out, notes)
+    }
+
+    pub fn print_report(&self) {
+        println!("config: app home {}", self.app_home.display());
+        println!("config: rtui home {}", self.rtui_home.display());
+        for s in &self.report.sources {
+            println!("config: read {s}");
+        }
+        println!(
+            "config: theme {} bg {} fg {} accent {}",
+            self.palette.name, self.palette.background, self.palette.foreground, self.palette.accent
+        );
+        println!("config: prefix {}", self.prefix.describe());
+        if !self.report.applied.is_empty() {
+            println!("config applied: {}", self.report.applied.join(", "));
+        }
+        if !self.report.recognized.is_empty() {
+            println!(
+                "config recognized (herdr-app, no cell equivalent): {}",
+                self.report.recognized.join(", ")
+            );
+        }
+        if !self.report.unknown.is_empty() {
+            println!("config unknown (ignored): {}", self.report.unknown.join(", "));
+        }
+        for b in &self.report.bindings {
+            println!("keybinding: {b}");
+        }
+        for b in &self.report.bindings_ignored {
+            println!("keybinding ignored: {b}");
+        }
+        for e in &self.report.errors {
+            println!("config error: {e}");
+        }
+        println!("mods discovered ({}):", self.mods.len());
+        for m in &self.mods {
+            println!(
+                "  {} ({}) place={} focusable={} main={}{}",
+                m.name,
+                m.dir.display(),
+                m.place.as_deref().unwrap_or("-"),
+                m.focusable,
+                m.main.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "-".into()),
+                m.manifest_error.as_ref().map(|e| format!(" error: {e}")).unwrap_or_default()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("herdr-rtui-config-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn chord_spellings() {
+        assert_eq!(parse_chord("ctrl-shift-p").unwrap().key, "p");
+        assert!(parse_chord("ctrl-shift-p").unwrap().ctrl);
+        let legacy = parse_chord("prefix+shift+n").unwrap();
+        assert!(legacy.prefix && legacy.shift && legacy.key == "n");
+        assert_eq!(parse_chord("prefix+?").unwrap().key, "?");
+        assert_eq!(parse_chord("prefix+minus").unwrap().key, "-");
+        assert_eq!(parse_chord("ctrl+b").unwrap(), parse_chord("ctrl-b").unwrap());
+        assert_eq!(parse_chord("alt-j").unwrap().key, "j");
+        assert!(parse_chord("hyper-x").is_err());
+        assert!(parse_chord("").is_err());
+    }
+
+    #[test]
+    fn precedence_and_report() {
+        let app = tmp("app");
+        let rtui = tmp("rtui");
+        write(&app.join("settings.json"), r##"{"theme":"ink","font":"JetBrains Mono","colors":{"accent":"#111111"},"bogus_key":1}"##);
+        write(&rtui.join("settings.json"), r##"{"theme":"moss","colors":{"accent":"#222222"},"sidebar_width":24,"session":"work"}"##);
+        write(&app.join("keys.json"), r#"{"global":{"alt-down":"agent.next","ctrl-shift-p":"app.palette"}}"#);
+        write(&rtui.join("keys.json"), r#"{"global":{"alt-down":"agent.prev"}}"#);
+        write(&app.join("mods/panel/main.js"), "export default v_flex([])");
+        write(&app.join("mods/panel/mod.json"), r#"{"place":"right","size":320,"focusable":true}"#);
+        let over = Overrides { app_home: Some(app), rtui_home: Some(rtui), ..Default::default() };
+        let cfg = Config::load(&over);
+        assert_eq!(cfg.palette.name, "moss", "rtui settings beat app settings");
+        assert_eq!(cfg.palette.accent, "#222222");
+        assert_eq!(cfg.sidebar_width, 24);
+        assert_eq!(cfg.session.as_deref(), Some("work"));
+        assert!(cfg.report.recognized.contains(&"font".to_string()));
+        assert!(cfg.report.unknown.contains(&"bogus_key".to_string()));
+        assert_eq!(
+            cfg.bindings.get(&parse_chord("alt-down").unwrap()),
+            Some(&Action::SelectPrev),
+            "rtui keys beat app keys"
+        );
+        assert!(cfg.report.bindings_ignored.iter().any(|b| b.contains("app.palette")));
+        assert_eq!(cfg.mods.len(), 1);
+        assert!(cfg.mods[0].focusable);
+        assert!(cfg.default_mod.as_ref().unwrap().ends_with("mods/panel/main.js"));
+        // CLI beats config.
+        let over = Overrides { theme: Some("paper".into()), ..over };
+        assert_eq!(Config::load(&over).palette.name, "paper");
+    }
+
+    #[test]
+    fn malformed_config_falls_back() {
+        let app = tmp("bad-app");
+        let rtui = tmp("bad-rtui");
+        write(&app.join("settings.json"), "{not json");
+        write(&rtui.join("keys.json"), "[1,2]");
+        let cfg = Config::load(&Overrides {
+            app_home: Some(app),
+            rtui_home: Some(rtui),
+            ..Default::default()
+        });
+        assert_eq!(cfg.palette.name, "graphite");
+        assert_eq!(cfg.report.errors.len(), 2, "{:?}", cfg.report.errors);
+    }
+
+    #[test]
+    fn theme_file_and_colors() {
+        let app = tmp("theme-app");
+        let rtui = tmp("theme-rtui");
+        write(
+            &app.join("themes/custom.json"),
+            r##"{"background":"#101010","foreground":"#eeeeee","selection":"#333333","ansi":["#000000","#111111","#222222","#333333","#445566","#555555","#666666","#777777","#888888","#999999","#aaaaaa","#bbbbbb","#cccccc","#dddddd","#eeeeee","#ffffff"],"colors":{"accent":"#ff8800"}}"##,
+        );
+        write(&app.join("settings.json"), r#"{"theme":{"light":"paper","dark":"custom"},"appearance":"dark"}"#);
+        let cfg = Config::load(&Overrides {
+            app_home: Some(app),
+            rtui_home: Some(rtui),
+            ..Default::default()
+        });
+        assert_eq!(cfg.palette.name, "custom");
+        assert_eq!(cfg.palette.background, "#101010");
+        assert_eq!(cfg.palette.accent, "#ff8800");
+    }
+
+    #[test]
+    fn mod_hotkey_resolution() {
+        let mut cfg = Config::default();
+        cfg.bindings.insert(parse_chord("prefix+q").unwrap(), Action::Refresh);
+        cfg.hotkey_remap.insert("prefix+n".into(), "refresh".into());
+        cfg.hotkey_remap.insert("prefix+p".into(), String::new());
+        let (bound, notes) = cfg.resolve_mod_hotkeys(&[
+            ("prefix+q".into(), "quit".into()),
+            ("prefix+n".into(), "select_next".into()),
+            ("prefix+p".into(), "select_prev".into()),
+            ("prefix+n".into(), "select_next".into()),
+            ("bogus-key".into(), "quit".into()),
+        ]);
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound.values().next(), Some(&Action::Refresh), "remapped");
+        assert!(notes.iter().any(|n| n.contains("shadowed")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("disabled")), "{notes:?}");
+        cfg.hotkeys_enabled = false;
+        let (bound, _) = cfg.resolve_mod_hotkeys(&[("prefix+q".into(), "quit".into())]);
+        assert!(bound.is_empty());
+    }
+}

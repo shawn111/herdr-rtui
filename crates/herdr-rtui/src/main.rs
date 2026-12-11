@@ -17,6 +17,7 @@
 //! refresh the snapshot + mods automatically, with reconnect
 //! backoff; demo mode has no subscription and says so.
 
+mod config;
 mod hc;
 
 use crossterm::event::{
@@ -28,7 +29,7 @@ use crossterm::terminal::{
 };
 use crossterm::ExecutableCommand;
 use ratatui::layout::{Constraint, Direction, Layout};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, Paragraph};
 use ratatui::{Frame, Terminal};
@@ -44,7 +45,13 @@ fn usage() -> &'static str {
      \n\
      USAGE:\n  herdr-rtui [--mod <path>] [--demo]\n  herdr-rtui --check [--mod <path>] [--demo]\n  herdr-rtui --snapshot [--mod <path>] [--demo]\n\
      \n\
-     OPTIONS:\n  --mod <path>   mod.js to render (default: mods/example/mod.js)\n  \
+     OPTIONS:\n  --mod <path>   mod.js to render (default: config mod, else mods/example/mod.js)\n  \
+     --config <path> rtui settings.json override file\n  \
+     --app-home <path> herdr-app home (default $HERDR_APP_HOME or ~/.config/herdr-app)\n  \
+     --theme <name> theme preset or themes/<name>.json\n  \
+     --session <name> hc session name\n  \
+     --socket <path> hc socket path\n  \
+     --no-config    ignore config files\n  \
      --demo         force demo sidebar data (ignore any hc socket)\n  \
      --check        no TTY: load mod, probe hc, print tree, exit\n  \
      --snapshot     no TTY: render one 100x30 frame as plain text, exit\n  \
@@ -57,18 +64,39 @@ fn usage() -> &'static str {
 }
 
 struct Args {
-    mod_path: PathBuf,
+    mod_path: Option<PathBuf>,
     demo: bool,
     check: bool,
     snapshot: bool,
+    overrides: config::Overrides,
+    /// Resolved after config load.
+    cfg: config::Config,
+}
+
+impl Args {
+    fn mod_path(&self) -> PathBuf {
+        self.mod_path
+            .clone()
+            .or_else(|| self.cfg.default_mod.clone())
+            .unwrap_or_else(|| PathBuf::from("mods/example/mod.js"))
+    }
+    fn snapshot(&self) -> hc::Snapshot {
+        hc::snapshot_with(
+            self.demo,
+            self.cfg.socket.as_deref(),
+            self.cfg.session.as_deref(),
+        )
+    }
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
     let mut a = Args {
-        mod_path: PathBuf::from("mods/example/mod.js"),
+        mod_path: None,
         demo: false,
         check: false,
         snapshot: false,
+        overrides: config::Overrides::default(),
+        cfg: config::Config::default(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -85,11 +113,31 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--snapshot" => a.snapshot = true,
             "--demo" => a.demo = true,
             "--mod" => {
-                a.mod_path = PathBuf::from(it.next().ok_or("--mod needs a path")?);
+                a.mod_path = Some(PathBuf::from(it.next().ok_or("--mod needs a path")?));
             }
+            "--config" => {
+                a.overrides.config_file =
+                    Some(PathBuf::from(it.next().ok_or("--config needs a path")?));
+            }
+            "--app-home" => {
+                a.overrides.app_home =
+                    Some(PathBuf::from(it.next().ok_or("--app-home needs a path")?));
+            }
+            "--theme" => {
+                a.overrides.theme = Some(it.next().ok_or("--theme needs a name")?);
+            }
+            "--session" => {
+                a.overrides.session = Some(it.next().ok_or("--session needs a name")?);
+            }
+            "--socket" => {
+                a.overrides.socket =
+                    Some(PathBuf::from(it.next().ok_or("--socket needs a path")?));
+            }
+            "--no-config" => a.overrides.no_config = true,
             other => return Err(format!("unknown argument: {other}\n\n{}", usage())),
         }
     }
+    a.cfg = config::Config::load(&a.overrides);
     Ok(Some(a))
 }
 
@@ -230,11 +278,20 @@ fn events_label<'a>(snap: &hc::Snapshot, feed_state: Option<&'a str>) -> &'a str
 }
 
 fn check(args: &Args) -> Result<(), String> {
-    let mut snap = hc::snapshot(args.demo);
+    let mut snap = args.snapshot();
     let app = App::default();
     refresh_output(&mut snap, app.selected);
-    let watcher = ModWatcher::new_with(args.mod_path.clone(), herdr_data(&snap, &app))?;
+    let mod_path = args.mod_path();
+    let watcher = ModWatcher::new_with(mod_path.clone(), herdr_data(&snap, &app))?;
     println!("herdr-rtui {VERSION} --check");
+    args.cfg.print_report();
+    let (hotkeys, notes) = args.cfg.resolve_mod_hotkeys(&watcher.hotkeys);
+    for (chord, action) in &hotkeys {
+        println!("mod hotkey: {} -> {}", chord.describe(), action.name());
+    }
+    for n in &notes {
+        println!("mod hotkey ignored: {n}");
+    }
     println!("hc: {}", snap.source);
     println!(
         "events: {}",
@@ -254,7 +311,7 @@ fn check(args: &Args) -> Result<(), String> {
     }
     println!(
         "mod: {} ({} nodes, root={}, kind={:?}, timers={})",
-        args.mod_path.display(),
+        mod_path.display(),
         watcher.node.count(),
         watcher.node.kind,
         watcher.kind(),
@@ -271,6 +328,16 @@ fn check(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn color(hex: &str) -> Color {
+    let h = hex.trim_start_matches('#');
+    if h.len() >= 6 {
+        if let Ok(v) = u32::from_str_radix(&h[..6], 16) {
+            return Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+        }
+    }
+    Color::Reset
+}
+
 fn draw(
     f: &mut Frame,
     snap: &hc::Snapshot,
@@ -279,6 +346,7 @@ fn draw(
     last_action: Option<&str>,
     app: &App,
     events_label: &str,
+    cfg: &config::Config,
 ) {
     hitboxes.clear();
     let rows = Layout::default()
@@ -287,7 +355,11 @@ fn draw(
         .split(f.area());
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(30), Constraint::Min(1)])
+        .constraints(if cfg.sidebar_visible {
+            [Constraint::Length(cfg.sidebar_width), Constraint::Min(1)]
+        } else {
+            [Constraint::Length(0), Constraint::Min(1)]
+        })
         .split(rows[0]);
 
     let mut items: Vec<Line> = snap
@@ -297,9 +369,12 @@ fn draw(
         .map(|(i, t)| {
             let marker = if i == app.selected { "> " } else { "  " };
             let style = if i == app.selected {
-                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-            } else {
                 Style::default()
+                    .fg(color(&cfg.palette.accent))
+                    .bg(color(&cfg.palette.selection))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color(&cfg.palette.foreground))
             };
             Line::from(Span::styled(format!("{marker}{}  {}", t.label, t.detail), style))
         })
@@ -312,9 +387,12 @@ fn draw(
                 .map(|m| Line::from(format!("  {}  {}", m.label, m.detail))),
         );
     }
-    let sidebar = List::new(items).block(
+    let sidebar = List::new(items)
+        .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.chrome)))
+        .block(
         Block::default()
             .borders(Borders::ALL)
+            .border_style(Style::default().fg(color(&cfg.palette.border)))
             .title(match (snap.live, app.focused) {
                 (true, true) => " terminals (hc) [pane focused] ",
                 (true, false) => " terminals (hc) ",
@@ -326,6 +404,8 @@ fn draw(
 
     let main_block = Block::default()
         .borders(Borders::ALL)
+        .border_style(Style::default().fg(color(&cfg.palette.border)))
+        .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.background)))
         .title(format!(" mod: {} ", watcher.path.display()));
     let inner = main_block.inner(cols[1]);
     f.render_widget(main_block, cols[1]);
@@ -356,7 +436,11 @@ fn draw(
         keys
     );
     f.render_widget(
-        Paragraph::new(status).style(Style::default().add_modifier(Modifier::REVERSED)),
+        Paragraph::new(status).style(
+            Style::default()
+                .fg(color(&cfg.palette.background))
+                .bg(color(&cfg.palette.accent)),
+        ),
         rows[1],
     );
 }
@@ -365,15 +449,15 @@ fn draw(
 /// Used by CI (GitHub Actions + asciinema) to prove the TUI draws,
 /// and to attach a readable snapshot artifact to the workflow run.
 fn snapshot(args: &Args) -> Result<(), String> {
-    let mut snap = hc::snapshot(args.demo);
+    let mut snap = args.snapshot();
     let app = App::default();
     refresh_output(&mut snap, app.selected);
-    let watcher = ModWatcher::new_with(args.mod_path.clone(), herdr_data(&snap, &app))?;
+    let watcher = ModWatcher::new_with(args.mod_path(), herdr_data(&snap, &app))?;
     let backend = ratatui::backend::TestBackend::new(100, 30);
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
     let mut hitboxes = Vec::new();
     terminal
-        .draw(|f| draw(f, &snap, &watcher, &mut hitboxes, None, &app, events_label(&snap, None)))
+        .draw(|f| draw(f, &snap, &watcher, &mut hitboxes, None, &app, events_label(&snap, None), &args.cfg))
         .map_err(|e| e.to_string())?;
     let buffer = terminal.backend().buffer().clone();
     for y in 0..buffer.area.height {
@@ -386,12 +470,44 @@ fn snapshot(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn run_tui(args: Args) -> Result<(), String> {
-    let mut snap = hc::snapshot(args.demo);
+fn chord_for_key(key: &crossterm::event::KeyEvent) -> Option<config::Chord> {
+    let name = match key.code {
+        KeyCode::Char(c) => c.to_ascii_lowercase().to_string(),
+        KeyCode::Esc => "esc".into(),
+        KeyCode::Enter => "enter".into(),
+        KeyCode::Tab => "tab".into(),
+        KeyCode::BackTab => "tab".into(),
+        KeyCode::Backspace => "backspace".into(),
+        KeyCode::Delete => "delete".into(),
+        KeyCode::Up => "up".into(),
+        KeyCode::Down => "down".into(),
+        KeyCode::Left => "left".into(),
+        KeyCode::Right => "right".into(),
+        KeyCode::Home => "home".into(),
+        KeyCode::End => "end".into(),
+        KeyCode::PageUp => "pageup".into(),
+        KeyCode::PageDown => "pagedown".into(),
+        KeyCode::F(n) => format!("f{n}"),
+        _ => return None,
+    };
+    Some(config::Chord {
+        prefix: false,
+        ctrl: key.modifiers.contains(KeyModifiers::CONTROL),
+        alt: key.modifiers.contains(KeyModifiers::ALT),
+        shift: key.modifiers.contains(KeyModifiers::SHIFT)
+            || matches!(key.code, KeyCode::BackTab),
+        cmd: key.modifiers.contains(KeyModifiers::SUPER)
+            || key.modifiers.contains(KeyModifiers::META),
+        key: name,
+    })
+}
+
+fn run_tui(mut args: Args) -> Result<(), String> {
+    let mut snap = args.snapshot();
     let mut app = App::default();
     app.clamp(snap.terminals.len());
     refresh_output(&mut snap, app.selected);
-    let mut watcher = ModWatcher::new_with(args.mod_path.clone(), herdr_data(&snap, &app))?;
+    let mut watcher = ModWatcher::new_with(args.mod_path(), herdr_data(&snap, &app))?;
     let mut hitboxes: Vec<Hitbox> = Vec::new();
     let mut last_action: Option<String> = None;
     // terminal.send results arrive here (sent off-thread: hc may
@@ -407,6 +523,7 @@ fn run_tui(args: Args) -> Result<(), String> {
     )> = None;
     let mut feed_state: Option<String> = None;
     let mut tick: u64 = 0;
+    let mut prefix_pending = false;
 
     enable_raw_mode().map_err(|e| e.to_string())?;
     let mut stdout: Stdout = std::io::stdout();
@@ -430,7 +547,7 @@ fn run_tui(args: Args) -> Result<(), String> {
                         .collect()
                 };
                 let selected_address = app.selected_address(&snap);
-                snap = hc::snapshot(args.demo);
+                snap = args.snapshot();
                 if let Some(address) = selected_address {
                     if let Some(i) =
                         snap.terminals.iter().position(|t| t.address == address)
@@ -517,6 +634,7 @@ fn run_tui(args: Args) -> Result<(), String> {
                         last_action.as_deref(),
                         &app,
                         events_label(&snap, feed_state.as_deref()),
+                        &args.cfg,
                     )
                 })
                 .map_err(|e| e.to_string())?;
@@ -534,7 +652,137 @@ fn run_tui(args: Args) -> Result<(), String> {
                         {
                             break;
                         }
-                        if app.focused {
+                        // Config keybindings + mod hotkeys (incl.
+                        // legacy prefix sequences) dispatch before
+                        // the built-in keys. While the pane is
+                        // focused, plain typing is never stolen:
+                        // only the prefix key and ctrl/alt/cmd
+                        // chords are intercepted.
+                        let mut quit = false;
+                        if let Some(chord) = chord_for_key(&key) {
+                            let (mod_bindings, _) =
+                                args.cfg.resolve_mod_hotkeys(&watcher.hotkeys);
+                            let lookup = |c: &config::Chord| {
+                                args.cfg
+                                    .bindings
+                                    .get(c)
+                                    .cloned()
+                                    .or_else(|| mod_bindings.get(c).cloned())
+                            };
+                            let has_prefix_bindings = args
+                                .cfg
+                                .bindings
+                                .keys()
+                                .chain(mod_bindings.keys())
+                                .any(|c| c.prefix);
+                            let mut action = None;
+                            if prefix_pending {
+                                prefix_pending = false;
+                                let mut pc = chord.clone();
+                                pc.prefix = true;
+                                // Shifted letters arrive as the
+                                // uppercase char with SHIFT; also
+                                // try without shift for symbols.
+                                action = lookup(&pc).or_else(|| {
+                                    let mut alt = pc.clone();
+                                    alt.shift = false;
+                                    lookup(&alt)
+                                });
+                                if action.is_none() {
+                                    last_action =
+                                        Some(format!("prefix: no binding for {}", pc.describe()));
+                                }
+                            } else if has_prefix_bindings && chord == args.cfg.prefix {
+                                prefix_pending = true;
+                                last_action = Some(format!(
+                                    "{} … (prefix)",
+                                    args.cfg.prefix.describe()
+                                ));
+                            } else if !app.focused
+                                || chord.ctrl
+                                || chord.alt
+                                || chord.cmd
+                            {
+                                action = lookup(&chord);
+                            }
+                            if let Some(action) = action {
+                                last_action = Some(action.name());
+                                match action {
+                                    config::Action::Quit => quit = true,
+                                    config::Action::Refresh => refresh_all!(),
+                                    config::Action::SelectNext => {
+                                        app.select_next(snap.terminals.len());
+                                        refresh_output(&mut snap, app.selected);
+                                        watcher.set_data(herdr_data(&snap, &app));
+                                    }
+                                    config::Action::SelectPrev => {
+                                        app.select_prev();
+                                        refresh_output(&mut snap, app.selected);
+                                        watcher.set_data(herdr_data(&snap, &app));
+                                    }
+                                    config::Action::SelectIndex(i) => {
+                                        if i < snap.terminals.len() {
+                                            app.selected = i;
+                                            refresh_output(&mut snap, app.selected);
+                                            watcher.set_data(herdr_data(&snap, &app));
+                                        }
+                                    }
+                                    config::Action::Focus => {
+                                        if app.focus(snap.terminals.len()) {
+                                            watcher.set_data(herdr_data(&snap, &app));
+                                        }
+                                    }
+                                    config::Action::Unfocus => {
+                                        app.unfocus();
+                                        watcher.set_data(herdr_data(&snap, &app));
+                                    }
+                                    config::Action::ToggleSidebar => {
+                                        args.cfg.sidebar_visible =
+                                            !args.cfg.sidebar_visible;
+                                    }
+                                    config::Action::Help => {
+                                        let mut keys: Vec<String> = args
+                                            .cfg
+                                            .bindings
+                                            .iter()
+                                            .chain(mod_bindings.iter())
+                                            .map(|(c, a)| {
+                                                format!("{}={}", c.describe(), a.name())
+                                            })
+                                            .collect();
+                                        keys.sort();
+                                        keys.dedup();
+                                        last_action = Some(format!(
+                                            "keys: q quit, r refresh, j/k select, Enter focus{}",
+                                            if keys.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!("; {}", keys.join(" "))
+                                            }
+                                        ));
+                                    }
+                                    config::Action::ReloadConfig => {
+                                        args.cfg =
+                                            config::Config::load(&args.overrides);
+                                        last_action = Some(format!(
+                                            "config reloaded (theme {})",
+                                            args.cfg.palette.name
+                                        ));
+                                        refresh_all!();
+                                    }
+                                    config::Action::Unsupported(name) => {
+                                        last_action =
+                                            Some(format!("unsupported: {name}"));
+                                    }
+                                }
+                            }
+                        }
+                        if quit {
+                            break;
+                        }
+                        if prefix_pending {
+                            // Swallow the prefix key itself.
+                        } else if app.focused {
                             match key.code {
                                 KeyCode::Esc => {
                                     app.unfocus();
@@ -691,10 +939,12 @@ mod tests {
         // Render-function mod with a 1s interval: --check and
         // --snapshot evaluate once, never wait for timers.
         let args = Args {
-            mod_path: PathBuf::from("../../mods/example-async/mod.js"),
+            mod_path: Some(PathBuf::from("../../mods/example-async/mod.js")),
             demo: true,
             check: true,
             snapshot: false,
+            overrides: config::Overrides { no_config: true, ..Default::default() },
+            cfg: config::Config::default(),
         };
         check(&args).unwrap();
         snapshot(&args).unwrap();
