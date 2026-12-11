@@ -117,6 +117,34 @@ pub fn render_with_hitboxes(frame: &mut Frame, area: Rect, node: &UiNode, hitbox
             };
             frame.render_widget(table, area);
         }
+        "pty_pane" => {
+            let term = node.terminal.clone().unwrap_or_else(|| "?".into());
+            let title = node.title.clone().unwrap_or_else(|| {
+                format!(" pty: {term}{} ", if node.focused { " [focused: type, Enter send, Esc unfocus]" } else { "" })
+            });
+            let block = Block::default().borders(Borders::ALL).title(title);
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            if inner.width == 0 || inner.height == 0 {
+                return;
+            }
+            if node.lines.is_empty() {
+                frame.render_widget(
+                    Paragraph::new("(no output yet)"),
+                    inner,
+                );
+                return;
+            }
+            // Tail view: last `height` lines, shifted up by scroll.
+            let height = inner.height as usize;
+            let end = node.lines.len().saturating_sub(node.scroll as usize);
+            let start = end.saturating_sub(height);
+            let visible: Vec<String> = node.lines[start..end]
+                .iter()
+                .map(|l| l.chars().take(inner.width as usize).collect())
+                .collect();
+            frame.render_widget(Paragraph::new(visible.join("\n")), inner);
+        }
         other => {
             frame.render_widget(
                 Paragraph::new(format!("<unsupported mod node: {other}>")),
@@ -151,7 +179,7 @@ fn flex(frame: &mut Frame, area: Rect, node: &UiNode, dir: Direction, hitboxes: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{button, list, table, text, v_flex};
+    use crate::{button, list, pty_pane, table, text, v_flex};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -203,5 +231,51 @@ mod tests {
         }
         assert_eq!(action_at(&hitboxes, 0, 0), None);
         assert_eq!(action_at(&[], 0, 0), None);
+    }
+    fn buffer_text(term: &Terminal<TestBackend>) -> String {
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn pty_pane_shows_tail_and_clips() {
+        let lines: Vec<String> = (1..=10)
+            .map(|i| format!("line{i} {}", "x".repeat(50)))
+            .collect();
+        let mut node = pty_pane("t1", lines);
+        let mut term = Terminal::new(TestBackend::new(30, 6)).unwrap();
+        term.draw(|f| render(f, f.area(), &node)).unwrap();
+        let buf = buffer_text(&term);
+        assert!(buf.contains("pty: t1"), "{buf}");
+        // Inner height 4: tail lines 7..=10, earlier lines clipped.
+        assert!(buf.contains("line10"), "{buf}");
+        assert!(buf.contains("line7"), "{buf}");
+        assert!(!buf.contains("line6"), "{buf}");
+        // Long lines are clipped to the pane, not wrapped.
+        assert!(!buf.contains(&"x".repeat(29)), "{buf}");
+
+        // Scrolling up shows older lines instead of the tail.
+        node.scroll = 4;
+        let mut term = Terminal::new(TestBackend::new(30, 6)).unwrap();
+        term.draw(|f| render(f, f.area(), &node)).unwrap();
+        let buf = buffer_text(&term);
+        assert!(buf.contains("line6"), "{buf}");
+        assert!(!buf.contains("line10"), "{buf}");
+
+        // Empty output is a placeholder, focused title is marked.
+        let mut node = pty_pane("t2", Vec::new());
+        node.focused = true;
+        let mut term = Terminal::new(TestBackend::new(60, 4)).unwrap();
+        term.draw(|f| render(f, f.area(), &node)).unwrap();
+        let buf = buffer_text(&term);
+        assert!(buf.contains("no output yet"), "{buf}");
+        assert!(buf.contains("focused"), "{buf}");
     }
 }

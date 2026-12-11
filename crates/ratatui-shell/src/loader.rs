@@ -19,11 +19,14 @@
 //!
 //! Virtual modules provided by the host:
 //! - `"herdr"` — named exports `terminals` / `machines` / `source` /
-//!   `live`, plus a default export object with the same four. They
-//!   read the host's current herdr-core snapshot
-//!   (`terminals()`/`machines()` -> `[{label, detail}, ...]`).
+//!   `live` / `selected` / `focused`, plus a default export object
+//!   with the same. They read the host's current herdr-core
+//!   snapshot (`terminals()` -> `[{label, detail, address,
+//!   output}, ...]`; `output` is recent output lines for
+//!   `pty_pane`, `selected()` the sidebar-selected address).
 //! - `"ratatui-shell"` — the builder functions (`v_flex`, `h_flex`,
-//!   `div`, `text`, `paragraph`, `button`, `list`, `table`) as named
+//!   `div`, `text`, `paragraph`, `button`, `list`, `table`,
+//!   `pty_pane`) as named
 //!   exports, plus a default export object with all of them.
 //! - `"gpui-kit"` and `"gpui-base"` — aliases exporting the same
 //!   builders, so mods written herdr-app style resolve here too.
@@ -153,14 +156,36 @@ globalThis.paragraph = (text, o={}) => ({type:"paragraph", text:String(text), ..
 globalThis.button = (text, on_click, o={}) => ({type:"button", text:String(text), on_click, ...o});
 globalThis.list = (items, o={}) => ({type:"list", items:items.map(String), ...o});
 globalThis.table = (rows, o={}) => ({type:"table", rows:rows.map(r=>r.map(String)), ...o});
+// pty_pane() | pty_pane("t1") | pty_pane({terminal:"t1", title, scroll, ...})
+// No terminal = host-selected, else first. Output lines are copied
+// from the host snapshot at evaluation time (refresh re-evaluates).
+globalThis.pty_pane = (arg, o={}) => {
+  const opts = (arg && typeof arg === "object") ? {...arg, ...o} : {...o};
+  const d = globalThis.__herdr_data || {};
+  const terms = d.terminals || [];
+  const wanted = (typeof arg === "string" ? arg : opts.terminal) || d.selected || (terms[0] && (terms[0].address || terms[0].label)) || "";
+  const term = terms.find(t => t.address === wanted || t.label === wanted)
+    || terms.find(t => t.label && t.label.startsWith(wanted + " "));
+  const {terminal: _t, ...rest} = opts;
+  return {type:"pty_pane", terminal: term ? (term.address || term.label) : String(wanted),
+          lines: term && term.output ? term.output.map(String) : [],
+          focused: !!d.focused && !!term && (term.address || term.label) === d.selected,
+          ...rest};
+};
 globalThis.herdr = (() => {
   const d = globalThis.__herdr_data || {};
-  const copy = rows => (rows || []).map(r => ({label: String(r.label ?? ""), detail: String(r.detail ?? "")}));
+  const copy = rows => (rows || []).map(r => ({
+    label: String(r.label ?? ""), detail: String(r.detail ?? ""),
+    address: String(r.address ?? ""),
+    output: (r.output || []).map(String),
+  }));
   return {
     terminals: () => copy(d.terminals),
     machines: () => copy(d.machines),
     source: () => String(d.source ?? ""),
     live: () => !!d.live,
+    selected: () => d.selected ?? null,
+    focused: () => !!d.focused,
   };
 })();
 "#;
@@ -174,7 +199,9 @@ export const terminals = () => globalThis.herdr.terminals();
 export const machines = () => globalThis.herdr.machines();
 export const source = () => globalThis.herdr.source();
 export const live = () => globalThis.herdr.live();
-export default { terminals, machines, source, live };
+export const selected = () => globalThis.herdr.selected();
+export const focused = () => globalThis.herdr.focused();
+export default { terminals, machines, source, live, selected, focused };
 "#;
 
 /// Source of the virtual builder modules (`"ratatui-shell"` and the
@@ -189,7 +216,8 @@ export const paragraph = globalThis.paragraph;
 export const button = globalThis.button;
 export const list = globalThis.list;
 export const table = globalThis.table;
-export default { v_flex, h_flex, div, text, paragraph, button, list, table };
+export const pty_pane = globalThis.pty_pane;
+export default { v_flex, h_flex, div, text, paragraph, button, list, table, pty_pane };
 "#;
 
 #[cfg(feature = "quickjs")]
@@ -533,6 +561,7 @@ mod tests {
                 HerdrEntry::new("t2 codex", "blocked (demo)"),
             ],
             machines: vec![HerdrEntry::new("this machine", "demo")],
+            ..Default::default()
         };
         let n = parse_mod_source_with(
             "export default v_flex([\n\
@@ -568,6 +597,7 @@ mod tests {
             live: false,
             terminals: vec![HerdrEntry::new("t1 claude", "working (demo)")],
             machines: vec![HerdrEntry::new("this machine", "demo")],
+            ..Default::default()
         };
         let n = parse_mod_source_with(
             "import { terminals, machines, source, live } from \"herdr\";\n\
@@ -752,6 +782,51 @@ mod tests {
         assert!(w.set_data(HerdrData::default()));
         assert!(w.node.items.is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn pty_pane_builder_embeds_host_output() {
+        let mut entry = crate::HerdrEntry::new("t1 claude", "working (demo)");
+        entry.address = "t1".into();
+        entry.output = vec!["$ echo hi".into(), "hi".into()];
+        let data = HerdrData {
+            terminals: vec![entry],
+            selected: Some("t1".into()),
+            focused: true,
+            ..Default::default()
+        };
+        // Import style, no argument: selected terminal, focused.
+        let n = parse_mod_source_with(
+            "import { pty_pane } from \"ratatui-shell\";\n\
+             import { selected, focused } from \"herdr\";\n\
+             export default pty_pane({weight: 3});",
+            &data,
+        )
+        .unwrap();
+        assert_eq!(n.kind, "pty_pane");
+        assert_eq!(n.terminal.as_deref(), Some("t1"));
+        assert_eq!(n.lines, vec!["$ echo hi", "hi"]);
+        assert!(n.focused);
+        assert_eq!(n.weight, 3);
+        // gpui alias + explicit terminal + scroll, global style.
+        let n = parse_mod_source_with(
+            "import { pty_pane } from \"gpui-kit\";\n\
+             export default pty_pane(\"t1\", {scroll: 1});",
+            &data,
+        )
+        .unwrap();
+        assert_eq!(n.scroll, 1);
+        assert_eq!(n.lines.len(), 2);
+        // Unknown terminal: empty pane, no crash.
+        let n = parse_mod_source_with(
+            "export default pty_pane(\"t99\");",
+            &data,
+        )
+        .unwrap();
+        assert_eq!(n.terminal.as_deref(), Some("t99"));
+        assert!(n.lines.is_empty());
+        assert!(!n.focused);
     }
 
     #[test]

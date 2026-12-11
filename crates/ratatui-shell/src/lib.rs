@@ -3,7 +3,8 @@
 //!
 //! The node vocabulary deliberately mirrors the gpui-shell / gpui-kit
 //! builder names herdr-app mods already use (`v_flex`, `h_flex`, `div`,
-//! `text`, `button`, `list`, `table`), so a future compatibility
+//! `text`, `button`, `list`, `table`), plus `pty_pane` for a
+//! terminal-output pane, so a future compatibility
 //! adapter can feed the same mod to both clients. Pixel-ish values
 //! (`padding`, `gap`) are interpreted as terminal cells here.
 //!
@@ -33,7 +34,8 @@ use serde::{Deserialize, Serialize};
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiNode {
-    /// v_flex | h_flex | div | text | paragraph | button | list | table
+    /// v_flex | h_flex | div | text | paragraph | button | list |
+    /// table | pty_pane
     #[serde(rename = "type")]
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,26 +63,58 @@ pub struct UiNode {
     /// (see `render::Hitbox` / `render::action_at`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_click: Option<String>,
+    /// Terminal address/name a `pty_pane` shows (e.g. "t1").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+    /// Output lines a `pty_pane` shows, oldest first. The host
+    /// supplies these via `HerdrData` (see `HerdrEntry::output`);
+    /// the JS `pty_pane` builder copies them into the node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
+    /// Lines a `pty_pane` is scrolled up from the bottom (0 = tail).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub scroll: u16,
+    /// A `pty_pane` the host has keyboard focus on (title marker).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub focused: bool,
 }
+
+fn is_zero(n: &u16) -> bool { *n == 0 }
+fn is_false(b: &bool) -> bool { !*b }
 
 /// One terminal/machine row handed to mods via the `herdr` global.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HerdrEntry {
     pub label: String,
     pub detail: String,
+    /// Address used with hc RPCs ("t7", a name, or "machine/t7").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub address: String,
+    /// Recent terminal output lines (oldest first), for `pty_pane`.
+    /// Empty until the host has read this terminal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output: Vec<String>,
 }
 
 impl HerdrEntry {
     pub fn new(label: impl Into<String>, detail: impl Into<String>) -> Self {
-        HerdrEntry { label: label.into(), detail: detail.into() }
+        HerdrEntry {
+            label: label.into(),
+            detail: detail.into(),
+            address: String::new(),
+            output: Vec::new(),
+        }
     }
 }
 
 /// Snapshot of herdr-core state handed to mods on load/reload/refresh.
 ///
 /// In JS this is exposed as:
-/// `herdr.terminals()` / `herdr.machines()` -> `[{label, detail}, ...]`,
-/// `herdr.source()` -> string, `herdr.live()` -> bool.
+/// `herdr.terminals()` / `herdr.machines()` ->
+/// `[{label, detail, address, output}, ...]`,
+/// `herdr.source()` -> string, `herdr.live()` -> bool,
+/// `herdr.selected()` -> selected terminal address or null,
+/// `herdr.focused()` -> bool (pane keyboard focus).
 /// `live` is false for clearly-labelled demo data.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HerdrData {
@@ -90,6 +124,12 @@ pub struct HerdrData {
     pub terminals: Vec<HerdrEntry>,
     #[serde(default)]
     pub machines: Vec<HerdrEntry>,
+    /// Address of the sidebar-selected terminal, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<String>,
+    /// Whether the selected terminal's pane has keyboard focus.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub focused: bool,
 }
 
 fn one() -> u16 {
@@ -109,6 +149,10 @@ impl UiNode {
             padding: 0,
             weight: 1,
             on_click: None,
+            terminal: None,
+            lines: Vec::new(),
+            scroll: 0,
+            focused: false,
         }
     }
     fn container(kind: &str, children: Vec<UiNode>) -> Self {
@@ -123,6 +167,10 @@ impl UiNode {
             padding: 0,
             weight: 1,
             on_click: None,
+            terminal: None,
+            lines: Vec::new(),
+            scroll: 0,
+            focused: false,
         }
     }
     pub fn title(mut self, t: impl Into<String>) -> Self {
@@ -173,6 +221,15 @@ pub fn button(label: impl Into<String>) -> UiNode {
 pub fn list(items: Vec<String>) -> UiNode {
     let mut n = UiNode::container("list", Vec::new());
     n.items = items;
+    n
+}
+/// A bordered pane showing one terminal's output lines.
+/// `scroll` is lines up from the bottom (0 = follow the tail).
+pub fn pty_pane(terminal: impl Into<String>, lines: Vec<String>) -> UiNode {
+    let mut n = UiNode::leaf("pty_pane", "");
+    n.text = None;
+    n.terminal = Some(terminal.into());
+    n.lines = lines;
     n
 }
 pub fn table(rows: Vec<Vec<String>>) -> UiNode {
