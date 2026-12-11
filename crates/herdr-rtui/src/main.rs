@@ -8,6 +8,14 @@
 //! plain-mode RPC; see hc.rs). Mouse: click mod buttons
 //! ("refresh" / "quit" actions). Mod file hot-reloads; mods read
 //! the current snapshot via the `herdr` global / "herdr" module.
+//! Async mods (render-function export + setTimeout/setInterval)
+//! are ticked every loop iteration; the event-poll timeout
+//! shrinks to the next timer deadline so they fire on time
+//! without blocking input. Live updates: when hc answers, a
+//! background thread holds `events.subscribe` on a dedicated
+//! plain-mode connection (see hc.rs) and relevant fact changes
+//! refresh the snapshot + mods automatically, with reconnect
+//! backoff; demo mode has no subscription and says so.
 
 mod hc;
 
@@ -212,6 +220,15 @@ fn refresh_output(snap: &mut hc::Snapshot, selected: usize) -> bool {
     }
 }
 
+/// Status-bar label for the live-updates feed.
+fn events_label<'a>(snap: &hc::Snapshot, feed_state: Option<&'a str>) -> &'a str {
+    if !snap.live {
+        "events: demo"
+    } else {
+        feed_state.unwrap_or("events: connecting…")
+    }
+}
+
 fn check(args: &Args) -> Result<(), String> {
     let mut snap = hc::snapshot(args.demo);
     let app = App::default();
@@ -219,6 +236,14 @@ fn check(args: &Args) -> Result<(), String> {
     let watcher = ModWatcher::new_with(args.mod_path.clone(), herdr_data(&snap, &app))?;
     println!("herdr-rtui {VERSION} --check");
     println!("hc: {}", snap.source);
+    println!(
+        "events: {}",
+        if snap.live {
+            "events.subscribe held by the TUI (not in --check)"
+        } else {
+            "demo (no subscription; TUI subscribes when live)"
+        }
+    );
     println!("terminals ({}):", snap.terminals.len());
     for t in &snap.terminals {
         println!("  {} — {} ({} output lines)", t.label, t.detail, t.output.len());
@@ -228,11 +253,16 @@ fn check(args: &Args) -> Result<(), String> {
         println!("  {} — {}", m.label, m.detail);
     }
     println!(
-        "mod: {} ({} nodes, root={})",
+        "mod: {} ({} nodes, root={}, kind={:?}, timers={})",
         args.mod_path.display(),
         watcher.node.count(),
-        watcher.node.kind
+        watcher.node.kind,
+        watcher.kind(),
+        watcher.timer_count()
     );
+    if watcher.timer_count() > 0 {
+        println!("mod timers: not waited on in --check (first render only)");
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&watcher.node).map_err(|e| e.to_string())?
@@ -248,6 +278,7 @@ fn draw(
     hitboxes: &mut Vec<Hitbox>,
     last_action: Option<&str>,
     app: &App,
+    events_label: &str,
 ) {
     hitboxes.clear();
     let rows = Layout::default()
@@ -305,10 +336,17 @@ fn draw(
     } else {
         "j/k select, Enter focus pane, q quit, r refresh, click buttons".to_string()
     };
+    let timers = if watcher.timer_count() > 0 {
+        format!(" | timers: {}", watcher.timer_count())
+    } else {
+        String::new()
+    };
     let status = format!(
-        " {} | mod reloads: {}{}{} | {} ",
+        " {} | {} | mod reloads: {}{}{}{} | {} ",
         snap.source,
+        events_label,
         watcher.reloads,
+        timers,
         last_action.map(|a| format!(" | action: {a}")).unwrap_or_default(),
         watcher
             .last_error
@@ -335,7 +373,7 @@ fn snapshot(args: &Args) -> Result<(), String> {
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
     let mut hitboxes = Vec::new();
     terminal
-        .draw(|f| draw(f, &snap, &watcher, &mut hitboxes, None, &app))
+        .draw(|f| draw(f, &snap, &watcher, &mut hitboxes, None, &app, events_label(&snap, None)))
         .map_err(|e| e.to_string())?;
     let buffer = terminal.backend().buffer().clone();
     for y in 0..buffer.area.height {
@@ -359,6 +397,15 @@ fn run_tui(args: Args) -> Result<(), String> {
     // terminal.send results arrive here (sent off-thread: hc may
     // wait seconds for a draft/quiet period before delivering).
     let (send_tx, send_rx) = std::sync::mpsc::channel::<String>();
+    // Live updates: background events.subscribe thread (live
+    // only; demo never subscribes). Feed is (re)spawned whenever
+    // the snapshot's socket appears/changes, stopped on demo.
+    let (events_tx, events_rx) = std::sync::mpsc::channel::<hc::LiveEvent>();
+    let mut feed: Option<(
+        PathBuf,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )> = None;
+    let mut feed_state: Option<String> = None;
     let mut tick: u64 = 0;
 
     enable_raw_mode().map_err(|e| e.to_string())?;
@@ -382,7 +429,15 @@ fn run_tui(args: Args) -> Result<(), String> {
                         .map(|t| (t.address.clone(), t.output.clone()))
                         .collect()
                 };
+                let selected_address = app.selected_address(&snap);
                 snap = hc::snapshot(args.demo);
+                if let Some(address) = selected_address {
+                    if let Some(i) =
+                        snap.terminals.iter().position(|t| t.address == address)
+                    {
+                        app.selected = i;
+                    }
+                }
                 // Keep demo echoes across a refresh.
                 for (address, output) in demo_output {
                     if let Some(t) = snap
@@ -396,14 +451,55 @@ fn run_tui(args: Args) -> Result<(), String> {
                 app.clamp(snap.terminals.len());
                 refresh_output(&mut snap, app.selected);
                 watcher.set_data(herdr_data(&snap, &app));
+                ensure_feed!();
             }};
         }
+        // Spawn/stop the events thread to match the snapshot.
+        macro_rules! ensure_feed {
+            () => {{
+                let want = if snap.live { snap.socket.clone() } else { None };
+                let have = feed.as_ref().map(|(s, _)| s.clone());
+                if want != have {
+                    if let Some((_, stop)) = feed.take() {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    feed_state = None;
+                    if let Some(socket) = want {
+                        let stop = std::sync::Arc::new(
+                            std::sync::atomic::AtomicBool::new(false),
+                        );
+                        #[cfg(unix)]
+                        hc::spawn_events(socket.clone(), events_tx.clone(), stop.clone());
+                        feed = Some((socket, stop));
+                    }
+                }
+            }};
+        }
+        ensure_feed!();
         loop {
             watcher.poll();
             tick += 1;
             // Poll the selected terminal's output ~1x/s when live.
             if snap.live && tick % 4 == 0 && refresh_output(&mut snap, app.selected) {
                 watcher.set_data(herdr_data(&snap, &app));
+            }
+            // Drain live-update notifications; coalesce a burst
+            // into one re-snapshot per loop tick (~4/s max).
+            let mut events_changed = false;
+            while let Ok(ev) = events_rx.try_recv() {
+                match ev {
+                    hc::LiveEvent::Subscribed => {
+                        feed_state = Some("events: live".into());
+                    }
+                    hc::LiveEvent::Changed(_) => events_changed = true,
+                    hc::LiveEvent::Disconnected(e) => {
+                        feed_state =
+                            Some(format!("events: reconnecting ({e})"));
+                    }
+                }
+            }
+            if events_changed {
+                refresh_all!();
             }
             while let Ok(msg) = send_rx.try_recv() {
                 last_action = Some(msg);
@@ -412,9 +508,25 @@ fn run_tui(args: Args) -> Result<(), String> {
                 }
             }
             terminal
-                .draw(|f| draw(f, &snap, &watcher, &mut hitboxes, last_action.as_deref(), &app))
+                .draw(|f| {
+                    draw(
+                        f,
+                        &snap,
+                        &watcher,
+                        &mut hitboxes,
+                        last_action.as_deref(),
+                        &app,
+                        events_label(&snap, feed_state.as_deref()),
+                    )
+                })
                 .map_err(|e| e.to_string())?;
-            if event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
+            // Wake for the next mod timer deadline (bounded, so
+            // input/clicks/PTY polling are never starved).
+            let poll_timeout = watcher
+                .next_timer_in()
+                .map(|d| d.clamp(Duration::from_millis(5), Duration::from_millis(250)))
+                .unwrap_or(Duration::from_millis(250));
+            if event::poll(poll_timeout).map_err(|e| e.to_string())? {
                 match event::read().map_err(|e| e.to_string())? {
                     Event::Key(key) => {
                         if key.code == KeyCode::Char('c')
@@ -505,6 +617,9 @@ fn run_tui(args: Args) -> Result<(), String> {
         Ok(())
     })();
 
+    if let Some((_, stop)) = &feed {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     disable_raw_mode().ok();
     terminal.backend_mut().execute(DisableMouseCapture).ok();
     terminal.backend_mut().execute(LeaveAlternateScreen).ok();
@@ -564,6 +679,21 @@ mod tests {
         assert!(output.iter().any(|l| l.contains("demo")), "{output:?}");
         // Other terminals untouched.
         assert!(!snap.terminals[1].output.iter().any(|l| l.contains("echo hi")));
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn check_and_snapshot_async_mod_terminate() {
+        // Render-function mod with a 1s interval: --check and
+        // --snapshot evaluate once, never wait for timers.
+        let args = Args {
+            mod_path: PathBuf::from("../../mods/example-async/mod.js"),
+            demo: true,
+            check: true,
+            snapshot: false,
+        };
+        check(&args).unwrap();
+        snapshot(&args).unwrap();
     }
 
     #[test]

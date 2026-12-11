@@ -23,6 +23,18 @@
 //!   CLOSE control it). Rendering that stream needs a VT
 //!   emulator, so this client polls `terminal.read` and submits
 //!   whole lines with `terminal.send` instead — see README.
+//! - Live updates (verified 2026-12-11, schema + schema/README.md
+//!   "Events"): `events.subscribe {}` (all filters optional:
+//!   `terminal`, `children_of`, `labels`, `docs`) replies
+//!   `{seq, terminals, channel}`; in plain mode `channel` is null
+//!   and "this connection now carries only notifications" — no
+//!   framed connection needed. Notifications are JSON-RPC without
+//!   an id: `event {seq, type, terminal, data}` (types created,
+//!   lost, restarted, keep, finished, removed, status, turn,
+//!   title, labels, size, foreground, doc), `heartbeat {seq}`
+//!   every 15 s, and `missed {seq, terminals}` + fresh snapshot
+//!   for a subscriber that fell behind. So a dedicated plain
+//!   connection per subscription is the documented shape.
 //!   `agents()`/`spaces()`/`terminals()` are herdr-app *mod* APIs
 //!   (`api/herdr.d.ts`), not hc RPC methods.
 //! - Socket: `$HC_SOCKET` overrides; else `$XDG_RUNTIME_DIR/herdr-core/
@@ -275,6 +287,237 @@ pub fn send_line(socket: &PathBuf, address: &str, text: &str) -> Result<(), Stri
     }
 }
 
+/// Messages from the live-updates thread to the TUI loop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LiveEvent {
+    /// `events.subscribe` reply received; notifications follow.
+    Subscribed,
+    /// A relevant fact changed (event type, or "missed").
+    /// The host re-snapshots rather than applying deltas, so a
+    /// missed snapshot and a normal event take the same path.
+    Changed(String),
+    /// Connection lost / subscribe failed; thread retries with
+    /// backoff. Carries a short reason for the status bar.
+    Disconnected(String),
+}
+
+/// Event types that change what the sidebar/mod shows. `size`,
+/// `foreground` (~2/s) and `doc` are not displayed, so they do
+/// not trigger a refresh — that keeps a busy core from making
+/// the host re-snapshot constantly.
+pub fn event_is_relevant(kind: &str) -> bool {
+    matches!(
+        kind,
+        "created" | "lost" | "restarted" | "keep" | "finished"
+            | "removed" | "status" | "turn" | "title" | "labels"
+    )
+}
+
+/// Classify one plain-mode notification line. Returns None for
+/// heartbeats, irrelevant events, and anything unparseable
+/// (a stray line must never kill the feed).
+pub fn classify_notification(line: &str) -> Option<LiveEvent> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    match v.get("method").and_then(Value::as_str) {
+        Some("event") => {
+            let kind = v
+                .get("params")
+                .and_then(|p| p.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if event_is_relevant(kind) {
+                Some(LiveEvent::Changed(kind.to_string()))
+            } else {
+                None
+            }
+        }
+        // Fell behind: fresh snapshot follows in params; the
+        // host re-snapshots anyway, same as any change.
+        Some("missed") => Some(LiveEvent::Changed("missed".into())),
+        _ => None, // heartbeat and anything else: liveness only
+    }
+}
+
+/// Reconnect backoff: double each failure, capped.
+pub fn next_backoff(current: Duration) -> Duration {
+    (current * 2).min(Duration::from_secs(10))
+}
+
+const EVENT_BACKOFF_START: Duration = Duration::from_millis(500);
+/// Heartbeats arrive every 15 s; silence well past that means a
+/// dead connection, so reconnect instead of waiting forever.
+const EVENT_SILENCE_LIMIT: Duration = Duration::from_secs(45);
+const EVENT_LINE_LIMIT: usize = 4 * 1024 * 1024;
+
+/// Spawn the live-updates thread: a dedicated plain-mode
+/// connection holding `events.subscribe {}` (documented shape —
+/// after the reply the connection carries only notifications).
+/// Reconnects with backoff until `stop` is set or the receiver
+/// goes away. Errors are reported, never panics.
+#[cfg(unix)]
+pub fn spawn_events(
+    socket: PathBuf,
+    tx: std::sync::mpsc::Sender<LiveEvent>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    spawn_events_with_backoff(socket, tx, stop, EVENT_BACKOFF_START)
+}
+
+#[cfg(unix)]
+fn spawn_events_with_backoff(
+    socket: PathBuf,
+    tx: std::sync::mpsc::Sender<LiveEvent>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    backoff_start: Duration,
+) -> std::thread::JoinHandle<()> {
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::Ordering;
+    std::thread::spawn(move || {
+        let mut backoff = backoff_start;
+        while !stop.load(Ordering::Relaxed) {
+            let outcome = (|| -> Result<(), String> {
+                let mut stream =
+                    UnixStream::connect(&socket).map_err(|e| e.to_string())?;
+                // Short read timeout so stop/silence are checked
+                // regularly instead of blocking on read forever.
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(500)))
+                    .ok();
+                let req = json!({"jsonrpc":"2.0","id":1,
+                    "method":"events.subscribe","params":{}});
+                writeln!(stream, "{req}").map_err(|e| e.to_string())?;
+                let mut reader = LineReader::new(
+                    stream.try_clone().map_err(|e| e.to_string())?,
+                );
+                // First line: the subscribe reply {seq, terminals}.
+                let reply = read_line_bounded(&mut reader, &stop)?;
+                let v: Value =
+                    serde_json::from_str(&reply).map_err(|e| e.to_string())?;
+                if let Some(err) = v.get("error") {
+                    return Err(format!("events.subscribe: {err}"));
+                }
+                if v.get("result").and_then(|r| r.get("seq")).is_none() {
+                    return Err("events.subscribe: reply has no seq".into());
+                }
+                if tx.send(LiveEvent::Subscribed).is_err() {
+                    return Ok(()); // host gone
+                }
+                backoff = backoff_start;
+                let mut last_heard = std::time::Instant::now();
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    match reader.read_line() {
+                        Ok(Some(line)) => {
+                            last_heard = std::time::Instant::now();
+                            if let Some(ev) = classify_notification(&line) {
+                                if tx.send(ev).is_err() {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            if last_heard.elapsed() > EVENT_SILENCE_LIMIT {
+                                return Err("no heartbeat for 45s".into());
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            })();
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            match outcome {
+                Ok(()) => break, // receiver gone / stopped cleanly
+                Err(e) => {
+                    if tx.send(LiveEvent::Disconnected(e)).is_err() {
+                        break;
+                    }
+                }
+            }
+            // Interruptible backoff sleep.
+            let deadline = std::time::Instant::now() + backoff;
+            while std::time::Instant::now() < deadline
+                && !stop.load(Ordering::Relaxed)
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            backoff = next_backoff(backoff);
+        }
+    })
+}
+
+/// Read one line, retrying through read timeouts until stop.
+/// Used for the subscribe reply (a wedged core must not hang quit).
+#[cfg(unix)]
+fn read_line_bounded(
+    reader: &mut LineReader,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<String, String> {
+    use std::sync::atomic::Ordering;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err("stopped".into());
+        }
+        match reader.read_line()? {
+            Some(line) => return Ok(line),
+            None if std::time::Instant::now() > deadline => {
+                return Err("events.subscribe: reply timed out".into());
+            }
+            None => {}
+        }
+    }
+}
+
+/// Line reader that keeps partial lines across read timeouts, so
+/// a notification split over TCP-like chunk boundaries (or a
+/// timeout mid-line) is never truncated.
+#[cfg(unix)]
+struct LineReader {
+    inner: BufReader<std::os::unix::net::UnixStream>,
+    partial: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl LineReader {
+    fn new(stream: std::os::unix::net::UnixStream) -> Self {
+        LineReader { inner: BufReader::new(stream), partial: Vec::new() }
+    }
+    /// Ok(Some(line)) full line, Ok(None) read timeout,
+    /// Err on EOF / IO error / over-long line.
+    fn read_line(&mut self) -> Result<Option<String>, String> {
+        use std::io::BufRead as _;
+        loop {
+            if let Some(pos) = self.partial.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.partial.drain(..=pos).collect();
+                return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+            }
+            if self.partial.len() > EVENT_LINE_LIMIT {
+                return Err("notification line too long".into());
+            }
+            match self.inner.fill_buf() {
+                Ok([]) => return Err("connection closed".into()),
+                Ok(buf) => {
+                    let buf = buf.to_vec();
+                    let n = buf.len();
+                    self.partial.extend_from_slice(&buf);
+                    self.inner.consume(n);
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+}
+
 pub fn demo_snapshot(reason: &str) -> Snapshot {
     Snapshot {
         source: format!("demo data ({reason})"),
@@ -437,6 +680,133 @@ mod tests {
         assert_eq!(requests[0]["params"]["lines"], 100);
         assert_eq!(requests[1]["params"]["terminal"], "t7");
         assert_eq!(requests[1]["params"]["text"], "echo hi");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn notification_classification() {
+        let ev = |s: &str| classify_notification(s);
+        assert_eq!(
+            ev(r#"{"jsonrpc":"2.0","method":"event","params":{"seq":42,"type":"status","terminal":"t7","data":{}}}"#),
+            Some(LiveEvent::Changed("status".into()))
+        );
+        assert_eq!(
+            ev(r#"{"jsonrpc":"2.0","method":"event","params":{"seq":43,"type":"created","terminal":"t8","data":{}}}"#),
+            Some(LiveEvent::Changed("created".into()))
+        );
+        // Heartbeat: liveness only.
+        assert_eq!(
+            ev(r#"{"jsonrpc":"2.0","method":"heartbeat","params":{"seq":42}}"#),
+            None
+        );
+        // Not displayed: no refresh churn.
+        for kind in ["foreground", "size", "doc"] {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","method":"event","params":{{"seq":1,"type":"{kind}","terminal":"t7","data":{{}}}}}}"#
+            );
+            assert_eq!(ev(&line), None, "{kind}");
+        }
+        // Fell behind: refresh like any change.
+        assert_eq!(
+            ev(r#"{"jsonrpc":"2.0","method":"missed","params":{"seq":57,"terminals":[]}}"#),
+            Some(LiveEvent::Changed("missed".into()))
+        );
+        assert_eq!(ev("not json"), None);
+        assert_eq!(ev(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#), None);
+    }
+
+    #[test]
+    fn backoff_doubles_and_caps() {
+        let mut b = Duration::from_millis(500);
+        b = next_backoff(b);
+        assert_eq!(b, Duration::from_secs(1));
+        for _ in 0..10 {
+            b = next_backoff(b);
+        }
+        assert_eq!(b, Duration::from_secs(10));
+    }
+
+    /// Mock hc: subscribe reply, then notifications, then drop
+    /// the connection; client must report Subscribed, relevant
+    /// changes only, Disconnected, then reconnect and resubscribe.
+    #[cfg(unix)]
+    #[test]
+    fn mock_socket_events_subscribe_and_reconnect() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let dir = std::env::temp_dir()
+            .join(format!("rtui-hc-events-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hc.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            // Connection 1: subscribe, notify, drop.
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            requests.push(serde_json::from_str::<Value>(&line).unwrap());
+            let mut w = stream;
+            writeln!(w, "{}", json!({"jsonrpc":"2.0","id":1,"result":
+                {"seq":41,"terminals":[],"channel":null}})).unwrap();
+            writeln!(w, "{}", json!({"jsonrpc":"2.0","method":"heartbeat",
+                "params":{"seq":41}})).unwrap();
+            writeln!(w, "{}", json!({"jsonrpc":"2.0","method":"event",
+                "params":{"seq":42,"type":"status","terminal":"t7",
+                "data":{"status":{"state":"blocked"}}}})).unwrap();
+            writeln!(w, "{}", json!({"jsonrpc":"2.0","method":"event",
+                "params":{"seq":43,"type":"foreground","terminal":"t7",
+                "data":null}})).unwrap();
+            writeln!(w, "{}", json!({"jsonrpc":"2.0","method":"missed",
+                "params":{"seq":57,"terminals":[]}})).unwrap();
+            drop(w);
+            drop(reader);
+            // Connection 2: the reconnect; subscribe again, hold
+            // open until the client goes away (stop flag).
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            requests.push(serde_json::from_str::<Value>(&line).unwrap());
+            let mut w = stream;
+            writeln!(w, "{}", json!({"jsonrpc":"2.0","id":1,"result":
+                {"seq":57,"terminals":[],"channel":null}})).unwrap();
+            // Block until client disconnects.
+            let mut sink = String::new();
+            let _ = reader.read_line(&mut sink);
+            requests
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_events_with_backoff(
+            path.clone(),
+            tx,
+            stop.clone(),
+            Duration::from_millis(10),
+        );
+        let recv = |rx: &std::sync::mpsc::Receiver<LiveEvent>| {
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("event within 5s")
+        };
+        assert_eq!(recv(&rx), LiveEvent::Subscribed);
+        assert_eq!(recv(&rx), LiveEvent::Changed("status".into()));
+        // foreground filtered out; missed is next.
+        assert_eq!(recv(&rx), LiveEvent::Changed("missed".into()));
+        assert!(matches!(recv(&rx), LiveEvent::Disconnected(_)));
+        // Reconnected + resubscribed automatically.
+        assert_eq!(recv(&rx), LiveEvent::Subscribed);
+        stop.store(true, Ordering::Relaxed);
+        drop(rx);
+        handle.join().unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        for req in &requests {
+            assert_eq!(req["method"], "events.subscribe");
+            assert_eq!(req["params"], json!({}));
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }
