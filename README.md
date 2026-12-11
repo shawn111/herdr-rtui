@@ -16,7 +16,10 @@ Watch it run: [herdr-rtui --demo on asciinema](https://asciinema.org/a/CNOACekh3
 if it is still unlinked, otherwise it may expire)
 
 **Documentation:** [user guide](docs/user-guide.md) (install, config,
-keys, mods, troubleshooting) · agent skill: `herdr-rtui --skill`
+keys, mods, troubleshooting) ·
+[gallery](https://shawn111.github.io/herdr-rtui/gallery.html)
+(every mod previewed from a real snapshot, incl. the six layout
+presets: Herdr / Terminals / Code / Board / Pasture / 1998) · agent skill: `herdr-rtui --skill`
 ([skills/herdr-rtui/SKILL.md](skills/herdr-rtui/SKILL.md)) ·
 `herdr-rtui --help` for grouped flags and examples.
 
@@ -101,6 +104,7 @@ and `mods/`; verify with `SHA256SUMS.txt`):
 | macOS Apple Silicon | `herdr-rtui-<tag>-aarch64-apple-darwin.tar.gz` |
 | macOS Intel | `herdr-rtui-<tag>-x86_64-apple-darwin.tar.gz` |
 | Windows x86_64 | `herdr-rtui-<tag>-x86_64-pc-windows-msvc.zip` |
+| Android arm64 (Termux) | `herdr-rtui-<tag>-aarch64-linux-android.tar.gz` |
 
 Platform notes, honestly: macOS talks to `hc` over the same Unix
 socket as Linux. On Windows there is no verified `hc` transport
@@ -108,7 +112,26 @@ yet (named pipe / TCP unverified), so the Windows build runs in
 clearly-labelled demo mode until that lands — mods, config, and
 the converter all work. Config home on Windows is
 `%USERPROFILE%\.config\herdr-app` / `herdr-rtui`, matching
-herdr-app's `~/.config` layout on every OS.
+herdr-app's `~/.config` layout on every OS. Termux (Android
+arm64) is Unix, so config homes, mods, mouse/touch clicks, and
+the `hc` Unix socket all work the same way; the Android archive
+is cross-built with the NDK (bionic, API 24+) and lands in the
+next release — it is not in v0.1.0. To build natively in Termux
+instead (also the fallback if the archive does not run on your
+device):
+
+```sh
+pkg install git
+git clone https://github.com/shawn111/herdr-rtui
+cd herdr-rtui
+sh scripts/install-termux.sh   # pkg rust+clang, build, install to $PREFIX/bin
+herdr-rtui --demo
+```
+
+Small phone screen: set `"sidebar_width": 18` (or lower) and
+`"border_style": "none"` in `~/.config/herdr-rtui/settings.json`
+for more room. See the user guide's Termux section for touch,
+OSC 52 copy, and reaching `hc` over SSH.
 
 Compiler-free / smallest build (JSON-tree mods only):
 
@@ -259,18 +282,26 @@ exactly what `convert-mod` exists to audit (below).
 `herdr` compat mappings: `agents()` is derived from terminals
 (status parsed from the snapshot; pane/space/tab synthesized),
 `spaces()` is one synthetic space with terminals as tabs,
-`panes()` is derived from terminals (cwd/branch null),
+`panes()` is derived from terminals (cwd from the record when
+present, branch null),
 `props()` is `{}`, `theme()` is a fixed rtui palette with the
 same token names, `platform()` returns `"rtui"` so a mod can
 branch, `shared`/`setShared` are in-memory only. Differences
 to know: rtui `focused()` is a bool (pane keyboard focus),
 herdr-app's returns an object|null; `machines()` entries carry
 both rtui (`label`/`detail`) and herdr-app (`name`/`layout`)
-fields. Host APIs with no rtui equivalent — `exec`, `hc`,
-`run` (app commands), `openOverlay`, `notify`, file pickers,
-`readTextFile`/`writeTextFile`, `nextCommand`, `watchFolder`,
-`terminalRows` — throw a clear "not supported in herdr-rtui"
-error if called, never silently pretend.
+fields. File/git access is read-only and bounded:
+`workdir()` / `files()` / `readFile()` / `gitStatus()` /
+`gitDiff()` operate on the selected terminal's working
+directory (labelled process-cwd fallback; demo fixture in
+`--demo`), paths guarded to the workdir/config homes, reads
+capped at 64 KiB — see `mods/files-diff/`. Compat
+`readTextFile` resolves through the same guard. Host APIs
+with no rtui equivalent — `exec`, `hc`, `run` (app commands),
+`openOverlay`, `notify`, file pickers, `writeTextFile`,
+`nextCommand`, `watchFolder`, `terminalRows` — throw a clear
+"not supported in herdr-rtui" error if called, never silently
+pretend.
 
 ### convert-mod: audit a herdr-app mod
 
@@ -449,7 +480,8 @@ with herdr-app's palettes, `{light, dark}` pairs with
 (accent/background/foreground/chrome/selection/border/dim), a
 named `layout`'s root theme/colors, default `mod` (name or
 path; else the first docked mod discovered in either home),
-`session`/`socket` for hc, `sidebar_width`, `prefix`, and
+`session`/`socket` for hc, `sidebar_width`, `prefix`,
+`border_style`/`padding` (below), and
 `hotkeys` enable/disable/remap (below). `keys.json` bindings
 whose command has an rtui equivalent dispatch live
 (`agent.next/prev/select`, `tab.next/prev/select`,
@@ -457,6 +489,25 @@ whose command has an rtui equivalent dispatch live
 `window.close`); the rest are listed as ignored in `--check`,
 not silently dropped. See `config.example.json` /
 `keys.example.json`.
+
+Pane borders are Zellij-style by default: rounded corners
+(`╭─╮│╰─╯`), the pane title embedded in the top border, the
+focused pane's border accent-colored and bold, unfocused panes
+dim. It is user-configurable, not hard-coded: set
+`"border_style": "rounded" | "plain" | "heavy" | "double" | "none"`
+in `settings.json` or pass `--border-style <style>` (invalid
+values are reported in `--check` and fall back to rounded).
+Border colors come from theme `colors`: `border` (unfocused)
+and `border_focus` (focused; defaults to `accent`). Margins
+are tight by default: 0 outer margin, no double borders (the
+sidebar's right border is the single separator), 0 vertical
+padding. `"padding": 0 | 1 | 2` (or `--padding <n>`) adds that
+many horizontal cells inside pane borders if you want air.
+`border_style` follows the herdr config pattern (snake_case
+key in `settings.json`, colors as tokens); it and the other
+rtui-only keys (`layout`, `mod`, `session`, `socket`,
+`sidebar_width`, `prefix`, `hotkeys`, `padding`) are extensions in the
+same file/format — see the audit table in the user guide.
 
 Not applied (recognized, reported): fonts/font sizes, sounds,
 zoom, terminal metrics/opacity/scroll speed, clipboard,
@@ -589,6 +640,18 @@ it only connects to an existing socket, with an 800 ms read timeout.
 2. **Attach streaming** — framed `terminal.attach` + a VT
    emulator / cell buffer in the pane (raw bytes, RESIZE, true
    keystrokes), replacing read polling.
+
+## Credits / inspiration
+
+- [Zellij](https://zellij.dev/) — a great terminal workspace
+  project; its pane border style (rounded corners, title in the
+  top border, focused pane highlighted) is the inspiration for
+  herdr-rtui's default borders above.
+- [herdr-app / herdr-core](https://herdr.dev/) — the app this
+  client complements on headless machines, and the source of the
+  config/mod formats rtui reads.
+- [Ratatui](https://ratatui.rs/) — the character-cell UI library
+  everything here is drawn with.
 
 ## How this was built — true vibe coding
 
