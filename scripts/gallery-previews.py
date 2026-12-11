@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Render gallery preview PNGs from real --snapshot output.
+
+Every mod under mods/ gets a snapshot: mods/*/mod.js plus the
+converter fixture mods/example-convert/input.js. Each mod is run as
+
+    herdr-rtui --snapshot --demo --no-config --mod <path>
+
+and the 100x30 text frame is drawn to assets/gallery/<name>.png
+with Pillow (pip install pillow). Re-run after changing a mod so
+the gallery previews stay honest.
+
+Usage: python3 scripts/gallery-previews.py [path-to-herdr-rtui]
+Default binary: target/debug/herdr-rtui
+"""
+import os
+import subprocess
+import sys
+
+from PIL import Image, ImageDraw, ImageFont
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
+    ROOT, "target/debug/herdr-rtui")
+
+FONT_CANDIDATES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+]
+SIZE = 14
+BG = (14, 19, 31)
+FG = (232, 236, 244)
+MUT = (122, 138, 165)
+GREEN = (57, 255, 20)
+CYAN = (0, 212, 255)
+RED = (255, 95, 86)
+AMBER = (255, 196, 64)
+BOX = set("┌┐└┘├┤┬┴┼─│╭╮╰╯═║┏┓┗┛┃━╔╗╚╝")
+WORDS = [("working", GREEN), ("blocked", RED), ("idle", AMBER),
+         ("DEMO", AMBER), ("demo", MUT), ("live", GREEN)]
+
+
+def mod_paths():
+    mods_dir = os.path.join(ROOT, "mods")
+    out = []
+    for name in sorted(os.listdir(mods_dir)):
+        for fname in ("mod.js", "input.js"):
+            rel = os.path.join("mods", name, fname)
+            if os.path.isfile(os.path.join(ROOT, rel)):
+                out.append((name, rel))
+                break
+    return out
+
+
+def colorize(line):
+    segs, i = [], 0
+    while i < len(line):
+        hit = next(((w, c) for w, c in WORDS
+                    if line.startswith(w, i)), None)
+        if hit:
+            segs.append(hit)
+            i += len(hit[0])
+        elif line[i] in BOX:
+            j = i
+            while j < len(line) and line[j] in BOX:
+                j += 1
+            segs.append((line[i:j], MUT))
+            i = j
+        elif line[i] in ">_#[]":
+            segs.append((line[i], GREEN if line[i] in ">#" else CYAN))
+            i += 1
+        else:
+            j = i
+            while (j < len(line) and line[j] not in BOX
+                   and line[j] not in ">_#[]"
+                   and not any(line.startswith(w, j) for w, _ in WORDS)):
+                j += 1
+            segs.append((line[i:j], FG))
+            i = j
+    return segs
+
+
+def main():
+    font_path = next((p for p in FONT_CANDIDATES if os.path.isfile(p)), None)
+    if not font_path:
+        sys.exit("no monospace font found; tried " + ", ".join(FONT_CANDIDATES))
+    font = ImageFont.truetype(font_path, SIZE)
+    cw, ch = font.getlength("M"), SIZE + 5
+    out_dir = os.path.join(ROOT, "assets/gallery")
+    os.makedirs(out_dir, exist_ok=True)
+    failed = []
+    for name, rel in mod_paths():
+        run = subprocess.run(
+            [BIN, "--snapshot", "--demo", "--no-config", "--mod", rel],
+            cwd=ROOT, capture_output=True, text=True, timeout=30)
+        if run.returncode != 0:
+            print(f"{name}: SNAPSHOT FAILED\n{run.stderr[:300]}")
+            failed.append(name)
+            continue
+        lines = run.stdout.rstrip("\n").split("\n")
+        cols = max(len(line) for line in lines)
+        pad = 6  # tight frame, Zellij-like: minimal outer margin
+        img = Image.new("RGB", (int(cols * cw) + pad * 2,
+                                int(len(lines) * ch) + pad * 2), BG)
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle([1, 1, img.width - 2, img.height - 2],
+                               radius=12, outline=(38, 50, 77), width=2)
+        for row, line in enumerate(lines):
+            x, y = pad, pad + row * ch
+            for text, color in colorize(line):
+                draw.text((x, y), text, font=font, fill=color)
+                x += cw * len(text)
+        path = os.path.join(out_dir, name + ".png")
+        img.save(path, optimize=True)
+        print(f"{name}: {cols}x{len(lines)} -> assets/gallery/{name}.png "
+              f"({os.path.getsize(path)} bytes)")
+    if failed:
+        sys.exit("failed: " + ", ".join(failed))
+
+
+if __name__ == "__main__":
+    main()
