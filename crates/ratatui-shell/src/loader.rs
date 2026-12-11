@@ -1,5 +1,5 @@
 //! Mod loading + hot reload (mtime polling; no watcher daemon, no
-//! extra dependency — cheap on a 2-core VM).
+//! extra dependency — cheap on small machines).
 //!
 //! MOD FORMAT — `mod.js` default-exports a UI tree. With the default
 //! `quickjs` feature it is real JavaScript evaluated by QuickJS
