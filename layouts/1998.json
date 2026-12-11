@@ -1,0 +1,27 @@
+{
+  "name": "1998",
+  "title": "1998 layout",
+  "theme": "graphite",
+  "colors": {
+    "background": "#008080",
+    "foreground": "#000000",
+    "chrome": "#c0c0c0",
+    "accent": "#000080",
+    "border": "#404040",
+    "selection": "#000080"
+  },
+  "root": {
+    "type": "column",
+    "children": [
+      {
+        "type": "mod",
+        "mod": "layout-1998",
+        "place": "main",
+        "focusable": true
+      }
+    ]
+  },
+  "mods": [
+    "layout-1998"
+  ]
+}

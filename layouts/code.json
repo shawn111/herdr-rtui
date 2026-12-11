@@ -1,0 +1,22 @@
+{
+  "name": "code",
+  "title": "Code layout",
+  "theme": "ink",
+  "colors": {
+    "accent": "#00d4ff"
+  },
+  "root": {
+    "type": "column",
+    "children": [
+      {
+        "type": "mod",
+        "mod": "layout-code",
+        "place": "main",
+        "focusable": true
+      }
+    ]
+  },
+  "mods": [
+    "layout-code"
+  ]
+}

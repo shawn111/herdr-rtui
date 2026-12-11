@@ -1,0 +1,22 @@
+{
+  "name": "board",
+  "title": "Board layout",
+  "theme": "graphite",
+  "colors": {
+    "accent": "#ffc440"
+  },
+  "root": {
+    "type": "column",
+    "children": [
+      {
+        "type": "mod",
+        "mod": "layout-board",
+        "place": "main",
+        "focusable": true
+      }
+    ]
+  },
+  "mods": [
+    "layout-board"
+  ]
+}

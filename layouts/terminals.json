@@ -1,0 +1,22 @@
+{
+  "name": "terminals",
+  "title": "Terminals layout",
+  "theme": "ink",
+  "colors": {
+    "accent": "#91b6ee"
+  },
+  "root": {
+    "type": "column",
+    "children": [
+      {
+        "type": "mod",
+        "mod": "layout-terminals",
+        "place": "main",
+        "focusable": true
+      }
+    ]
+  },
+  "mods": [
+    "layout-terminals"
+  ]
+}

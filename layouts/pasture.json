@@ -1,0 +1,23 @@
+{
+  "name": "pasture",
+  "title": "Pasture layout",
+  "theme": "moss",
+  "colors": {
+    "accent": "#39ff14",
+    "background": "#10241a"
+  },
+  "root": {
+    "type": "column",
+    "children": [
+      {
+        "type": "mod",
+        "mod": "layout-pasture",
+        "place": "main",
+        "focusable": true
+      }
+    ]
+  },
+  "mods": [
+    "layout-pasture"
+  ]
+}

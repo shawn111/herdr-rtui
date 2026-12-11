@@ -1,0 +1,22 @@
+{
+  "name": "herdr",
+  "title": "Herdr layout",
+  "theme": "graphite",
+  "colors": {
+    "accent": "#39ff14"
+  },
+  "root": {
+    "type": "column",
+    "children": [
+      {
+        "type": "mod",
+        "mod": "layout-herdr",
+        "place": "main",
+        "focusable": true
+      }
+    ]
+  },
+  "mods": [
+    "layout-herdr"
+  ]
+}
