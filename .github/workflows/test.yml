@@ -1,0 +1,39 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+# Terminal-only workspace: no GPU/X11/Wayland deps to install.
+# The default build compiles QuickJS (rquickjs), which needs a C
+# compiler — gcc is preinstalled on ubuntu-latest.
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --workspace
+
+      - name: Unit tests
+        run: cargo test --workspace
+
+      # Compiler-free / JSON-mod path must keep working too
+      # (this is the fallback for a VM without a C compiler).
+      - name: Build + test without QuickJS
+        run: |
+          cargo build --workspace --no-default-features
+          cargo test --workspace --no-default-features
+
+      - name: Smoke check (no TTY)
+        run: |
+          cargo run -p herdr-rtui -- --check --demo
+          cargo run -p herdr-rtui -- --version
