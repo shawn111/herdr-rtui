@@ -1,0 +1,66 @@
+name: snapshot
+
+on:
+  push:
+  workflow_dispatch:
+
+# Run the TUI in CI and take a snapshot of it:
+#  - snapshot.txt : one 100x30 frame rendered as plain text (--snapshot)
+#  - herdr-rtui.cast : an asciinema recording of the real TUI in a PTY
+# Both are uploaded as the `herdr-rtui-snapshot` artifact, and the
+# text snapshot is also printed to the job summary.
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install asciinema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y asciinema
+          asciinema --version
+
+      - name: Build
+        run: cargo build --workspace
+
+      - name: Text snapshot (no TTY)
+        run: |
+          ./target/debug/herdr-rtui --check --demo | tee check.txt
+          ./target/debug/herdr-rtui --snapshot --demo | tee snapshot.txt
+          {
+            echo '## herdr-rtui snapshot'
+            echo '```'
+            cat snapshot.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Asciinema recording of the TUI
+        run: |
+          # asciinema gives the TUI a real PTY. Feed it `q` after a
+          # couple of seconds so it draws a few frames, then quits.
+          # timeout is a backstop so CI can never hang on the TUI.
+          (sleep 3; printf 'q') | timeout 30 asciinema rec \
+            --cols 100 --rows 30 \
+            --title "herdr-rtui --demo" \
+            --command "./target/debug/herdr-rtui --demo" \
+            herdr-rtui.cast || true
+          ls -l herdr-rtui.cast
+          head -c 500 herdr-rtui.cast; echo
+
+      - name: Upload snapshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: herdr-rtui-snapshot
+          path: |
+            snapshot.txt
+            check.txt
+            herdr-rtui.cast
+          if-no-files-found: error
