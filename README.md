@@ -23,24 +23,27 @@ presets: Herdr / Terminals / Code / Board / Pasture / 1998) · agent skill: `her
 ([skills/herdr-rtui/SKILL.md](skills/herdr-rtui/SKILL.md)) ·
 `herdr-rtui --help` for grouped flags and examples.
 
-Status: **MVP scaffold, plus herdr bindings, click dispatch,
-ES module imports for mods, a PTY pane, async mods
-(render-function export + host-driven timers), live updates
-via `events.subscribe`, a gpui-shell compatibility layer for
-herdr-app-style mods, a `convert-mod` tool that reports
-what is supported / approximated / not supported, herdr-app-like
-config (`settings.json` / `keys.json` / themes / mods discovery),
-and legacy herdr prefix hotkeys as a mod.**
-It builds, tests pass, `--check` / `--snapshot` work. Mods can
-`import { terminals } from "herdr"`, import builders from
-`"ratatui-shell"` (or the `"gpui-kit"` / `"gpui-base"` aliases),
-import relative helper files, and mod buttons are mouse-clickable.
-The sidebar selects a terminal (j/k or arrows), Enter focuses its
-`pty_pane`, and typing + Enter submits a line to it.
-It has **not** been tested against a real `hc` (none on the build
-machine); the hc adapter was tested against a mock Unix socket
-speaking the documented protocol. Sidebar data is demo data unless
-an hc socket actually answers, and it is labelled as such.
+Status: **v0.2.0.** Sidebar + mod panel with Zellij-style connected
+borders, tab bar, and status bar; ES module imports for mods, a PTY
+pane, async mods, live updates via `events.subscribe`, a gpui-shell
+compatibility layer for herdr-app-style mods, a `convert-mod` tool
+that reports supported / approximated / not supported, herdr-app-like
+config, legacy prefix hotkeys, mouse select-and-copy, six layout
+presets, a files + git-diff viewer, an in-app changelog viewer, and
+23 example/layout mods, each snapshotted in CI and previewed in the
+gallery. Builds for Linux (glibc + musl), macOS (Apple Silicon +
+Intel), Windows x86_64, and Android arm64 (Termux; prebuilt archive
+is the no-QuickJS JSON-mod build, native build for full JS).
+Windows live-`hc` transport is not verified yet, so Windows runs in
+clearly-labelled demo mode for live data.
+
+Verified against a real `hc` (upstream 0.1.23): `--check` connected,
+`terminal.read` output in the pane, `terminal.send` executed from the
+focused pane, and live `events.subscribe` updates. When no hc socket
+answers, sidebar data is demo data and is labelled as such. Step-by-step
+instructions for every feature: the
+[user guide's feature index](docs/user-guide.md#feature-index-by-issue)
+and [feature tour](docs/user-guide.md#feature-tour-step-by-step).
 
 ## Layout
 
@@ -490,23 +493,31 @@ whose command has an rtui equivalent dispatch live
 not silently dropped. See `config.example.json` /
 `keys.example.json`.
 
-Pane borders are Zellij-style by default: rounded corners
+The layout is Zellij-style by default: a top tab bar (rounded
+active tab `╭ main ╮`), a bottom mode/help status bar
+(`NORMAL`/`PANE` pill, key hints, terminal count), and one
+connected pane frame — adjacent panes share a single border
+line with tee junctions (`├┤┬┴┼`), rounded corners
 (`╭─╮│╰─╯`), the pane title embedded in the top border, the
 focused pane's border accent-colored and bold, unfocused panes
-dim. It is user-configurable, not hard-coded: set
+dim. Hide the bars with `"show_tab_bar": false` /
+`"show_status_bar": false` in `settings.json` (or
+`--no-tab-bar` / `--no-status-bar`). It is user-configurable, not hard-coded: set
 `"border_style": "rounded" | "plain" | "heavy" | "double" | "none"`
 in `settings.json` or pass `--border-style <style>` (invalid
 values are reported in `--check` and fall back to rounded).
 Border colors come from theme `colors`: `border` (unfocused)
 and `border_focus` (focused; defaults to `accent`). Margins
-are tight by default: 0 outer margin, no double borders (the
-sidebar's right border is the single separator), 0 vertical
+are tight by default: 0 outer margin, no double borders
+(sidebar, mod panel, and flush mod panes share border lines;
+a mod's `gap > 0` keeps its authored spacing), 0 vertical
 padding. `"padding": 0 | 1 | 2` (or `--padding <n>`) adds that
 many horizontal cells inside pane borders if you want air.
 `border_style` follows the herdr config pattern (snake_case
 key in `settings.json`, colors as tokens); it and the other
 rtui-only keys (`layout`, `mod`, `session`, `socket`,
-`sidebar_width`, `prefix`, `hotkeys`, `padding`) are extensions in the
+`sidebar_width`, `prefix`, `hotkeys`, `padding`, `show_tab_bar`,
+`show_status_bar`) are extensions in the
 same file/format — see the audit table in the user guide.
 
 Not applied (recognized, reported): fonts/font sizes, sounds,
@@ -616,15 +627,17 @@ Verified 2026-12-11 against public master of
   `~/.local/state/herdr-core/<session>/`. Session from `$HC_SESSION`,
   default `default`.
 
+Verified live (upstream `hc` 0.1.23): `terminal.list` decoding,
+`terminal.read` polling, `terminal.send` line submit, and
+`events.subscribe` updates.
+
 Unverified / not claimed:
 
-- Anything against a live hc — `terminal.list` entry decoding,
-  `terminal.read`/`terminal.send` behaviour, and the framed
-  `terminal.attach` stream are implemented/tested only against the
-  schema, a mock socket, and demo data. The adapter decodes
-  defensively and falls back to raw JSON.
-- Invite expiry, non-admin peer rights. (`events.subscribe`
-  shapes are documented above; still not run against a live core.)
+- The framed `terminal.attach` stream (raw bytes + VT emulator) —
+  not implemented; the pane polls `terminal.read` and submits whole
+  lines. The adapter decodes defensively and falls back to raw JSON.
+- Windows live-`hc` transport (named pipe / TCP unverified) — demo
+  mode there. Invite expiry, non-admin peer rights.
 - Anything in the Google AI Mode proposal beyond the above
   (crate layout, compatibility claims) — treated as design input,
   not fact.
@@ -632,14 +645,13 @@ Unverified / not claimed:
 The adapter never starts an hc server and never shells out to `hc`;
 it only connects to an existing socket, with an 800 ms read timeout.
 
-## Next steps (not in this MVP)
+## Next steps
 
-1. **Live hc test** — `--check`, then fix entry decoding
-   to the real `terminal.list` shape; exercise the PTY pane's
-   `terminal.read` polling + `terminal.send` against a real core.
-2. **Attach streaming** — framed `terminal.attach` + a VT
+1. **Attach streaming** — framed `terminal.attach` + a VT
    emulator / cell buffer in the pane (raw bytes, RESIZE, true
    keystrokes), replacing read polling.
+2. **Windows live hc** — verify a named-pipe/TCP transport so the
+   Windows build leaves demo-only mode.
 
 ## Credits / inspiration
 
@@ -702,3 +714,7 @@ the next step, and it may break assumptions in the adapter. The
 vibe got it built; verification is what will make it real.
 
 — Shawn (shawn111), 2026-12-11
+
+Update: it was then tested against a real upstream `hc` 0.1.23
+(issue #3), shipped as v0.1.0, and grew to v0.2.0 — see the
+changelog. The vibe got it built; verification made it real.
