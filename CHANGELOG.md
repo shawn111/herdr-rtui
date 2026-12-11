@@ -1,12 +1,11 @@
 # Changelog
 
-## 0.1.0 — unreleased (gated on a real `hc` test)
+## 0.1.0 — 2026-12-11
 
-> **Release gate:** do not tag `v0.1.0` until herdr-rtui has been
-> verified against a real, running herdr-core (`hc`) — issue #3.
-> See [docs/release-checklist.md](docs/release-checklist.md).
-> Until then this section describes the intended first release, not
-> a published one.
+> Verified against a real, running herdr-core (`hc` 0.1.23 from
+> upstream, sha256-checked) on 2026-12-11: `--check` connected,
+> `terminal.read` output in the pane, `terminal.send` executed from
+> the focused pane, and live `events.subscribe` updates — issue #3.
 
 First release of herdr-rtui: a Ratatui terminal client for
 herdr-core (`hc`) that draws character cells only — no GPU, no
