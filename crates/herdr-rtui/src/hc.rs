@@ -38,8 +38,10 @@
 //!   `agents()`/`spaces()`/`terminals()` are herdr-app *mod* APIs
 //!   (`api/herdr.d.ts`), not hc RPC methods.
 //! - Socket: `$HC_SOCKET` overrides; else `$XDG_RUNTIME_DIR/herdr-core/
-//!   <session>.sock`, else `/run/user/<uid>/herdr-core/…`, else the
-//!   session state dir `~/.local/state/herdr-core/<session>/`.
+//!   <session>.sock`, else `$TMPDIR/herdr-core/…` (Termux: also
+//!   `$PREFIX/tmp/herdr-core/…`, no `/run/user` there), else
+//!   `/run/user/<uid>/herdr-core/…`, else the session state dir
+//!   `~/.local/state/herdr-core/<session>/`.
 //!   Session from `$HC_SESSION`, default `default` (docs/security.md).
 //!
 //! `terminals[]` entries are `Terminal` records in the schema
@@ -94,49 +96,92 @@ pub fn socket_candidates_with(
     socket_override: Option<&std::path::Path>,
     session_override: Option<&str>,
 ) -> Vec<PathBuf> {
-    #[cfg_attr(not(unix), allow(unused_variables))]
-    let session = session_override
-        .map(str::to_string)
-        .unwrap_or_else(|| std::env::var("HC_SESSION").unwrap_or_else(|_| "default".into()));
-    let mut out = Vec::new();
-    if let Some(p) = socket_override {
-        out.push(p.to_path_buf());
-    }
-    if let Ok(p) = std::env::var("HC_SOCKET") {
-        out.push(PathBuf::from(p));
-    }
-    // Derived socket paths are Unix-only; on Windows hc has no
-    // verified transport yet (named pipe / TCP unverified), so
-    // only explicit overrides are listed and snapshot() reports
-    // demo-only honestly instead of probing nonsense paths.
-    #[cfg(unix)]
-    if let Ok(x) = std::env::var("XDG_RUNTIME_DIR") {
-        out.push(PathBuf::from(x).join("herdr-core").join(format!("{session}.sock")));
-    }
     // /run/user/<uid> without a libc dep: read it from /proc/self.
     #[cfg(unix)]
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        if let Some(uid) = status
+    let uid = std::fs::read_to_string("/proc/self/status").ok().and_then(|status| {
+        status
             .lines()
             .find(|l| l.starts_with("Uid:"))
-            .and_then(|l| l.split_whitespace().nth(1))
-        {
-            out.push(
-                PathBuf::from(format!("/run/user/{uid}"))
-                    .join("herdr-core")
-                    .join(format!("{session}.sock")),
+            .and_then(|l| l.split_whitespace().nth(1).map(str::to_string))
+    });
+    #[cfg(not(unix))]
+    let uid: Option<String> = None;
+    socket_candidates_from(
+        socket_override,
+        session_override,
+        &|v| std::env::var(v).ok(),
+        uid.as_deref(),
+    )
+}
+
+/// Pure candidate list (env injected for tests). Derived paths
+/// are Unix-only; on Windows hc has no verified transport yet
+/// (named pipe / TCP unverified), so only explicit overrides are
+/// listed and snapshot() reports demo-only honestly instead of
+/// probing nonsense paths. Termux (Android) is Unix: XDG_RUNTIME_DIR
+/// is normally unset and /run/user does not exist, so $TMPDIR and
+/// $PREFIX/tmp (the Termux tmp dir) are searched, and HOME falls
+/// back to the sibling of a Termux $PREFIX.
+fn socket_candidates_from(
+    socket_override: Option<&std::path::Path>,
+    session_override: Option<&str>,
+    get: &dyn Fn(&str) -> Option<String>,
+    uid: Option<&str>,
+) -> Vec<PathBuf> {
+    let session = session_override
+        .map(str::to_string)
+        .unwrap_or_else(|| get("HC_SESSION").filter(|v| !v.is_empty()).unwrap_or_else(|| "default".into()));
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    if let Some(p) = socket_override {
+        push(p.to_path_buf());
+    }
+    if let Some(p) = get("HC_SOCKET").filter(|v| !v.is_empty()) {
+        push(PathBuf::from(p));
+    }
+    #[cfg(unix)]
+    {
+        let sock = format!("{session}.sock");
+        if let Some(x) = get("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            push(PathBuf::from(x).join("herdr-core").join(&sock));
+        }
+        if let Some(x) = get("TMPDIR").filter(|v| !v.is_empty()) {
+            push(PathBuf::from(x).join("herdr-core").join(&sock));
+        }
+        let prefix = get("PREFIX").filter(|v| !v.is_empty()).map(PathBuf::from);
+        let termux = prefix.as_deref().is_some_and(|p| {
+            p.components().any(|c| c.as_os_str() == "com.termux") || p.ends_with("files/usr")
+        });
+        if let Some(prefix) = &prefix {
+            if termux {
+                push(prefix.join("tmp/herdr-core").join(&sock));
+            }
+        }
+        if !termux {
+            if let Some(uid) = uid {
+                push(PathBuf::from(format!("/run/user/{uid}")).join("herdr-core").join(&sock));
+            }
+        }
+        let home = get("HOME").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| {
+            prefix
+                .as_deref()
+                .filter(|_| termux)
+                .and_then(|p| p.parent().map(|parent| parent.join("home")))
+        });
+        if let Some(home) = home {
+            push(
+                home.join(".local/state/herdr-core")
+                    .join(&session)
+                    .join(&sock),
             );
         }
     }
-    #[cfg(unix)]
-    if let Ok(home) = std::env::var("HOME") {
-        out.push(
-            PathBuf::from(home)
-                .join(".local/state/herdr-core")
-                .join(&session)
-                .join(format!("{session}.sock")),
-        );
-    }
+    #[cfg(not(unix))]
+    let _ = (session, uid);
     out
 }
 
@@ -881,5 +926,51 @@ mod tests {
             assert_eq!(req["params"], json!({}));
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn termux_socket_candidates() {
+        let env = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> =
+                pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            move |var: &str| pairs.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone())
+        };
+        // Normal Termux env: TMPDIR == $PREFIX/tmp (deduped), no
+        // /run/user candidate, HOME state dir last.
+        let get = env(&[
+            ("HOME", "/data/data/com.termux/files/home"),
+            ("PREFIX", "/data/data/com.termux/files/usr"),
+            ("TMPDIR", "/data/data/com.termux/files/usr/tmp"),
+        ]);
+        assert_eq!(
+            socket_candidates_from(None, None, &get, Some("10123")),
+            vec![
+                PathBuf::from("/data/data/com.termux/files/usr/tmp/herdr-core/default.sock"),
+                PathBuf::from(
+                    "/data/data/com.termux/files/home/.local/state/herdr-core/default/default.sock"
+                ),
+            ]
+        );
+        // HOME/TMPDIR stripped: PREFIX alone still yields both.
+        let get = env(&[("PREFIX", "/data/data/com.termux/files/usr")]);
+        assert_eq!(
+            socket_candidates_from(None, Some("work"), &get, Some("10123")),
+            vec![
+                PathBuf::from("/data/data/com.termux/files/usr/tmp/herdr-core/work.sock"),
+                PathBuf::from(
+                    "/data/data/com.termux/files/home/.local/state/herdr-core/work/work.sock"
+                ),
+            ]
+        );
+        // Desktop Linux unchanged: XDG, TMPDIR, /run/user, state.
+        let get = env(&[("HOME", "/home/u"), ("XDG_RUNTIME_DIR", "/run/user/1000")]);
+        assert_eq!(
+            socket_candidates_from(None, None, &get, Some("1000")),
+            vec![
+                PathBuf::from("/run/user/1000/herdr-core/default.sock"),
+                PathBuf::from("/home/u/.local/state/herdr-core/default/default.sock"),
+            ]
+        );
     }
 }

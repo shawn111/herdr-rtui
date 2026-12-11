@@ -42,10 +42,11 @@
 //! `~/.config/herdr-rtui`) > herdr-app home > built-in defaults.
 //! The rtui home uses the same file names/format, plus rtui-only
 //! settings keys (`mod`, `layout`, `session`, `socket`,
-//! `sidebar_width`, `hotkeys` enable/disable/remap). Unknown keys
+//! `sidebar_width`, `border_style`, `padding`, `hotkeys` enable/disable/remap). Unknown keys
 //! are ignored and reported, never fatal; malformed files are
 //! reported and that layer falls back to defaults.
 
+use ratatui_shell::BorderStyle;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -64,6 +65,10 @@ pub enum Action {
     Help,
     /// Reload config files (legacy `prefix+shift+r`).
     ReloadConfig,
+    /// Mod-registered named action (`herdr.action(name, fn)`),
+    /// dispatched to the mod like a button click. Only mod
+    /// hotkeys produce this; an unhandled name is reported.
+    Mod(String),
     /// Named action with no rtui equivalent (reported, no-op).
     Unsupported(String),
 }
@@ -81,6 +86,7 @@ impl Action {
             Action::ToggleSidebar => "toggle_sidebar".into(),
             Action::Help => "help".into(),
             Action::ReloadConfig => "reload_config".into(),
+            Action::Mod(s) => s.clone(),
             Action::Unsupported(s) => format!("unsupported:{s}"),
         }
     }
@@ -243,6 +249,9 @@ pub struct Palette {
     pub accent: String,
     pub selection: String,
     pub border: String,
+    /// Focused-pane border color (theme `colors.border_focus`,
+    /// else the accent).
+    pub focus: String,
     pub dim: String,
 }
 
@@ -290,6 +299,7 @@ pub fn preset_palette(name: &str) -> Option<Palette> {
         accent: hex(accent),
         selection: hex(sel),
         border: hex(mix(bg, fg, 0.25)),
+        focus: hex(accent),
         dim: hex(mix(bg, fg, 0.45)),
     })
 }
@@ -328,6 +338,12 @@ pub struct Config {
     pub palette: Palette,
     pub sidebar_width: u16,
     pub sidebar_visible: bool,
+    /// Pane border line style (Zellij-inspired; default rounded).
+    pub border_style: BorderStyle,
+    /// Horizontal pane padding in cells, 0..=2 (rtui
+    /// extension). Default 0: tight, Zellij-like, no outer
+    /// margin and no vertical padding.
+    pub padding: u16,
     /// Default mod path from config/discovery, if any.
     pub default_mod: Option<PathBuf>,
     pub session: Option<String>,
@@ -350,8 +366,10 @@ impl Default for Config {
             app_home: PathBuf::new(),
             rtui_home: PathBuf::new(),
             palette: Palette::default(),
-            sidebar_width: 30,
+            sidebar_width: 28,
             sidebar_visible: true,
+            border_style: BorderStyle::Rounded,
+            padding: 0,
             default_mod: None,
             session: None,
             socket: None,
@@ -372,51 +390,79 @@ pub struct Overrides {
     pub app_home: Option<PathBuf>,
     pub rtui_home: Option<PathBuf>,
     pub theme: Option<String>,
+    pub border_style: Option<String>,
+    pub padding: Option<String>,
     pub session: Option<String>,
     pub socket: Option<PathBuf>,
     pub no_config: bool,
 }
 
-fn env_path(var: &str) -> Option<PathBuf> {
-    std::env::var(var).ok().filter(|v| !v.is_empty()).map(PathBuf::from)
+fn env_path_from(get: &dyn Fn(&str) -> Option<String>, var: &str) -> Option<PathBuf> {
+    get(var).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// Home directory: $HOME on Unix/macOS, %USERPROFILE% on Windows
-/// (where HOME is usually unset). herdr-app uses ~/.config/herdr-app
-/// on every OS, so the .config suffix is kept on Windows too.
-fn home_dir() -> PathBuf {
-    env_path("HOME")
-        .or_else(|| env_path("USERPROFILE"))
-        .unwrap_or_default()
+/// Termux (Android): $PREFIX is /data/data/com.termux/files/usr,
+/// $HOME is the sibling .../files/home, $TMPDIR is $PREFIX/tmp.
+/// XDG vars are normally unset there.
+fn is_termux_prefix(prefix: &Path) -> bool {
+    prefix.components().any(|c| c.as_os_str() == "com.termux")
+        || prefix.ends_with("files/usr")
 }
 
-fn config_base() -> PathBuf {
-    env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home_dir().join(".config"))
+/// Home directory: $HOME on Unix/macOS/Termux, %USERPROFILE% on
+/// Windows (where HOME is usually unset). If HOME is missing in
+/// Termux, derive it from $PREFIX (../home). herdr-app uses
+/// ~/.config/herdr-app on every OS, so the .config suffix is
+/// kept on Windows and Termux too.
+fn home_dir_from(get: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    if let Some(p) = env_path_from(get, "HOME").or_else(|| env_path_from(get, "USERPROFILE")) {
+        return p;
+    }
+    if let Some(prefix) = env_path_from(get, "PREFIX") {
+        if is_termux_prefix(&prefix) {
+            if let Some(parent) = prefix.parent() {
+                return parent.join("home");
+            }
+        }
+    }
+    PathBuf::default()
+}
+
+fn config_base_from(get: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    env_path_from(get, "XDG_CONFIG_HOME").unwrap_or_else(|| home_dir_from(get).join(".config"))
 }
 
 pub fn app_home(over: &Overrides) -> PathBuf {
+    app_home_from(over, &|v| std::env::var(v).ok())
+}
+
+fn app_home_from(over: &Overrides, get: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     if let Some(p) = &over.app_home {
         return p.clone();
     }
-    if let Some(p) = env_path("HERDR_APP_HOME") {
+    if let Some(p) = env_path_from(get, "HERDR_APP_HOME") {
         return p;
     }
-    config_base().join("herdr-app")
+    config_base_from(get).join("herdr-app")
 }
 
 pub fn rtui_home(over: &Overrides) -> PathBuf {
+    rtui_home_from(over, &|v| std::env::var(v).ok())
+}
+
+fn rtui_home_from(over: &Overrides, get: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     if let Some(p) = &over.rtui_home {
         return p.clone();
     }
-    if let Some(p) = env_path("HERDR_RTUI_HOME") {
+    if let Some(p) = env_path_from(get, "HERDR_RTUI_HOME") {
         return p;
     }
-    config_base().join("herdr-rtui")
+    config_base_from(get).join("herdr-rtui")
 }
 
 const APPLIED_KEYS: &[&str] = &[
     "theme", "appearance", "colors", "layout", "mod", "session", "socket",
-    "sidebar_width", "hotkeys", "prefix",
+    "sidebar_width", "hotkeys", "prefix", "border_style", "padding",
 ];
 const RECOGNIZED_KEYS: &[&str] = &[
     "zoom", "sounds", "core", "wsl", "font", "font_size", "font_weight",
@@ -574,11 +620,56 @@ impl Config {
             self.set_theme(theme, None);
             self.report.applied.push(format!("theme={theme} (cli)"));
         }
+        if let Some(b) = &over.border_style {
+            self.set_border_style(b, "cli");
+        }
+        if let Some(p) = &over.padding {
+            self.set_padding(p, "cli");
+        }
         if let Some(s) = &over.session {
             self.session = Some(s.clone());
         }
         if let Some(s) = &over.socket {
             self.socket = Some(s.clone());
+        }
+    }
+
+    /// Invalid values are reported and fall back to rounded,
+    /// never fatal (same policy as malformed config layers).
+    fn set_border_style(&mut self, value: &str, source: &str) {
+        match BorderStyle::parse(value) {
+            Ok(b) => {
+                self.border_style = b;
+                self.report
+                    .applied
+                    .push(format!("border_style={} ({source})", b.name()));
+            }
+            Err(e) => {
+                self.border_style = BorderStyle::Rounded;
+                self.report
+                    .errors
+                    .push(format!("{e}; falling back to rounded"));
+            }
+        }
+    }
+
+    /// `padding`: 0|1|2 horizontal cells inside pane borders
+    /// (0 vertical, 0 outer margin). Invalid values are
+    /// reported and fall back to 0, never fatal.
+    fn set_padding(&mut self, value: &str, source: &str) {
+        match value.trim().parse::<u16>() {
+            Ok(p) if p <= 2 => {
+                self.padding = p;
+                self.report
+                    .applied
+                    .push(format!("padding={p} ({source})"));
+            }
+            _ => {
+                self.padding = 0;
+                self.report.errors.push(format!(
+                    "invalid padding {value:?} (0|1|2); falling back to 0"
+                ));
+            }
         }
     }
 
@@ -604,9 +695,10 @@ impl Config {
                     self.palette = Palette {
                         name: name.into(),
                         chrome: hex(mix(bgv, 0, 0.32)),
-                        accent: ansi4.unwrap_or_else(|| fg.clone()),
+                        accent: ansi4.clone().unwrap_or_else(|| fg.clone()),
                         selection: get("selection").unwrap_or_else(|| hex(mix(bgv, fgv, 0.3))),
                         border: hex(mix(bgv, fgv, 0.25)),
+                        focus: ansi4.clone().unwrap_or_else(|| fg.clone()),
                         dim: hex(mix(bgv, fgv, 0.45)),
                         background: bg,
                         foreground: fg,
@@ -629,13 +721,23 @@ impl Config {
     }
 
     fn apply_colors(&mut self, colors: &Map<String, Value>) {
+        // Focus border follows accent unless set explicitly.
+        let explicit_focus = ["border_focus", "border_focused", "focus"]
+            .iter()
+            .any(|k| colors.contains_key(*k));
         for (token, value) in colors {
             let Some(v) = value.as_str() else { continue };
             match token.as_str() {
                 "background" | "canvas" | "surface" => self.palette.background = v.into(),
                 "foreground" | "terminal_foreground" | "text" => self.palette.foreground = v.into(),
                 "chrome" => self.palette.chrome = v.into(),
-                "accent" => self.palette.accent = v.into(),
+                "accent" => {
+                    self.palette.accent = v.into();
+                    if !explicit_focus {
+                        self.palette.focus = v.into();
+                    }
+                }
+                "border_focus" | "border_focused" | "focus" => self.palette.focus = v.into(),
                 "selection" | "selected" => self.palette.selection = v.into(),
                 "border" => self.palette.border = v.into(),
                 "dim" | "muted" => self.palette.dim = v.into(),
@@ -701,6 +803,26 @@ impl Config {
         }
         self.session = settings.get("session").and_then(|v| v.as_str()).map(str::to_string);
         self.socket = settings.get("socket").and_then(|v| v.as_str()).map(PathBuf::from);
+        if let Some(b) = settings.get("border_style").and_then(|v| v.as_str()) {
+            self.set_border_style(b, "settings");
+        } else if settings.contains_key("border_style") {
+            self.border_style = BorderStyle::Rounded;
+            self.report.errors.push(
+                "border_style must be a string (rounded|plain|heavy|double|none); falling back to rounded"
+                    .into(),
+            );
+        }
+        if let Some(p) = settings.get("padding") {
+            match p.as_u64() {
+                Some(p) => self.set_padding(&p.to_string(), "settings"),
+                None => {
+                    self.padding = 0;
+                    self.report
+                        .errors
+                        .push("padding must be a number (0|1|2); falling back to 0".into());
+                }
+            }
+        }
         if let Some(w) = settings.get("sidebar_width").and_then(|v| v.as_u64()) {
             self.sidebar_width = (w as u16).clamp(12, 60);
         }
@@ -824,10 +946,15 @@ impl Config {
             };
             match parse_chord(spec) {
                 Ok(chord) => {
-                    let action = action_for_command(&effective_action);
-                    if matches!(action, Action::Unsupported(_)) {
-                        notes.push(format!("{spec} -> {effective_action}: unsupported action"));
-                    } else if self.bindings.contains_key(&chord) {
+                    // A name with no host equivalent is a mod
+                    // action: dispatched to the mod's
+                    // herdr.action(name, fn) handler (reported
+                    // at press time if the mod registered none).
+                    let action = match action_for_command(&effective_action) {
+                        Action::Unsupported(name) => Action::Mod(name),
+                        host => host,
+                    };
+                    if self.bindings.contains_key(&chord) {
                         notes.push(format!(
                             "{} -> {}: shadowed by keys.json binding",
                             chord.describe(),
@@ -856,6 +983,13 @@ impl Config {
             self.palette.name, self.palette.background, self.palette.foreground, self.palette.accent
         );
         println!("config: prefix {}", self.prefix.describe());
+        println!(
+            "config: border_style {} padding {} border {} focus {}",
+            self.border_style.name(),
+            self.padding,
+            self.palette.border,
+            self.palette.focus
+        );
         if !self.report.applied.is_empty() {
             println!("config applied: {}", self.report.applied.join(", "));
         }
@@ -955,6 +1089,79 @@ mod tests {
     }
 
     #[test]
+    fn border_style_config_cli_and_focus_color() {
+        let app = tmp("border-app");
+        let rtui = tmp("border-rtui");
+        write(
+            &rtui.join("settings.json"),
+            r##"{"border_style":"heavy","colors":{"border":"#101010","accent":"#202020"}}"##,
+        );
+        let over = Overrides { app_home: Some(app.clone()), rtui_home: Some(rtui.clone()), ..Default::default() };
+        let cfg = Config::load(&over);
+        assert_eq!(cfg.border_style, BorderStyle::Heavy);
+        assert_eq!(cfg.palette.border, "#101010");
+        assert_eq!(cfg.palette.focus, "#202020", "focus follows accent");
+        assert!(cfg.report.applied.iter().any(|a| a.contains("border_style=heavy")));
+        // Explicit border_focus beats accent; CLI beats settings.
+        write(
+            &rtui.join("settings.json"),
+            r##"{"border_style":"double","colors":{"accent":"#202020","border_focus":"#303030"}}"##,
+        );
+        let over = Overrides { border_style: Some("plain".into()), ..over };
+        let cfg = Config::load(&over);
+        assert_eq!(cfg.border_style, BorderStyle::Plain, "CLI wins");
+        assert_eq!(cfg.palette.focus, "#303030");
+        // Invalid: reported, falls back to rounded, never fatal.
+        write(&rtui.join("settings.json"), r#"{"border_style":"wavy"}"#);
+        let cfg = Config::load(&Overrides {
+            app_home: Some(app),
+            rtui_home: Some(rtui),
+            ..Default::default()
+        });
+        assert_eq!(cfg.border_style, BorderStyle::Rounded);
+        assert!(
+            cfg.report.errors.iter().any(|e| e.contains("border_style")),
+            "{:?}",
+            cfg.report.errors
+        );
+        // Default with no config at all.
+        assert_eq!(Config::default().border_style, BorderStyle::Rounded);
+    }
+
+    #[test]
+    fn padding_config_cli_and_default() {
+        // Tight default: 0 padding, narrower sidebar.
+        assert_eq!(Config::default().padding, 0);
+        assert_eq!(Config::default().sidebar_width, 28);
+        let app = tmp("pad-app");
+        let rtui = tmp("pad-rtui");
+        write(&rtui.join("settings.json"), r#"{"padding":1}"#);
+        let over = Overrides { app_home: Some(app.clone()), rtui_home: Some(rtui.clone()), ..Default::default() };
+        let cfg = Config::load(&over);
+        assert_eq!(cfg.padding, 1);
+        assert!(cfg.report.applied.iter().any(|a| a.contains("padding=1")));
+        assert!(!cfg.report.unknown.contains(&"padding".to_string()));
+        // CLI wins.
+        let over = Overrides { padding: Some("2".into()), ..over };
+        assert_eq!(Config::load(&over).padding, 2);
+        // Invalid (out of range / non-number): reported, falls back to 0.
+        for bad in [r#"{"padding":3}"#, r#"{"padding":"wide"}"#] {
+            write(&rtui.join("settings.json"), bad);
+            let cfg = Config::load(&Overrides {
+                app_home: Some(app.clone()),
+                rtui_home: Some(rtui.clone()),
+                ..Default::default()
+            });
+            assert_eq!(cfg.padding, 0, "{bad}");
+            assert!(
+                cfg.report.errors.iter().any(|e| e.contains("padding")),
+                "{bad}: {:?}",
+                cfg.report.errors
+            );
+        }
+    }
+
+    #[test]
     fn malformed_config_falls_back() {
         let app = tmp("bad-app");
         let rtui = tmp("bad-rtui");
@@ -1005,8 +1212,61 @@ mod tests {
         assert_eq!(bound.values().next(), Some(&Action::Refresh), "remapped");
         assert!(notes.iter().any(|n| n.contains("shadowed")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("disabled")), "{notes:?}");
+        // A name with no host equivalent binds as a mod action
+        // (herdr.action handler), not dropped as unsupported.
+        let (bound, notes) = Config::default()
+            .resolve_mod_hotkeys(&[("prefix+c".into(), "changelog_next".into())]);
+        assert_eq!(
+            bound.values().next(),
+            Some(&Action::Mod("changelog_next".into()))
+        );
+        assert!(notes.is_empty(), "{notes:?}");
         cfg.hotkeys_enabled = false;
         let (bound, _) = cfg.resolve_mod_hotkeys(&[("prefix+q".into(), "quit".into())]);
         assert!(bound.is_empty());
+    }
+
+    #[test]
+    fn termux_paths_from_prefix_and_home() {
+        let env = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> =
+                pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            move |var: &str| pairs.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone())
+        };
+        // Normal Termux: HOME + PREFIX set, XDG unset.
+        let get = env(&[
+            ("HOME", "/data/data/com.termux/files/home"),
+            ("PREFIX", "/data/data/com.termux/files/usr"),
+            ("TMPDIR", "/data/data/com.termux/files/usr/tmp"),
+        ]);
+        let over = Overrides::default();
+        assert_eq!(
+            app_home_from(&over, &get),
+            PathBuf::from("/data/data/com.termux/files/home/.config/herdr-app")
+        );
+        assert_eq!(
+            rtui_home_from(&over, &get),
+            PathBuf::from("/data/data/com.termux/files/home/.config/herdr-rtui")
+        );
+        // HOME missing (stripped env): derive sibling home from PREFIX.
+        let get = env(&[("PREFIX", "/data/data/com.termux/files/usr")]);
+        assert_eq!(
+            home_dir_from(&get),
+            PathBuf::from("/data/data/com.termux/files/home")
+        );
+        assert_eq!(
+            rtui_home_from(&over, &get),
+            PathBuf::from("/data/data/com.termux/files/home/.config/herdr-rtui")
+        );
+        // XDG still wins when set; a non-Termux PREFIX derives nothing.
+        let get = env(&[
+            ("PREFIX", "/usr"),
+            ("XDG_CONFIG_HOME", "/data/data/com.termux/files/home/.config"),
+        ]);
+        assert_eq!(home_dir_from(&get), PathBuf::default());
+        assert_eq!(
+            app_home_from(&over, &get),
+            PathBuf::from("/data/data/com.termux/files/home/.config/herdr-app")
+        );
     }
 }

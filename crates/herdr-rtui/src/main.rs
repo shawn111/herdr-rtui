@@ -6,7 +6,10 @@
 //! While focused, typing edits a line buffer and Enter submits it
 //! with `terminal.send` (paste + Enter — hc has no raw-keystroke
 //! plain-mode RPC; see hc.rs). Mouse: click mod buttons
-//! ("refresh" / "quit" actions). Mod file hot-reloads; mods read
+//! ("refresh" / "quit" actions); left-drag selects text over
+//! the rendered frame and copies it on release via OSC 52
+//! (Ctrl+C / y re-copy a selection, Esc clears it). Mod file
+//! hot-reloads; mods read
 //! the current snapshot via the `herdr` global / "herdr" module.
 //! Async mods (render-function export + setTimeout/setInterval)
 //! are ticked every loop iteration; the event-poll timeout
@@ -31,9 +34,10 @@ use crossterm::ExecutableCommand;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use ratatui::layout::Margin;
 use ratatui::widgets::{Block, Borders, List, Paragraph};
 use ratatui::{Frame, Terminal};
-use ratatui_shell::{HerdrData, HerdrEntry, Hitbox, ModWatcher};
+use ratatui_shell::{HerdrData, HerdrEntry, Hitbox, ModWatcher, PaneStyle};
 use std::io::{Stdout, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -69,6 +73,15 @@ CONFIG:
                     ~/.config/herdr-rtui wins per key)
   --theme <name>    theme preset (graphite/ink/moss/paper) or
                     themes/<name>.json in either home
+  --border-style <s> pane borders, Zellij-style:
+                    rounded (default)|plain|heavy|double|none;
+                    or "border_style" in settings.json.
+                    Focused pane border is accent+bold
+                    (colors.border_focus), unfocused dim
+                    (colors.border)
+  --padding <0|1|2> horizontal cells inside pane borders
+                    (default 0, tight Zellij-style; 0 vertical,
+                    0 outer margin); or "padding" in settings.json
   --no-config       ignore config files
 
 DIAGNOSTICS:
@@ -77,13 +90,18 @@ DIAGNOSTICS:
                     vs demo + reason, terminals/machines, mod
                     tree; exit 0 ok, 1 error
   --snapshot        no TTY: render one 100x30 frame as plain text
+  --changelog       print the embedded changelog and exit
+                    (in-app viewer: --mod mods/changelog/mod.js)
   --skill           print the agent skill text and exit
   -h, --help        this help
   -V, --version     version
 
 KEYS: j/k or Up/Down select, Enter focus PTY pane, typing +
 Enter submits a line, Esc unfocus, r refresh, q/Esc quit when
-unfocused. Mouse click mod buttons. Mod hot-reloads on save.
+unfocused. Mouse click mod buttons; left-drag selects text
+and copies on release (OSC 52), Ctrl+C/y re-copy a selection,
+Esc clears it. Shift+drag uses your terminal's own selection
+where supported. Mod hot-reloads on save.
 
 EXAMPLES:
   herdr-rtui --demo
@@ -91,11 +109,15 @@ EXAMPLES:
   herdr-rtui --snapshot --demo
   herdr-rtui --mod mods/example-clock/mod.js
   herdr-rtui --mod mods/legacy-hotkeys/mod.js   # ctrl+b prefix keys
+  herdr-rtui --changelog                        # what's new, embedded
+  herdr-rtui --mod mods/changelog/mod.js        # changelog viewer mod
+  herdr-rtui --mod mods/files-diff/mod.js       # files + git diff of workdir
   herdr-rtui --theme ink --session work
   convert-mod herdr-app-mod.js -o converted.js  # audit + convert
 
 hc socket search: --socket, $HC_SOCKET,
 $XDG_RUNTIME_DIR/herdr-core/<session>.sock,
+$TMPDIR/herdr-core/<session>.sock (Termux: $PREFIX/tmp/...),
 /run/user/<uid>/herdr-core/<session>.sock,
 ~/.local/state/herdr-core/<session>/<session>.sock"#
 }
@@ -160,6 +182,10 @@ fn parse_args() -> Result<Option<Args>, String> {
                 print_text(SKILL);
                 return Ok(None);
             }
+            "--changelog" => {
+                print_text(ratatui_shell::changelog::CHANGELOG_MD);
+                return Ok(None);
+            }
             "--check" => a.check = true,
             "--snapshot" => a.snapshot = true,
             "--demo" => a.demo = true,
@@ -177,6 +203,14 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--theme" => {
                 a.overrides.theme = Some(it.next().ok_or("--theme needs a name")?);
             }
+            "--border-style" => {
+                a.overrides.border_style =
+                    Some(it.next().ok_or("--border-style needs a style")?);
+            }
+            "--padding" => {
+                a.overrides.padding =
+                    Some(it.next().ok_or("--padding needs 0, 1 or 2")?);
+            }
             "--session" => {
                 a.overrides.session = Some(it.next().ok_or("--session needs a name")?);
             }
@@ -192,16 +226,38 @@ fn parse_args() -> Result<Option<Args>, String> {
     Ok(Some(a))
 }
 
-fn herdr_data(snap: &hc::Snapshot, app: &App) -> HerdrData {
+fn herdr_data(snap: &hc::Snapshot, app: &App, cfg: &config::Config) -> HerdrData {
     let entries = |rows: &[hc::Entry]| {
         rows.iter()
             .map(|e| {
                 let mut entry = HerdrEntry::new(e.label.clone(), e.detail.clone());
                 entry.address = e.address.clone();
                 entry.output = e.output.clone();
+                entry.cwd = e.cwd.clone();
                 entry
             })
             .collect()
+    };
+    // File/git bindings follow the selected terminal's working
+    // directory when its hc record carries one; otherwise the
+    // process cwd, labelled honestly. Demo uses a fixture.
+    let (workdir, workdir_source) = if !snap.live {
+        (None, "demo fixture".to_string())
+    } else {
+        match snap
+            .terminals
+            .get(app.selected)
+            .and_then(|t| t.cwd.clone())
+            .filter(|c| std::path::Path::new(c).is_dir())
+        {
+            Some(cwd) => (Some(cwd), "selected terminal cwd".to_string()),
+            None => (
+                std::env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                "process cwd (terminal record has no cwd)".to_string(),
+            ),
+        }
     };
     HerdrData {
         source: snap.source.clone(),
@@ -210,6 +266,13 @@ fn herdr_data(snap: &hc::Snapshot, app: &App) -> HerdrData {
         machines: entries(&snap.machines),
         selected: app.selected_address(snap),
         focused: app.focused,
+        workdir,
+        workdir_source,
+        config_roots: [cfg.app_home.clone(), cfg.rtui_home.clone()]
+            .into_iter()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
     }
 }
 
@@ -280,6 +343,133 @@ impl App {
     }
 }
 
+/// Mouse text selection over the rendered frame. `anchor` is
+/// where the left button went down, `head` where it is now (or
+/// was released). A press+release on the same cell is a click
+/// (button dispatch, as before); any movement is a drag-select
+/// and must not trigger the button under the press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Selection {
+    anchor: (u16, u16),
+    head: (u16, u16),
+}
+
+impl Selection {
+    fn is_drag(&self) -> bool {
+        self.anchor != self.head
+    }
+    /// (start, end) in reading order, so dragging up/left works.
+    fn ordered(&self) -> ((u16, u16), (u16, u16)) {
+        if (self.anchor.1, self.anchor.0) <= (self.head.1, self.head.0) {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+    /// Inclusive x-range selected on row `y` of a `width`-wide
+    /// frame, or None if the row is outside the selection.
+    /// First/last rows are partial; middle rows are full width.
+    fn row_range(&self, y: u16, width: u16) -> Option<(u16, u16)> {
+        if width == 0 {
+            return None;
+        }
+        let ((sx, sy), (ex, ey)) = self.ordered();
+        if y < sy || y > ey {
+            return None;
+        }
+        let last = width - 1;
+        Some(match (y == sy, y == ey) {
+            (true, true) => (sx.min(last), ex.min(last)),
+            (true, false) => (sx.min(last), last),
+            (false, true) => (0, ex.min(last)),
+            (false, false) => (0, last),
+        })
+    }
+}
+
+/// Extract the selected text from a rendered buffer: symbols in
+/// reading order, trailing spaces trimmed per line, lines joined
+/// with `\n`. Wide-char continuation cells have empty symbols
+/// and contribute nothing.
+fn selection_text(buffer: &ratatui::buffer::Buffer, sel: &Selection) -> String {
+    let area = buffer.area;
+    let ((_, sy), (_, ey)) = sel.ordered();
+    let mut lines = Vec::new();
+    for y in sy..=ey.min(area.height.saturating_sub(1)) {
+        let Some((x0, x1)) = sel.row_range(y, area.width) else {
+            continue;
+        };
+        let mut line = String::new();
+        for x in x0..=x1 {
+            line.push_str(buffer[(area.x + x, area.y + y)].symbol());
+        }
+        lines.push(line.trim_end().to_string());
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// Highlight the selection in-place (reversed video) after the
+/// frame is drawn; symbols are untouched, so extraction from
+/// the same buffer still yields the plain text.
+fn highlight_selection(buffer: &mut ratatui::buffer::Buffer, sel: &Selection) {
+    let area = buffer.area;
+    let ((_, sy), (_, ey)) = sel.ordered();
+    for y in sy..=ey.min(area.height.saturating_sub(1)) {
+        let Some((x0, x1)) = sel.row_range(y, area.width) else {
+            continue;
+        };
+        for x in x0..=x1 {
+            buffer[(area.x + x, area.y + y)].modifier.insert(Modifier::REVERSED);
+        }
+    }
+}
+
+/// Minimal base64 (RFC 4648, padded) — no new dependency for
+/// one OSC 52 payload.
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// OSC 52 clipboard-set escape. Terminal support varies (some
+/// terminals disable it, tmux needs `set-clipboard on`); the
+/// status bar reports the copy, Shift+drag is the fallback.
+fn osc52_copy(text: &str) -> String {
+    format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()))
+}
+
+/// Copy the selection from the last rendered frame to the
+/// clipboard via OSC 52. Returns the status-bar message.
+/// Takes the frame buffer captured inside the draw closure:
+/// after `Terminal::draw` returns, ratatui has swapped buffers
+/// and `current_buffer_mut()` is the reset next frame, not the
+/// one on screen.
+fn copy_selection(
+    terminal: &mut Terminal<ratatui::backend::CrosstermBackend<Stdout>>,
+    frame: Option<&ratatui::buffer::Buffer>,
+    sel: &Selection,
+) -> String {
+    let text = frame.map(|b| selection_text(b, sel)).unwrap_or_default();
+    let chars = text.chars().count();
+    let backend = terminal.backend_mut();
+    let _ = backend.write_all(osc52_copy(&text).as_bytes());
+    let _ = backend.flush();
+    format!("copied {chars} chars (OSC 52)")
+}
+
 /// Demo-mode submit: echo the line into the terminal's simulated
 /// output so interaction is visible without a live hc.
 fn demo_echo(snap: &mut hc::Snapshot, selected: usize, line: &str) {
@@ -333,7 +523,7 @@ fn check(args: &Args) -> Result<(), String> {
     let app = App::default();
     refresh_output(&mut snap, app.selected);
     let mod_path = args.mod_path();
-    let watcher = ModWatcher::new_with(mod_path.clone(), herdr_data(&snap, &app))?;
+    let watcher = ModWatcher::new_with(mod_path.clone(), herdr_data(&snap, &app, &args.cfg))?;
     println!("herdr-rtui {VERSION} --check");
     args.cfg.print_report();
     let (hotkeys, notes) = args.cfg.resolve_mod_hotkeys(&watcher.hotkeys);
@@ -344,6 +534,14 @@ fn check(args: &Args) -> Result<(), String> {
         println!("mod hotkey ignored: {n}");
     }
     println!("hc: {}", snap.source);
+    {
+        let data = herdr_data(&snap, &app, &args.cfg);
+        println!(
+            "workdir: {} ({})",
+            data.workdir.as_deref().unwrap_or("demo-workspace"),
+            data.workdir_source
+        );
+    }
     println!(
         "events: {}",
         if snap.live {
@@ -398,6 +596,7 @@ fn draw(
     app: &App,
     events_label: &str,
     cfg: &config::Config,
+    selection: Option<&Selection>,
 ) {
     hitboxes.clear();
     let rows = Layout::default()
@@ -418,7 +617,7 @@ fn draw(
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            let marker = if i == app.selected { "> " } else { "  " };
+            let marker = if i == app.selected { ">" } else { " " };
             let style = if i == app.selected {
                 Style::default()
                     .fg(color(&cfg.palette.accent))
@@ -427,7 +626,7 @@ fn draw(
             } else {
                 Style::default().fg(color(&cfg.palette.foreground))
             };
-            Line::from(Span::styled(format!("{marker}{}  {}", t.label, t.detail), style))
+            Line::from(Span::styled(format!("{marker}{} {}", t.label, t.detail), style))
         })
         .collect();
     if !snap.machines.is_empty() {
@@ -435,37 +634,62 @@ fn draw(
         items.extend(
             snap.machines
                 .iter()
-                .map(|m| Line::from(format!("  {}  {}", m.label, m.detail))),
+                .map(|m| Line::from(format!(" {} {}", m.label, m.detail))),
         );
     }
-    let sidebar = List::new(items)
-        .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.chrome)))
+    // Zellij-style panes: title embedded in the top border,
+    // focused pane accent+bold, unfocused dim. The sidebar is
+    // the active pane until Enter focuses the mod/PTY pane.
+    let pane = PaneStyle {
+        border: cfg.border_style,
+        accent: color(&cfg.palette.focus),
+        unfocused: color(&cfg.palette.border),
+        padding: cfg.padding,
+    };
+    let sidebar_block = pane
         .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(color(&cfg.palette.border)))
-            .title(match (snap.live, app.focused) {
-                (true, true) => " terminals (hc) [pane focused] ",
-                (true, false) => " terminals (hc) ",
-                (false, true) => " terminals (DEMO) [pane focused] ",
-                (false, false) => " terminals (DEMO) ",
-            }),
-    );
-    f.render_widget(sidebar, cols[0]);
+            match (snap.live, app.focused) {
+                (true, true) => "terminals (hc) [pane focused]",
+                (true, false) => "terminals (hc)",
+                (false, true) => "terminals (DEMO) [pane focused]",
+                (false, false) => "terminals (DEMO)",
+            },
+            !app.focused,
+        )
+        .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.chrome)));
+    let sidebar_inner = pane.inner_area(&sidebar_block, cols[0]);
+    f.render_widget(sidebar_block, cols[0]);
+    let sidebar = List::new(items)
+        .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.chrome)));
+    f.render_widget(sidebar, sidebar_inner);
 
+    // Tight, Zellij-like: the mod pane has no side/bottom
+    // border of its own (the sidebar's right border is the
+    // single separator, inner mod panes sit flush to the
+    // edges); only a top border carries the title + focus
+    // accent. No outer margin, no double borders.
     let main_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(color(&cfg.palette.border)))
-        .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.background)))
-        .title(format!(" mod: {} ", watcher.path.display()));
-    let inner = main_block.inner(cols[1]);
+        .borders(if cfg.border_style.border_type().is_some() {
+            Borders::TOP
+        } else {
+            Borders::NONE
+        })
+        .border_type(cfg.border_style.border_type().unwrap_or(ratatui::widgets::BorderType::Plain))
+        .border_style(pane.border_style(app.focused))
+        .title_style(pane.border_style(app.focused))
+        .title(format!(" mod: {} ", watcher.path.display()))
+        .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.background)));
+    let inner = main_block.inner(cols[1]).inner(Margin {
+        horizontal: cfg.padding.min(2),
+        vertical: 0,
+    });
     f.render_widget(main_block, cols[1]);
-    ratatui_shell::render_with_hitboxes(f, inner, &watcher.node, hitboxes);
+    ratatui_shell::render_styled(f, inner, &watcher.node, hitboxes, &pane);
 
     let keys = if app.focused {
         format!("input> {}_ | Enter send, Esc unfocus", app.input)
     } else {
-        "j/k select, Enter focus pane, q quit, r refresh, click buttons".to_string()
+        "j/k select, Enter focus pane, q quit, r refresh, click buttons, drag copy".to_string()
     };
     let timers = if watcher.timer_count() > 0 {
         format!(" | timers: {}", watcher.timer_count())
@@ -473,7 +697,7 @@ fn draw(
         String::new()
     };
     let status = format!(
-        " {} | {} | mod reloads: {}{}{}{} | {} ",
+        "{} | {} | mod reloads: {}{}{}{} | {}",
         snap.source,
         events_label,
         watcher.reloads,
@@ -494,6 +718,9 @@ fn draw(
         ),
         rows[1],
     );
+    if let Some(sel) = selection.filter(|s| s.is_drag()) {
+        highlight_selection(f.buffer_mut(), sel);
+    }
 }
 
 /// Render one frame to a plain-text snapshot (no TTY needed).
@@ -503,12 +730,12 @@ fn snapshot(args: &Args) -> Result<(), String> {
     let mut snap = args.snapshot();
     let app = App::default();
     refresh_output(&mut snap, app.selected);
-    let watcher = ModWatcher::new_with(args.mod_path(), herdr_data(&snap, &app))?;
+    let watcher = ModWatcher::new_with(args.mod_path(), herdr_data(&snap, &app, &args.cfg))?;
     let backend = ratatui::backend::TestBackend::new(100, 30);
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
     let mut hitboxes = Vec::new();
     terminal
-        .draw(|f| draw(f, &snap, &watcher, &mut hitboxes, None, &app, events_label(&snap, None), &args.cfg))
+        .draw(|f| draw(f, &snap, &watcher, &mut hitboxes, None, &app, events_label(&snap, None), &args.cfg, None))
         .map_err(|e| e.to_string())?;
     let buffer = terminal.backend().buffer().clone();
     for y in 0..buffer.area.height {
@@ -558,7 +785,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
     let mut app = App::default();
     app.clamp(snap.terminals.len());
     refresh_output(&mut snap, app.selected);
-    let mut watcher = ModWatcher::new_with(args.mod_path(), herdr_data(&snap, &app))?;
+    let mut watcher = ModWatcher::new_with(args.mod_path(), herdr_data(&snap, &app, &args.cfg))?;
     let mut hitboxes: Vec<Hitbox> = Vec::new();
     let mut last_action: Option<String> = None;
     // terminal.send results arrive here (sent off-thread: hc may
@@ -576,6 +803,11 @@ fn run_tui(mut args: Args) -> Result<(), String> {
     let mut feed_state: Option<String> = None;
     let mut tick: u64 = 0;
     let mut prefix_pending = false;
+    // Mouse text selection (drag to select, copy on release).
+    let mut selection: Option<Selection> = None;
+    // Last rendered frame, captured in the draw closure, for
+    // selection text extraction (see copy_selection).
+    let mut last_frame: Option<ratatui::buffer::Buffer> = None;
 
     enable_raw_mode().map_err(|e| e.to_string())?;
     let mut stdout: Stdout = std::io::stdout();
@@ -619,7 +851,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                 }
                 app.clamp(snap.terminals.len());
                 refresh_output(&mut snap, app.selected);
-                watcher.set_data(herdr_data(&snap, &app));
+                watcher.set_data(herdr_data(&snap, &app, &args.cfg));
                 ensure_feed!();
             }};
         }
@@ -650,7 +882,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
             tick += 1;
             // Poll the selected terminal's output ~1x/s when live.
             if snap.live && tick % 4 == 0 && refresh_output(&mut snap, app.selected) {
-                watcher.set_data(herdr_data(&snap, &app));
+                watcher.set_data(herdr_data(&snap, &app, &args.cfg));
             }
             // Drain live-update notifications; coalesce a burst
             // into one re-snapshot per loop tick (~4/s max).
@@ -673,7 +905,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
             while let Ok(msg) = send_rx.try_recv() {
                 last_action = Some(msg);
                 if refresh_output(&mut snap, app.selected) {
-                    watcher.set_data(herdr_data(&snap, &app));
+                    watcher.set_data(herdr_data(&snap, &app, &args.cfg));
                 }
             }
             terminal
@@ -687,7 +919,9 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                         &app,
                         events_label(&snap, feed_state.as_deref()),
                         &args.cfg,
-                    )
+                        selection.as_ref(),
+                    );
+                    last_frame = Some(f.buffer_mut().clone());
                 })
                 .map_err(|e| e.to_string())?;
             // Wake for the next mod timer deadline (bounded, so
@@ -699,10 +933,43 @@ fn run_tui(mut args: Args) -> Result<(), String> {
             if event::poll(poll_timeout).map_err(|e| e.to_string())? {
                 match event::read().map_err(|e| e.to_string())? {
                     Event::Key(key) => {
-                        if key.code == KeyCode::Char('c')
-                            && key.modifiers.contains(KeyModifiers::CONTROL)
-                        {
-                            break;
+                        // Mouse selection keys first: Ctrl+C / y
+                        // (unfocused) copy it, Esc clears it;
+                        // any other keypress clears it and is
+                        // then handled normally below. Without a
+                        // selection Ctrl+C still quits, Esc/q
+                        // behaviour is unchanged.
+                        let ctrl_c = key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL);
+                        if ctrl_c {
+                            match selection.filter(|s| s.is_drag()) {
+                                Some(sel) => {
+                                    last_action =
+                                        Some(copy_selection(&mut terminal, last_frame.as_ref(), &sel));
+                                    continue;
+                                }
+                                None => break,
+                            }
+                        }
+                        if selection.is_some() && !prefix_pending {
+                            if key.code == KeyCode::Esc {
+                                selection = None;
+                                last_action = Some("selection cleared".into());
+                                continue;
+                            }
+                            if !app.focused
+                                && key.code == KeyCode::Char('y')
+                                && key.modifiers.is_empty()
+                            {
+                                if let Some(sel) =
+                                    selection.filter(|s| s.is_drag())
+                                {
+                                    last_action =
+                                        Some(copy_selection(&mut terminal, last_frame.as_ref(), &sel));
+                                }
+                                continue;
+                            }
+                            selection = None;
                         }
                         // Config keybindings + mod hotkeys (incl.
                         // legacy prefix sequences) dispatch before
@@ -765,28 +1032,28 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                     config::Action::SelectNext => {
                                         app.select_next(snap.terminals.len());
                                         refresh_output(&mut snap, app.selected);
-                                        watcher.set_data(herdr_data(&snap, &app));
+                                        watcher.set_data(herdr_data(&snap, &app, &args.cfg));
                                     }
                                     config::Action::SelectPrev => {
                                         app.select_prev();
                                         refresh_output(&mut snap, app.selected);
-                                        watcher.set_data(herdr_data(&snap, &app));
+                                        watcher.set_data(herdr_data(&snap, &app, &args.cfg));
                                     }
                                     config::Action::SelectIndex(i) => {
                                         if i < snap.terminals.len() {
                                             app.selected = i;
                                             refresh_output(&mut snap, app.selected);
-                                            watcher.set_data(herdr_data(&snap, &app));
+                                            watcher.set_data(herdr_data(&snap, &app, &args.cfg));
                                         }
                                     }
                                     config::Action::Focus => {
                                         if app.focus(snap.terminals.len()) {
-                                            watcher.set_data(herdr_data(&snap, &app));
+                                            watcher.set_data(herdr_data(&snap, &app, &args.cfg));
                                         }
                                     }
                                     config::Action::Unfocus => {
                                         app.unfocus();
-                                        watcher.set_data(herdr_data(&snap, &app));
+                                        watcher.set_data(herdr_data(&snap, &app, &args.cfg));
                                     }
                                     config::Action::ToggleSidebar => {
                                         args.cfg.sidebar_visible =
@@ -822,6 +1089,16 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         ));
                                         refresh_all!();
                                     }
+                                    config::Action::Mod(name) => {
+                                        // Mod-registered named
+                                        // action (herdr.action):
+                                        // dispatch like a click.
+                                        if !watcher.click(&name) {
+                                            last_action = Some(format!(
+                                                "unsupported: {name} (mod registered no handler)"
+                                            ));
+                                        }
+                                    }
                                     config::Action::Unsupported(name) => {
                                         last_action =
                                             Some(format!("unsupported: {name}"));
@@ -838,7 +1115,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                             match key.code {
                                 KeyCode::Esc => {
                                     app.unfocus();
-                                    watcher.set_data(herdr_data(&snap, &app));
+                                    watcher.set_data(herdr_data(&snap, &app, &args.cfg));
                                 }
                                 KeyCode::Enter => {
                                     if let Some(line) = app.submit() {
@@ -864,7 +1141,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                             }
                                         } else {
                                             demo_echo(&mut snap, app.selected, &line);
-                                            watcher.set_data(herdr_data(&snap, &app));
+                                            watcher.set_data(herdr_data(&snap, &app, &args.cfg));
                                         }
                                     }
                                 }
@@ -879,40 +1156,81 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                 KeyCode::Down | KeyCode::Char('j') => {
                                     app.select_next(snap.terminals.len());
                                     refresh_output(&mut snap, app.selected);
-                                    watcher.set_data(herdr_data(&snap, &app));
+                                    watcher.set_data(herdr_data(&snap, &app, &args.cfg));
                                 }
                                 KeyCode::Up | KeyCode::Char('k') => {
                                     app.select_prev();
                                     refresh_output(&mut snap, app.selected);
-                                    watcher.set_data(herdr_data(&snap, &app));
+                                    watcher.set_data(herdr_data(&snap, &app, &args.cfg));
                                 }
                                 KeyCode::Enter => {
                                     if app.focus(snap.terminals.len()) {
-                                        watcher.set_data(herdr_data(&snap, &app));
+                                        watcher.set_data(herdr_data(&snap, &app, &args.cfg));
                                     }
                                 }
                                 _ => {}
                             }
                         }
                     }
-                    Event::Mouse(mouse)
-                        if mouse.kind == MouseEventKind::Down(MouseButton::Left) =>
-                    {
-                        if let Some(action) =
-                            ratatui_shell::action_at(&hitboxes, mouse.column, mouse.row)
-                                .map(str::to_string)
-                        {
-                            last_action = Some(action.clone());
-                            match action.as_str() {
-                                "quit" => break,
-                                "refresh" => refresh_all!(),
-                                // Compat .on_click(fn) handlers
-                                // registered by the mod itself.
-                                _ => {
-                                    watcher.click(&action);
+                    Event::Mouse(mouse) => match mouse.kind {
+                        // Press only records the anchor; the
+                        // click-vs-drag decision is made on
+                        // release, so a drag starting on a
+                        // button never triggers it.
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            selection = Some(Selection {
+                                anchor: (mouse.column, mouse.row),
+                                head: (mouse.column, mouse.row),
+                            });
+                        }
+                        MouseEventKind::Drag(MouseButton::Left) => {
+                            if let Some(sel) = &mut selection {
+                                sel.head = (mouse.column, mouse.row);
+                            }
+                        }
+                        MouseEventKind::Up(MouseButton::Left) => {
+                            if let Some(mut sel) = selection {
+                                sel.head = (mouse.column, mouse.row);
+                                if sel.is_drag() {
+                                    // Keep the highlight; copy now.
+                                    selection = Some(sel);
+                                    last_action = Some(copy_selection(
+                                        &mut terminal,
+                                        last_frame.as_ref(),
+                                        &sel,
+                                    ));
+                                } else {
+                                    // Same cell: a click, dispatch
+                                    // exactly as before.
+                                    selection = None;
+                                    if let Some(action) =
+                                        ratatui_shell::action_at(
+                                            &hitboxes,
+                                            mouse.column,
+                                            mouse.row,
+                                        )
+                                        .map(str::to_string)
+                                    {
+                                        last_action = Some(action.clone());
+                                        match action.as_str() {
+                                            "quit" => break,
+                                            "refresh" => refresh_all!(),
+                                            // Compat .on_click(fn)
+                                            // handlers registered by
+                                            // the mod itself.
+                                            _ => {
+                                                watcher.click(&action);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
+                        _ => {}
+                    },
+                    Event::Resize(_, _) => {
+                        // Coordinates no longer match the frame.
+                        selection = None;
                     }
                     _ => {}
                 }
@@ -1014,6 +1332,8 @@ mod tests {
             "EXAMPLES:",
             "--check",
             "--snapshot",
+            "--changelog",
+            "mods/changelog/mod.js",
             "--skill",
             "--mod",
             "--config",
@@ -1027,6 +1347,19 @@ mod tests {
     }
 
     #[test]
+    fn changelog_flag_text_is_embedded_changelog() {
+        // --changelog prints exactly this (via print_text, so
+        // broken-pipe safe like --help/--skill).
+        let md = ratatui_shell::changelog::CHANGELOG_MD;
+        assert!(md.starts_with("# Changelog"));
+        assert!(md.contains("## Unreleased"));
+        assert!(md.contains(&format!("## {VERSION}")));
+        let entries = ratatui_shell::changelog::entries();
+        assert_eq!(entries[0].version, "Unreleased");
+        assert!(entries.iter().any(|e| e.current && e.version == VERSION));
+    }
+
+    #[test]
     fn skill_text_covers_key_commands() {
         for needle in [
             "name: herdr-rtui",
@@ -1036,6 +1369,8 @@ mod tests {
             "--mod",
             "--config",
             "--skill",
+            "--changelog",
+            "changelog()",
             "convert-mod",
             "settings.json",
             "keys.json",
@@ -1049,12 +1384,78 @@ mod tests {
     }
 
     #[test]
+    fn mouse_selection_extracts_text() {
+        let buffer = ratatui::buffer::Buffer::with_lines([
+            "hello world   ",
+            "second line   ",
+            "third         ",
+        ]);
+        // Single row, partial.
+        let sel = Selection { anchor: (6, 0), head: (10, 0) };
+        assert_eq!(selection_text(&buffer, &sel), "world");
+        // Multi-row: partial first/last, full middle, trailing
+        // spaces trimmed per line.
+        let sel = Selection { anchor: (6, 0), head: (4, 2) };
+        assert_eq!(
+            selection_text(&buffer, &sel),
+            "world\nsecond line\nthird"
+        );
+        // Dragging up/left selects the same text.
+        let sel = Selection { anchor: (4, 2), head: (6, 0) };
+        assert_eq!(
+            selection_text(&buffer, &sel),
+            "world\nsecond line\nthird"
+        );
+        // Head past the frame edge clamps instead of panicking.
+        let sel = Selection { anchor: (0, 2), head: (99, 99) };
+        assert_eq!(selection_text(&buffer, &sel), "third");
+    }
+
+    #[test]
+    fn mouse_drag_vs_click_threshold() {
+        // Same cell down/up is a click (button dispatch).
+        let click = Selection { anchor: (5, 5), head: (5, 5) };
+        assert!(!click.is_drag());
+        // Any movement, even one cell, is a drag-select.
+        assert!(Selection { anchor: (5, 5), head: (6, 5) }.is_drag());
+        assert!(Selection { anchor: (5, 5), head: (5, 6) }.is_drag());
+    }
+
+    #[test]
+    fn osc52_and_base64_encoding() {
+        // RFC 4648 test vectors, incl. padding.
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(osc52_copy("foo"), "\x1b]52;c;Zm9v\x07");
+        // Non-ASCII copies as UTF-8 bytes.
+        assert_eq!(osc52_copy("é"), "\x1b]52;c;w6k=\x07");
+    }
+
+    #[test]
+    fn selection_highlight_reverses_cells_only() {
+        let mut buffer = ratatui::buffer::Buffer::with_lines(["abc", "def"]);
+        let sel = Selection { anchor: (1, 0), head: (1, 1) };
+        highlight_selection(&mut buffer, &sel);
+        assert!(!buffer[(0, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(buffer[(1, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(buffer[(2, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(buffer[(0, 1)].modifier.contains(Modifier::REVERSED));
+        assert!(buffer[(1, 1)].modifier.contains(Modifier::REVERSED));
+        assert!(!buffer[(2, 1)].modifier.contains(Modifier::REVERSED));
+        // Symbols untouched: extraction still plain text.
+        assert_eq!(selection_text(&buffer, &sel), "bc\nde");
+    }
+
+    #[test]
     fn herdr_data_carries_selection_and_output() {
         let snap = hc::demo_snapshot("test");
         let mut app = App::default();
         app.select_next(snap.terminals.len());
         app.focus(snap.terminals.len());
-        let data = herdr_data(&snap, &app);
+        let data = herdr_data(&snap, &app, &config::Config::default());
         assert_eq!(data.selected.as_deref(), Some("t2"));
         assert!(data.focused);
         assert_eq!(data.terminals[0].address, "t1");
