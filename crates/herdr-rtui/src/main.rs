@@ -24,11 +24,12 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn usage() -> &'static str {
     "herdr-rtui — Ratatui client for herdr-core (hc)\n\
      \n\
-     USAGE:\n  herdr-rtui [--mod <path>] [--demo]\n  herdr-rtui --check [--mod <path>] [--demo]\n\
+     USAGE:\n  herdr-rtui [--mod <path>] [--demo]\n  herdr-rtui --check [--mod <path>] [--demo]\n  herdr-rtui --snapshot [--mod <path>] [--demo]\n\
      \n\
      OPTIONS:\n  --mod <path>   mod.js to render (default: mods/example/mod.js)\n  \
      --demo         force demo sidebar data (ignore any hc socket)\n  \
      --check        no TTY: load mod, probe hc, print tree, exit\n  \
+     --snapshot     no TTY: render one 100x30 frame as plain text, exit\n  \
      -h, --help     this help\n  -V, --version  version\n\
      \n\
      KEYS: q/Esc quit, r refresh. Mod hot-reloads on save.\n\
@@ -41,6 +42,7 @@ struct Args {
     mod_path: PathBuf,
     demo: bool,
     check: bool,
+    snapshot: bool,
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
@@ -48,6 +50,7 @@ fn parse_args() -> Result<Option<Args>, String> {
         mod_path: PathBuf::from("mods/example/mod.js"),
         demo: false,
         check: false,
+        snapshot: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -61,6 +64,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 return Ok(None);
             }
             "--check" => a.check = true,
+            "--snapshot" => a.snapshot = true,
             "--demo" => a.demo = true,
             "--mod" => {
                 a.mod_path = PathBuf::from(it.next().ok_or("--mod needs a path")?);
@@ -147,6 +151,28 @@ fn draw(f: &mut Frame, snap: &hc::Snapshot, watcher: &ModWatcher) {
     );
 }
 
+/// Render one frame to a plain-text snapshot (no TTY needed).
+/// Used by CI (GitHub Actions + asciinema) to prove the TUI draws,
+/// and to attach a readable snapshot artifact to the workflow run.
+fn snapshot(args: &Args) -> Result<(), String> {
+    let watcher = ModWatcher::new(args.mod_path.clone())?;
+    let snap = hc::snapshot(args.demo);
+    let backend = ratatui::backend::TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
+    terminal
+        .draw(|f| draw(f, &snap, &watcher))
+        .map_err(|e| e.to_string())?;
+    let buffer = terminal.backend().buffer().clone();
+    for y in 0..buffer.area.height {
+        let mut line = String::new();
+        for x in 0..buffer.area.width {
+            line.push_str(buffer[(x, y)].symbol());
+        }
+        println!("{}", line.trim_end());
+    }
+    Ok(())
+}
+
 fn run_tui(args: Args) -> Result<(), String> {
     let mut watcher = ModWatcher::new(args.mod_path.clone())?;
     let mut snap = hc::snapshot(args.demo);
@@ -202,7 +228,13 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let result = if args.check { check(&args) } else { run_tui(args) };
+    let result = if args.snapshot {
+        snapshot(&args)
+    } else if args.check {
+        check(&args)
+    } else {
+        run_tui(args)
+    };
     if let Err(e) = result {
         eprintln!("herdr-rtui: {e}");
         std::process::exit(1);
