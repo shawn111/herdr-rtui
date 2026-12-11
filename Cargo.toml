@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/ratatui-shell", "crates/herdr-rtui"]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+version = "0.1.0"
+
+[workspace.dependencies]
+ratatui = "0.29"
+crossterm = "0.28"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Terminal-only by design: no GPUI / wgpu / X11 / Wayland anywhere in
+# this workspace. That is the whole point for a 2-core, no-GPU VM.
+[profile.release]
+opt-level = 2
