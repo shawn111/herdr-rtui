@@ -1,9 +1,13 @@
 //! herdr-rtui: a Ratatui client for herdr-core, for machines where
 //! herdr-app (GPUI/wgpu) is too slow on headless / no-GPU machines.
 //!
-//! Keys: q / Esc / Ctrl-C quit, r refresh hc + mod. Mouse: click
-//! mod buttons ("refresh" / "quit" actions). Mod file hot-reloads;
-//! mods read the current snapshot via the `herdr` global.
+//! Keys: Up/Down or j/k select a terminal, Enter focuses its PTY
+//! pane, Esc unfocuses (Esc/q quit when unfocused), r refresh.
+//! While focused, typing edits a line buffer and Enter submits it
+//! with `terminal.send` (paste + Enter — hc has no raw-keystroke
+//! plain-mode RPC; see hc.rs). Mouse: click mod buttons
+//! ("refresh" / "quit" actions). Mod file hot-reloads; mods read
+//! the current snapshot via the `herdr` global / "herdr" module.
 
 mod hc;
 
@@ -17,6 +21,7 @@ use crossterm::terminal::{
 use crossterm::ExecutableCommand;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, Paragraph};
 use ratatui::{Frame, Terminal};
 use ratatui_shell::{HerdrData, HerdrEntry, Hitbox, ModWatcher};
@@ -80,10 +85,15 @@ fn parse_args() -> Result<Option<Args>, String> {
     Ok(Some(a))
 }
 
-fn herdr_data(snap: &hc::Snapshot) -> HerdrData {
+fn herdr_data(snap: &hc::Snapshot, app: &App) -> HerdrData {
     let entries = |rows: &[hc::Entry]| {
         rows.iter()
-            .map(|e| HerdrEntry::new(e.label.clone(), e.detail.clone()))
+            .map(|e| {
+                let mut entry = HerdrEntry::new(e.label.clone(), e.detail.clone());
+                entry.address = e.address.clone();
+                entry.output = e.output.clone();
+                entry
+            })
             .collect()
     };
     HerdrData {
@@ -91,17 +101,127 @@ fn herdr_data(snap: &hc::Snapshot) -> HerdrData {
         live: snap.live,
         terminals: entries(&snap.terminals),
         machines: entries(&snap.machines),
+        selected: app.selected_address(snap),
+        focused: app.focused,
+    }
+}
+
+/// Sidebar selection + PTY-pane focus/input state. Pure transitions
+/// (no TTY, no socket) so they are unit-testable; the TUI loop
+/// performs the actual hc calls the transitions ask for.
+#[derive(Debug, Default)]
+struct App {
+    selected: usize,
+    focused: bool,
+    /// Line being typed while the pane is focused.
+    input: String,
+}
+
+impl App {
+    fn clamp(&mut self, count: usize) {
+        if count == 0 {
+            self.selected = 0;
+            self.focused = false;
+        } else if self.selected >= count {
+            self.selected = count - 1;
+        }
+    }
+    fn select_next(&mut self, count: usize) {
+        if count > 0 {
+            self.selected = (self.selected + 1).min(count - 1);
+        }
+    }
+    fn select_prev(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+    fn selected_address(&self, snap: &hc::Snapshot) -> Option<String> {
+        snap.terminals
+            .get(self.selected)
+            .map(|t| t.address.clone())
+            .filter(|a| !a.is_empty())
+    }
+    /// Enter on the sidebar. Returns true if focus changed.
+    fn focus(&mut self, count: usize) -> bool {
+        if count == 0 || self.focused {
+            return false;
+        }
+        self.focused = true;
+        true
+    }
+    fn unfocus(&mut self) -> bool {
+        let was = self.focused;
+        self.focused = false;
+        was
+    }
+    fn type_char(&mut self, c: char) {
+        if self.focused {
+            self.input.push(c);
+        }
+    }
+    fn backspace(&mut self) {
+        if self.focused {
+            self.input.pop();
+        }
+    }
+    /// Enter while focused: take the buffered line (possibly
+    /// empty). The caller sends it live, or echoes it in demo.
+    fn submit(&mut self) -> Option<String> {
+        if !self.focused {
+            return None;
+        }
+        Some(std::mem::take(&mut self.input))
+    }
+}
+
+/// Demo-mode submit: echo the line into the terminal's simulated
+/// output so interaction is visible without a live hc.
+fn demo_echo(snap: &mut hc::Snapshot, selected: usize, line: &str) {
+    if let Some(term) = snap.terminals.get_mut(selected) {
+        term.output.push(format!("> {line}"));
+        term.output
+            .push("(demo: line not sent — no live hc)".into());
+    }
+}
+
+/// Fetch the selected terminal's output into the snapshot.
+/// Live: `terminal.read` polling (see hc.rs for why not attach).
+/// Errors land in the pane as a line, never a crash.
+/// Returns true if the output changed.
+fn refresh_output(snap: &mut hc::Snapshot, selected: usize) -> bool {
+    if !snap.live {
+        return false;
+    }
+    let Some(term) = snap.terminals.get(selected) else {
+        return false;
+    };
+    if term.address.is_empty() {
+        return false;
+    }
+    let address = term.address.clone();
+    let lines = match hc::read_terminal(snap, &address) {
+        Ok(lines) if lines.is_empty() => vec!["(terminal.read: empty screen)".into()],
+        Ok(lines) => lines,
+        Err(e) => vec![format!("(terminal.read failed: {e})")],
+    };
+    let term = &mut snap.terminals[selected];
+    if term.output == lines {
+        false
+    } else {
+        term.output = lines;
+        true
     }
 }
 
 fn check(args: &Args) -> Result<(), String> {
-    let snap = hc::snapshot(args.demo);
-    let watcher = ModWatcher::new_with(args.mod_path.clone(), herdr_data(&snap))?;
+    let mut snap = hc::snapshot(args.demo);
+    let app = App::default();
+    refresh_output(&mut snap, app.selected);
+    let watcher = ModWatcher::new_with(args.mod_path.clone(), herdr_data(&snap, &app))?;
     println!("herdr-rtui {VERSION} --check");
     println!("hc: {}", snap.source);
     println!("terminals ({}):", snap.terminals.len());
     for t in &snap.terminals {
-        println!("  {} — {}", t.label, t.detail);
+        println!("  {} — {} ({} output lines)", t.label, t.detail, t.output.len());
     }
     println!("machines ({}):", snap.machines.len());
     for m in &snap.machines {
@@ -127,6 +247,7 @@ fn draw(
     watcher: &ModWatcher,
     hitboxes: &mut Vec<Hitbox>,
     last_action: Option<&str>,
+    app: &App,
 ) {
     hitboxes.clear();
     let rows = Layout::default()
@@ -138,19 +259,37 @@ fn draw(
         .constraints([Constraint::Length(30), Constraint::Min(1)])
         .split(rows[0]);
 
-    let mut items: Vec<String> = snap
+    let mut items: Vec<Line> = snap
         .terminals
         .iter()
-        .map(|t| format!("{}  {}", t.label, t.detail))
+        .enumerate()
+        .map(|(i, t)| {
+            let marker = if i == app.selected { "> " } else { "  " };
+            let style = if i == app.selected {
+                Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            Line::from(Span::styled(format!("{marker}{}  {}", t.label, t.detail), style))
+        })
         .collect();
     if !snap.machines.is_empty() {
-        items.push("— machines —".into());
-        items.extend(snap.machines.iter().map(|m| format!("{}  {}", m.label, m.detail)));
+        items.push(Line::from("— machines —"));
+        items.extend(
+            snap.machines
+                .iter()
+                .map(|m| Line::from(format!("  {}  {}", m.label, m.detail))),
+        );
     }
     let sidebar = List::new(items).block(
         Block::default()
             .borders(Borders::ALL)
-            .title(if snap.live { " terminals (hc) " } else { " terminals (DEMO) " }),
+            .title(match (snap.live, app.focused) {
+                (true, true) => " terminals (hc) [pane focused] ",
+                (true, false) => " terminals (hc) ",
+                (false, true) => " terminals (DEMO) [pane focused] ",
+                (false, false) => " terminals (DEMO) ",
+            }),
     );
     f.render_widget(sidebar, cols[0]);
 
@@ -161,8 +300,13 @@ fn draw(
     f.render_widget(main_block, cols[1]);
     ratatui_shell::render_with_hitboxes(f, inner, &watcher.node, hitboxes);
 
+    let keys = if app.focused {
+        format!("input> {}_ | Enter send, Esc unfocus", app.input)
+    } else {
+        "j/k select, Enter focus pane, q quit, r refresh, click buttons".to_string()
+    };
     let status = format!(
-        " {} | mod reloads: {}{}{} | q quit, r refresh, click buttons ",
+        " {} | mod reloads: {}{}{} | {} ",
         snap.source,
         watcher.reloads,
         last_action.map(|a| format!(" | action: {a}")).unwrap_or_default(),
@@ -170,7 +314,8 @@ fn draw(
             .last_error
             .as_ref()
             .map(|e| format!(" | mod error: {e}"))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        keys
     );
     f.render_widget(
         Paragraph::new(status).style(Style::default().add_modifier(Modifier::REVERSED)),
@@ -182,13 +327,15 @@ fn draw(
 /// Used by CI (GitHub Actions + asciinema) to prove the TUI draws,
 /// and to attach a readable snapshot artifact to the workflow run.
 fn snapshot(args: &Args) -> Result<(), String> {
-    let snap = hc::snapshot(args.demo);
-    let watcher = ModWatcher::new_with(args.mod_path.clone(), herdr_data(&snap))?;
+    let mut snap = hc::snapshot(args.demo);
+    let app = App::default();
+    refresh_output(&mut snap, app.selected);
+    let watcher = ModWatcher::new_with(args.mod_path.clone(), herdr_data(&snap, &app))?;
     let backend = ratatui::backend::TestBackend::new(100, 30);
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
     let mut hitboxes = Vec::new();
     terminal
-        .draw(|f| draw(f, &snap, &watcher, &mut hitboxes, None))
+        .draw(|f| draw(f, &snap, &watcher, &mut hitboxes, None, &app))
         .map_err(|e| e.to_string())?;
     let buffer = terminal.backend().buffer().clone();
     for y in 0..buffer.area.height {
@@ -203,9 +350,16 @@ fn snapshot(args: &Args) -> Result<(), String> {
 
 fn run_tui(args: Args) -> Result<(), String> {
     let mut snap = hc::snapshot(args.demo);
-    let mut watcher = ModWatcher::new_with(args.mod_path.clone(), herdr_data(&snap))?;
+    let mut app = App::default();
+    app.clamp(snap.terminals.len());
+    refresh_output(&mut snap, app.selected);
+    let mut watcher = ModWatcher::new_with(args.mod_path.clone(), herdr_data(&snap, &app))?;
     let mut hitboxes: Vec<Hitbox> = Vec::new();
     let mut last_action: Option<String> = None;
+    // terminal.send results arrive here (sent off-thread: hc may
+    // wait seconds for a draft/quiet period before delivering).
+    let (send_tx, send_rx) = std::sync::mpsc::channel::<String>();
+    let mut tick: u64 = 0;
 
     enable_raw_mode().map_err(|e| e.to_string())?;
     let mut stdout: Stdout = std::io::stdout();
@@ -217,26 +371,118 @@ fn run_tui(args: Args) -> Result<(), String> {
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
 
     let result = (|| -> Result<(), String> {
+        // Refresh snapshot + selected output + mod data together.
+        macro_rules! refresh_all {
+            () => {{
+                let demo_output: Vec<(String, Vec<String>)> = if snap.live {
+                    Vec::new()
+                } else {
+                    snap.terminals
+                        .iter()
+                        .map(|t| (t.address.clone(), t.output.clone()))
+                        .collect()
+                };
+                snap = hc::snapshot(args.demo);
+                // Keep demo echoes across a refresh.
+                for (address, output) in demo_output {
+                    if let Some(t) = snap
+                        .terminals
+                        .iter_mut()
+                        .find(|t| t.address == address)
+                    {
+                        t.output = output;
+                    }
+                }
+                app.clamp(snap.terminals.len());
+                refresh_output(&mut snap, app.selected);
+                watcher.set_data(herdr_data(&snap, &app));
+            }};
+        }
         loop {
             watcher.poll();
+            tick += 1;
+            // Poll the selected terminal's output ~1x/s when live.
+            if snap.live && tick % 4 == 0 && refresh_output(&mut snap, app.selected) {
+                watcher.set_data(herdr_data(&snap, &app));
+            }
+            while let Ok(msg) = send_rx.try_recv() {
+                last_action = Some(msg);
+                if refresh_output(&mut snap, app.selected) {
+                    watcher.set_data(herdr_data(&snap, &app));
+                }
+            }
             terminal
-                .draw(|f| draw(f, &snap, &watcher, &mut hitboxes, last_action.as_deref()))
+                .draw(|f| draw(f, &snap, &watcher, &mut hitboxes, last_action.as_deref(), &app))
                 .map_err(|e| e.to_string())?;
             if event::poll(Duration::from_millis(250)).map_err(|e| e.to_string())? {
                 match event::read().map_err(|e| e.to_string())? {
-                    Event::Key(key) => match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => break,
-                        KeyCode::Char('c')
-                            if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    Event::Key(key) => {
+                        if key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL)
                         {
-                            break
+                            break;
                         }
-                        KeyCode::Char('r') => {
-                            snap = hc::snapshot(args.demo);
-                            watcher.set_data(herdr_data(&snap));
+                        if app.focused {
+                            match key.code {
+                                KeyCode::Esc => {
+                                    app.unfocus();
+                                    watcher.set_data(herdr_data(&snap, &app));
+                                }
+                                KeyCode::Enter => {
+                                    if let Some(line) = app.submit() {
+                                        if snap.live {
+                                            if let (Some(socket), Some(address)) = (
+                                                snap.socket.clone(),
+                                                app.selected_address(&snap),
+                                            ) {
+                                                last_action =
+                                                    Some(format!("sending to {address}…"));
+                                                let tx = send_tx.clone();
+                                                std::thread::spawn(move || {
+                                                    let msg = match hc::send_line(
+                                                        &socket, &address, &line,
+                                                    ) {
+                                                        Ok(()) => {
+                                                            format!("sent to {address}")
+                                                        }
+                                                        Err(e) => format!("send failed: {e}"),
+                                                    };
+                                                    let _ = tx.send(msg);
+                                                });
+                                            }
+                                        } else {
+                                            demo_echo(&mut snap, app.selected, &line);
+                                            watcher.set_data(herdr_data(&snap, &app));
+                                        }
+                                    }
+                                }
+                                KeyCode::Backspace => app.backspace(),
+                                KeyCode::Char(c) => app.type_char(c),
+                                _ => {}
+                            }
+                        } else {
+                            match key.code {
+                                KeyCode::Char('q') | KeyCode::Esc => break,
+                                KeyCode::Char('r') => refresh_all!(),
+                                KeyCode::Down | KeyCode::Char('j') => {
+                                    app.select_next(snap.terminals.len());
+                                    refresh_output(&mut snap, app.selected);
+                                    watcher.set_data(herdr_data(&snap, &app));
+                                }
+                                KeyCode::Up | KeyCode::Char('k') => {
+                                    app.select_prev();
+                                    refresh_output(&mut snap, app.selected);
+                                    watcher.set_data(herdr_data(&snap, &app));
+                                }
+                                KeyCode::Enter => {
+                                    if app.focus(snap.terminals.len()) {
+                                        watcher.set_data(herdr_data(&snap, &app));
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
-                        _ => {}
-                    },
+                    }
                     Event::Mouse(mouse)
                         if mouse.kind == MouseEventKind::Down(MouseButton::Left) =>
                     {
@@ -247,10 +493,7 @@ fn run_tui(args: Args) -> Result<(), String> {
                             last_action = Some(action.clone());
                             match action.as_str() {
                                 "quit" => break,
-                                "refresh" => {
-                                    snap = hc::snapshot(args.demo);
-                                    watcher.set_data(herdr_data(&snap));
-                                }
+                                "refresh" => refresh_all!(),
                                 _ => {}
                             }
                         }
@@ -267,6 +510,74 @@ fn run_tui(args: Args) -> Result<(), String> {
     terminal.backend_mut().execute(LeaveAlternateScreen).ok();
     terminal.show_cursor().ok();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_and_focus_transitions() {
+        let mut app = App::default();
+        assert_eq!(app.selected, 0);
+        app.select_next(3);
+        app.select_next(3);
+        app.select_next(3); // clamps at the end
+        assert_eq!(app.selected, 2);
+        app.select_prev();
+        assert_eq!(app.selected, 1);
+        assert!(app.focus(3));
+        assert!(app.focused);
+        assert!(!app.focus(3), "already focused");
+        assert!(app.unfocus());
+        assert!(!app.unfocus());
+        // No terminals: cannot focus, selection clamps, unfocuses.
+        let mut app = App { selected: 5, focused: true, input: String::new() };
+        app.clamp(0);
+        assert_eq!(app.selected, 0);
+        assert!(!app.focused);
+        assert!(!app.focus(0));
+    }
+
+    #[test]
+    fn focused_typing_and_demo_echo() {
+        let mut snap = hc::demo_snapshot("test");
+        let mut app = App::default();
+        // Unfocused typing is ignored (q/r/j/k stay commands).
+        app.type_char('q');
+        assert!(app.input.is_empty());
+        assert!(app.submit().is_none());
+
+        assert!(app.focus(snap.terminals.len()));
+        for c in "echo hi".chars() {
+            app.type_char(c);
+        }
+        app.type_char('x');
+        app.backspace();
+        assert_eq!(app.input, "echo hi");
+        let line = app.submit().unwrap();
+        assert_eq!(line, "echo hi");
+        assert!(app.input.is_empty());
+        demo_echo(&mut snap, app.selected, &line);
+        let output = &snap.terminals[0].output;
+        assert!(output.iter().any(|l| l == "> echo hi"), "{output:?}");
+        assert!(output.iter().any(|l| l.contains("demo")), "{output:?}");
+        // Other terminals untouched.
+        assert!(!snap.terminals[1].output.iter().any(|l| l.contains("echo hi")));
+    }
+
+    #[test]
+    fn herdr_data_carries_selection_and_output() {
+        let snap = hc::demo_snapshot("test");
+        let mut app = App::default();
+        app.select_next(snap.terminals.len());
+        app.focus(snap.terminals.len());
+        let data = herdr_data(&snap, &app);
+        assert_eq!(data.selected.as_deref(), Some("t2"));
+        assert!(data.focused);
+        assert_eq!(data.terminals[0].address, "t1");
+        assert!(!data.terminals[0].output.is_empty());
+    }
 }
 
 fn main() {
