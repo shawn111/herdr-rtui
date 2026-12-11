@@ -492,8 +492,14 @@ mod tests {
     use super::*;
 
     fn temp_ctx() -> (PathBuf, WorkspaceContext) {
-        let dir = std::env::temp_dir()
-            .join(format!("rtui-workspace-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "rtui-workspace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("README.md"), "# hi\n").unwrap();
