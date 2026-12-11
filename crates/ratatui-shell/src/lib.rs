@@ -1,0 +1,150 @@
+//! ratatui-shell: a declarative UI tree for JS mods, rendered to
+//! Ratatui character cells instead of GPU pixels.
+//!
+//! The node vocabulary deliberately mirrors the gpui-shell / gpui-kit
+//! builder names herdr-app mods already use (`v_flex`, `h_flex`, `div`,
+//! `text`, `button`, `list`, `table`), so a future compatibility
+//! adapter can feed the same mod to both clients. Pixel-ish values
+//! (`padding`, `gap`) are interpreted as terminal cells here.
+//!
+//! Mod format (see `loader`): a `mod.js` file default-exporting a
+//! tree, evaluated by QuickJS (rquickjs, default feature) with
+//! builder globals; a plain JSON tree also works and is the fallback
+//! for `--no-default-features` builds.
+
+pub mod loader;
+pub mod render;
+
+use serde::{Deserialize, Serialize};
+
+/// One node in a mod's UI tree.
+///
+/// Serialised form (what mods write):
+/// ```json
+/// { "type": "v_flex", "gap": 1, "children": [
+///     { "type": "text", "text": "hello" },
+///     { "type": "button", "text": "Refresh", "on_click": "refresh" }
+/// ] }
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiNode {
+    /// v_flex | h_flex | div | text | paragraph | button | list | table
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<UiNode>,
+    /// Rows for `list` (one string per row).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<String>,
+    /// Rows for `table` (one Vec of cells per row; first row is header).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<Vec<String>>,
+    /// Cells of spacing between flex children.
+    #[serde(default)]
+    pub gap: u16,
+    /// Cells of padding inside a `div`.
+    #[serde(default)]
+    pub padding: u16,
+    /// Relative flex weight (default 1).
+    #[serde(default = "one")]
+    pub weight: u16,
+    /// Click handler name. Recorded, not yet dispatched (MVP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_click: Option<String>,
+}
+
+fn one() -> u16 {
+    1
+}
+
+impl UiNode {
+    fn leaf(kind: &str, text: impl Into<String>) -> Self {
+        UiNode {
+            kind: kind.into(),
+            text: Some(text.into()),
+            title: None,
+            children: Vec::new(),
+            items: Vec::new(),
+            rows: Vec::new(),
+            gap: 0,
+            padding: 0,
+            weight: 1,
+            on_click: None,
+        }
+    }
+    fn container(kind: &str, children: Vec<UiNode>) -> Self {
+        UiNode {
+            kind: kind.into(),
+            text: None,
+            title: None,
+            children,
+            items: Vec::new(),
+            rows: Vec::new(),
+            gap: 0,
+            padding: 0,
+            weight: 1,
+            on_click: None,
+        }
+    }
+    pub fn title(mut self, t: impl Into<String>) -> Self {
+        self.title = Some(t.into());
+        self
+    }
+    pub fn gap(mut self, g: u16) -> Self {
+        self.gap = g;
+        self
+    }
+    pub fn padding(mut self, p: u16) -> Self {
+        self.padding = p;
+        self
+    }
+    pub fn weight(mut self, w: u16) -> Self {
+        self.weight = w.max(1);
+        self
+    }
+    pub fn on_click(mut self, name: impl Into<String>) -> Self {
+        self.on_click = Some(name.into());
+        self
+    }
+    /// Total node count, for --check output and tests.
+    pub fn count(&self) -> usize {
+        1 + self.children.iter().map(UiNode::count).sum::<usize>()
+    }
+}
+
+// Builder functions, named after the gpui-shell vocabulary.
+pub fn v_flex(children: Vec<UiNode>) -> UiNode {
+    UiNode::container("v_flex", children)
+}
+pub fn h_flex(children: Vec<UiNode>) -> UiNode {
+    UiNode::container("h_flex", children)
+}
+pub fn div(children: Vec<UiNode>) -> UiNode {
+    UiNode::container("div", children)
+}
+pub fn text(s: impl Into<String>) -> UiNode {
+    UiNode::leaf("text", s)
+}
+pub fn paragraph(s: impl Into<String>) -> UiNode {
+    UiNode::leaf("paragraph", s)
+}
+pub fn button(label: impl Into<String>) -> UiNode {
+    UiNode::leaf("button", label)
+}
+pub fn list(items: Vec<String>) -> UiNode {
+    let mut n = UiNode::container("list", Vec::new());
+    n.items = items;
+    n
+}
+pub fn table(rows: Vec<Vec<String>>) -> UiNode {
+    let mut n = UiNode::container("table", Vec::new());
+    n.rows = rows;
+    n
+}
+
+pub use loader::{load_mod, parse_mod_source, ModWatcher};
+pub use render::render;
