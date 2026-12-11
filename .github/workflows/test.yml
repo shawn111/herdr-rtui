@@ -27,7 +27,7 @@ jobs:
         run: cargo test --workspace
 
       # Compiler-free / JSON-mod path must keep working too
-      # (this is the fallback for a VM without a C compiler).
+      # (this is the fallback for a machine without a C compiler).
       - name: Build + test without QuickJS
         run: |
           cargo build --workspace --no-default-features
