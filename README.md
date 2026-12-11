@@ -7,6 +7,12 @@ draws character cells only — no GPUI, no wgpu, no X11/Wayland — and
 works over SSH. Live state (terminals, agents) stays in headless
 herdr-core; this is a thin, fast view on it, with JS mods.
 
+[![asciicast](https://asciinema.org/a/CNOACekh3KRor9i0.svg)](https://asciinema.org/a/CNOACekh3KRor9i0)
+
+Watch it run: [herdr-rtui --demo on asciinema](https://asciinema.org/a/CNOACekh3KRor9i0)
+(recorded 2026-12-11; claim/preserve via the asciinema account link
+if it is still unlinked, otherwise it may expire)
+
 Status: **MVP scaffold.** It builds, tests pass, `--check` works.
 It has **not** been tested against a real `hc` (none on the build
 machine); the hc adapter was tested against a mock Unix socket
