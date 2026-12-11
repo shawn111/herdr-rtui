@@ -46,8 +46,6 @@ export default v_flex([
   ),
   list(
     [
-      "async mods",
-      "live updates via events.subscribe",
       "gpui-shell compat adapter: one mod, both clients",
     ],
     { title: " next ", weight: 4 }
