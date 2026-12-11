@@ -1352,10 +1352,9 @@ mod tests {
         // broken-pipe safe like --help/--skill).
         let md = ratatui_shell::changelog::CHANGELOG_MD;
         assert!(md.starts_with("# Changelog"));
-        assert!(md.contains("## Unreleased"));
-        assert!(md.contains(&format!("## {VERSION}")));
+                assert!(md.contains(&format!("## {VERSION}")));
         let entries = ratatui_shell::changelog::entries();
-        assert_eq!(entries[0].version, "Unreleased");
+        assert_eq!(entries[0].version, VERSION);
         assert!(entries.iter().any(|e| e.current && e.version == VERSION));
     }
 
