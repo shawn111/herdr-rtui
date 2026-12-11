@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Mouse drag resize: grab the sidebar/main separator (one
+  cell of tolerance) and drag — sidebar width follows live,
+  clamped to 16 cells – 60% of frame width; release persists
+  `sidebar_width` to settings.json (rtui home, or the
+  `--config` file; other keys preserved; `--no-config` is
+  session-only and the status bar says so). New split main
+  area: `main_split` setting (100 = no split, default;
+  20–80 = percent of main height for the mod pane over a
+  terminal-output pane sharing its border line), its
+  horizontal separator drags the same way. Keyboard fallback
+  `[` / `]` (sidebar) and `{` / `}` (split; `{` opens at
+  80%, `}` past 80% closes). A separator drag never triggers
+  buttons or text-select/copy; default snapshot unchanged.
+
+### Changed
+
+- Zellij-style layout, closer to the original: adjacent panes
+  now share one border line with proper tee/cross junctions
+  (`├┤┬┴┼`; heavy/double variants follow `border_style`,
+  rounded corners stay rounded) instead of separate boxes —
+  sidebar, mod panel, and bordered mod panes flush to the
+  frame form one connected frame with no double borders and
+  no wasted margin (`gap > 0` in a mod keeps its authored
+  spacing; host `padding > 0` is deliberate air). New top tab
+  bar (rounded active tab) and bottom status/help bar (mode
+  pill `NORMAL`/`PANE`, key hints, terminal count, then
+  source/events/reloads detail). Both bars are configurable:
+  `show_tab_bar` / `show_status_bar` in settings.json
+  (default true), `--no-tab-bar` / `--no-status-bar` on the
+  CLI, reported in `--check`.
+
 ## 0.2.0 — 2026-12-12
 
 ### Added
