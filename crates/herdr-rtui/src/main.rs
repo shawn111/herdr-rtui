@@ -606,7 +606,11 @@ fn run_tui(args: Args) -> Result<(), String> {
                             match action.as_str() {
                                 "quit" => break,
                                 "refresh" => refresh_all!(),
-                                _ => {}
+                                // Compat .on_click(fn) handlers
+                                // registered by the mod itself.
+                                _ => {
+                                    watcher.click(&action);
+                                }
                             }
                         }
                     }
