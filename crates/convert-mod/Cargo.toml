@@ -1,0 +1,8 @@
+[package]
+name = "convert-mod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Convert a herdr-app mod to a ratatui-shell mod, with a supported/approximated/not-supported report"
+
+[dependencies]
