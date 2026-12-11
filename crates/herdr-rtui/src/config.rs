@@ -381,6 +381,19 @@ fn env_path(var: &str) -> Option<PathBuf> {
     std::env::var(var).ok().filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+/// Home directory: $HOME on Unix/macOS, %USERPROFILE% on Windows
+/// (where HOME is usually unset). herdr-app uses ~/.config/herdr-app
+/// on every OS, so the .config suffix is kept on Windows too.
+fn home_dir() -> PathBuf {
+    env_path("HOME")
+        .or_else(|| env_path("USERPROFILE"))
+        .unwrap_or_default()
+}
+
+fn config_base() -> PathBuf {
+    env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home_dir().join(".config"))
+}
+
 pub fn app_home(over: &Overrides) -> PathBuf {
     if let Some(p) = &over.app_home {
         return p.clone();
@@ -388,9 +401,7 @@ pub fn app_home(over: &Overrides) -> PathBuf {
     if let Some(p) = env_path("HERDR_APP_HOME") {
         return p;
     }
-    let base = env_path("XDG_CONFIG_HOME")
-        .unwrap_or_else(|| env_path("HOME").unwrap_or_default().join(".config"));
-    base.join("herdr-app")
+    config_base().join("herdr-app")
 }
 
 pub fn rtui_home(over: &Overrides) -> PathBuf {
@@ -400,9 +411,7 @@ pub fn rtui_home(over: &Overrides) -> PathBuf {
     if let Some(p) = env_path("HERDR_RTUI_HOME") {
         return p;
     }
-    let base = env_path("XDG_CONFIG_HOME")
-        .unwrap_or_else(|| env_path("HOME").unwrap_or_default().join(".config"));
-    base.join("herdr-rtui")
+    config_base().join("herdr-rtui")
 }
 
 const APPLIED_KEYS: &[&str] = &[

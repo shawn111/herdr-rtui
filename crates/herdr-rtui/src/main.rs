@@ -34,33 +34,80 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, Paragraph};
 use ratatui::{Frame, Terminal};
 use ratatui_shell::{HerdrData, HerdrEntry, Hitbox, ModWatcher};
-use std::io::Stdout;
+use std::io::{Stdout, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Agent skill text, embedded so `--skill` works from a release
+/// tarball with no repo checkout. Source of truth is the file.
+const SKILL: &str = include_str!("../../../skills/herdr-rtui/SKILL.md");
+
 fn usage() -> &'static str {
-    "herdr-rtui — Ratatui client for herdr-core (hc)\n\
-     \n\
-     USAGE:\n  herdr-rtui [--mod <path>] [--demo]\n  herdr-rtui --check [--mod <path>] [--demo]\n  herdr-rtui --snapshot [--mod <path>] [--demo]\n\
-     \n\
-     OPTIONS:\n  --mod <path>   mod.js to render (default: config mod, else mods/example/mod.js)\n  \
-     --config <path> rtui settings.json override file\n  \
-     --app-home <path> herdr-app home (default $HERDR_APP_HOME or ~/.config/herdr-app)\n  \
-     --theme <name> theme preset or themes/<name>.json\n  \
-     --session <name> hc session name\n  \
-     --socket <path> hc socket path\n  \
-     --no-config    ignore config files\n  \
-     --demo         force demo sidebar data (ignore any hc socket)\n  \
-     --check        no TTY: load mod, probe hc, print tree, exit\n  \
-     --snapshot     no TTY: render one 100x30 frame as plain text, exit\n  \
-     -h, --help     this help\n  -V, --version  version\n\
-     \n\
-     KEYS: q/Esc quit, r refresh. Mouse click mod buttons.\n     Mod hot-reloads on save.\n\
-     hc: uses $HC_SOCKET / $XDG_RUNTIME_DIR/herdr-core/<session>.sock\n     \
-     if present (terminal.list + machine.list); otherwise demo data,\n     \
-     clearly labelled. It never starts an hc server."
+    r#"herdr-rtui — Ratatui client for herdr-core (hc)
+Character cells only: no GPU, works over SSH. Connects to an
+existing hc socket, else clearly-labelled demo data. It never
+starts an hc server. User guide: docs/user-guide.md
+
+USAGE:
+  herdr-rtui [OPTIONS]              run the TUI
+  herdr-rtui --check [OPTIONS]      diagnose, no TTY, exit
+  herdr-rtui --snapshot [OPTIONS]   one 100x30 frame as text, exit
+
+RUN:
+  --mod <path>      mod.js to render (default: config mod,
+                    else first discovered mod, else mods/example/mod.js)
+  --demo            force demo data (ignore any hc socket)
+  --session <name>  hc session name (else $HC_SESSION, else default)
+  --socket <path>   hc socket path (else $HC_SOCKET, else search)
+
+CONFIG:
+  --config <path>   settings.json override file (above both homes)
+  --app-home <path> herdr-app home (default $HERDR_APP_HOME or
+                    ~/.config/herdr-app; rtui home
+                    ~/.config/herdr-rtui wins per key)
+  --theme <name>    theme preset (graphite/ink/moss/paper) or
+                    themes/<name>.json in either home
+  --no-config       ignore config files
+
+DIAGNOSTICS:
+  --check           no TTY: config report (applied/recognized/
+                    unknown keys, bindings, mods), hc connected
+                    vs demo + reason, terminals/machines, mod
+                    tree; exit 0 ok, 1 error
+  --snapshot        no TTY: render one 100x30 frame as plain text
+  --skill           print the agent skill text and exit
+  -h, --help        this help
+  -V, --version     version
+
+KEYS: j/k or Up/Down select, Enter focus PTY pane, typing +
+Enter submits a line, Esc unfocus, r refresh, q/Esc quit when
+unfocused. Mouse click mod buttons. Mod hot-reloads on save.
+
+EXAMPLES:
+  herdr-rtui --demo
+  herdr-rtui --check
+  herdr-rtui --snapshot --demo
+  herdr-rtui --mod mods/example-clock/mod.js
+  herdr-rtui --mod mods/legacy-hotkeys/mod.js   # ctrl+b prefix keys
+  herdr-rtui --theme ink --session work
+  convert-mod herdr-app-mod.js -o converted.js  # audit + convert
+
+hc socket search: --socket, $HC_SOCKET,
+$XDG_RUNTIME_DIR/herdr-core/<session>.sock,
+/run/user/<uid>/herdr-core/<session>.sock,
+~/.local/state/herdr-core/<session>/<session>.sock"#
+}
+
+/// Print and exit-path output: ignore BrokenPipe (`--help | head`)
+/// instead of panicking like println! does.
+fn print_text(text: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes());
+    if !text.ends_with('\n') {
+        let _ = out.write_all(b"\n");
+    }
 }
 
 struct Args {
@@ -102,11 +149,15 @@ fn parse_args() -> Result<Option<Args>, String> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                println!("{}", usage());
+                print_text(usage());
                 return Ok(None);
             }
             "-V" | "--version" => {
-                println!("herdr-rtui {VERSION}");
+                print_text(&format!("herdr-rtui {VERSION}"));
+                return Ok(None);
+            }
+            "--skill" => {
+                print_text(SKILL);
                 return Ok(None);
             }
             "--check" => a.check = true,
@@ -516,6 +567,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
     // Live updates: background events.subscribe thread (live
     // only; demo never subscribes). Feed is (re)spawned whenever
     // the snapshot's socket appears/changes, stopped on demo.
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let (events_tx, events_rx) = std::sync::mpsc::channel::<hc::LiveEvent>();
     let mut feed: Option<(
         PathBuf,
@@ -948,6 +1000,52 @@ mod tests {
         };
         check(&args).unwrap();
         snapshot(&args).unwrap();
+    }
+
+    #[test]
+    fn help_has_grouped_sections_and_examples() {
+        let help = usage();
+        for needle in [
+            "USAGE:",
+            "RUN:",
+            "CONFIG:",
+            "DIAGNOSTICS:",
+            "KEYS:",
+            "EXAMPLES:",
+            "--check",
+            "--snapshot",
+            "--skill",
+            "--mod",
+            "--config",
+            "--no-config",
+            "--demo",
+            "docs/user-guide.md",
+            "convert-mod",
+        ] {
+            assert!(help.contains(needle), "help missing {needle}:\n{help}");
+        }
+    }
+
+    #[test]
+    fn skill_text_covers_key_commands() {
+        for needle in [
+            "name: herdr-rtui",
+            "--check",
+            "--snapshot",
+            "--demo",
+            "--mod",
+            "--config",
+            "--skill",
+            "convert-mod",
+            "settings.json",
+            "keys.json",
+            "hc connected",
+            "demo data",
+            "Not supported",
+            "docs/user-guide.md",
+        ] {
+            assert!(SKILL.contains(needle), "skill missing {needle}");
+        }
     }
 
     #[test]

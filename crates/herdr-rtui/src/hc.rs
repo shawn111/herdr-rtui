@@ -47,7 +47,10 @@
 //! rows, …), but none of this has run against a live hc here, so
 //! decoding stays defensive. Nothing here invents an RPC method.
 
-use serde_json::{json, Value};
+use serde_json::Value;
+#[cfg(unix)]
+use serde_json::json;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -85,6 +88,7 @@ pub fn socket_candidates_with(
     socket_override: Option<&std::path::Path>,
     session_override: Option<&str>,
 ) -> Vec<PathBuf> {
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let session = session_override
         .map(str::to_string)
         .unwrap_or_else(|| std::env::var("HC_SESSION").unwrap_or_else(|_| "default".into()));
@@ -95,10 +99,16 @@ pub fn socket_candidates_with(
     if let Ok(p) = std::env::var("HC_SOCKET") {
         out.push(PathBuf::from(p));
     }
+    // Derived socket paths are Unix-only; on Windows hc has no
+    // verified transport yet (named pipe / TCP unverified), so
+    // only explicit overrides are listed and snapshot() reports
+    // demo-only honestly instead of probing nonsense paths.
+    #[cfg(unix)]
     if let Ok(x) = std::env::var("XDG_RUNTIME_DIR") {
         out.push(PathBuf::from(x).join("herdr-core").join(format!("{session}.sock")));
     }
     // /run/user/<uid> without a libc dep: read it from /proc/self.
+    #[cfg(unix)]
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         if let Some(uid) = status
             .lines()
@@ -112,6 +122,7 @@ pub fn socket_candidates_with(
             );
         }
     }
+    #[cfg(unix)]
     if let Ok(home) = std::env::var("HOME") {
         out.push(
             PathBuf::from(home)
@@ -123,6 +134,7 @@ pub fn socket_candidates_with(
     out
 }
 
+#[allow(dead_code)]
 fn entry_from(v: &Value) -> Entry {
     let get = |keys: &[&str]| -> Option<String> {
         keys.iter().find_map(|k| match v.get(*k) {
@@ -240,6 +252,7 @@ pub fn rpc_call(
 
 /// Decode a `terminal.read` result (`{text, complete, how}` in the
 /// schema) into lines, defensively.
+#[allow(dead_code)]
 pub fn decode_read_result(result: &Value) -> Result<Vec<String>, String> {
     if let Some(text) = result.get("text").and_then(Value::as_str) {
         return Ok(text.lines().map(str::to_string).collect());
@@ -278,7 +291,7 @@ pub fn read_terminal(snap: &Snapshot, address: &str) -> Result<Vec<String>, Stri
     #[cfg(not(unix))]
     {
         let _ = (snap, address);
-        Err("terminal.read: unix socket only".into())
+        Err("terminal.read: hc Unix-socket transport not available on this platform".into())
     }
 }
 
@@ -299,12 +312,13 @@ pub fn send_line(socket: &PathBuf, address: &str, text: &str) -> Result<(), Stri
     #[cfg(not(unix))]
     {
         let _ = (socket, address, text);
-        Err("terminal.send: unix socket only".into())
+        Err("terminal.send: hc Unix-socket transport not available on this platform".into())
     }
 }
 
 /// Messages from the live-updates thread to the TUI loop.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
 pub enum LiveEvent {
     /// `events.subscribe` reply received; notifications follow.
     Subscribed,
@@ -321,6 +335,7 @@ pub enum LiveEvent {
 /// `foreground` (~2/s) and `doc` are not displayed, so they do
 /// not trigger a refresh — that keeps a busy core from making
 /// the host re-snapshot constantly.
+#[allow(dead_code)]
 pub fn event_is_relevant(kind: &str) -> bool {
     matches!(
         kind,
@@ -332,6 +347,7 @@ pub fn event_is_relevant(kind: &str) -> bool {
 /// Classify one plain-mode notification line. Returns None for
 /// heartbeats, irrelevant events, and anything unparseable
 /// (a stray line must never kill the feed).
+#[allow(dead_code)]
 pub fn classify_notification(line: &str) -> Option<LiveEvent> {
     let v: Value = serde_json::from_str(line).ok()?;
     match v.get("method").and_then(Value::as_str) {
@@ -355,14 +371,18 @@ pub fn classify_notification(line: &str) -> Option<LiveEvent> {
 }
 
 /// Reconnect backoff: double each failure, capped.
+#[allow(dead_code)]
 pub fn next_backoff(current: Duration) -> Duration {
     (current * 2).min(Duration::from_secs(10))
 }
 
+#[allow(dead_code)]
 const EVENT_BACKOFF_START: Duration = Duration::from_millis(500);
 /// Heartbeats arrive every 15 s; silence well past that means a
 /// dead connection, so reconnect instead of waiting forever.
+#[allow(dead_code)]
 const EVENT_SILENCE_LIMIT: Duration = Duration::from_secs(45);
+#[allow(dead_code)]
 const EVENT_LINE_LIMIT: usize = 4 * 1024 * 1024;
 
 /// Spawn the live-updates thread: a dedicated plain-mode
@@ -611,7 +631,18 @@ pub fn snapshot_with(
             }
         }
     }
-    demo_snapshot("no hc socket found")
+    #[cfg(unix)]
+    {
+        demo_snapshot("no hc socket found")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (socket_override, session_override);
+        demo_snapshot(
+            "hc transport is a Unix socket; no Windows transport \
+             verified yet, demo only on this platform",
+        )
+    }
 }
 
 #[cfg(test)]
