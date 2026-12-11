@@ -4,6 +4,16 @@
 
 ### Added
 
+- npm package for easy install: `npm install -g herdr-rtui` or
+  `npx herdr-rtui --demo`. The package in `npm/` downloads the
+  matching GitHub Release archive at postinstall (Linux x86_64
+  glibc, macOS arm64/x86_64, Windows x86_64; musl via
+  `HERDR_RTUI_TARGET`), verifies SHA-256 against `SHA256SUMS.txt`,
+  and exposes `herdr-rtui` + `convert-mod` commands. No runtime
+  dependencies. Publishing runs from the `npm-publish` workflow on
+  release and needs an `NPM_TOKEN` secret; Termux stays
+  archive/native-build only.
+
 - Mouse drag resize: grab the sidebar/main separator (one
   cell of tolerance) and drag — sidebar width follows live,
   clamped to 16 cells – 60% of frame width; release persists
