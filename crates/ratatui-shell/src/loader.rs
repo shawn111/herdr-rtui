@@ -2375,7 +2375,13 @@ mod tests {
                 .collect()
         };
         let before = texts(&w);
-        assert!(before[0].starts_with(&format!("{},", crate::changelog::CURRENT_VERSION)), "{before:?}");
+        // Unreleased may precede the current release entry.
+        let first = before[0].split(',').next().unwrap_or_default();
+        assert!(
+            first == crate::changelog::CURRENT_VERSION || first == "Unreleased",
+            "{before:?}"
+        );
+        assert!(before[0].contains(crate::changelog::CURRENT_VERSION), "{before:?}");
         assert!(
             before[1].starts_with(&format!(
                 "current={} date=",
@@ -2383,7 +2389,7 @@ mod tests {
             )),
             "{before:?}"
         );
-        assert_eq!(before[3], format!("picked={}", crate::changelog::CURRENT_VERSION));
+        assert_eq!(before[3], format!("picked={first}"));
         // Named action dispatch (button click / mod hotkey path).
         assert!(w.click("pick_current"));
         assert_eq!(
@@ -2392,7 +2398,7 @@ mod tests {
         );
         // Changelog survives a data refresh (set_data).
         assert!(w.set_data(HerdrData::default()));
-        assert!(texts(&w)[0].starts_with(&format!("{},", crate::changelog::CURRENT_VERSION)));
+        assert!(texts(&w)[0].contains(crate::changelog::CURRENT_VERSION));
         std::fs::remove_dir_all(&dir).ok();
     }
 

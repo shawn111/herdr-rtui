@@ -293,5 +293,6 @@ pub use loader::{
     ModWatcher,
 };
 pub use render::{
-    action_at, render, render_styled, render_with_hitboxes, BorderStyle, Hitbox, PaneStyle,
+    action_at, merge_border_junctions, render, render_styled, render_styled_in_frame,
+    render_with_hitboxes, BorderStyle, Hitbox, PaneStyle,
 };
