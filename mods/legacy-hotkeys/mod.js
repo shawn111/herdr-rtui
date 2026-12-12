@@ -51,6 +51,7 @@ export const hotkeys = {
   "prefix+b": "toggle_sidebar",
   "prefix+?": "help",
   "prefix+shift+r": "reload_config",
+  "prefix+i": "report_issue", // copy+open prefilled report issue
 };
 
 const UNSUPPORTED = [

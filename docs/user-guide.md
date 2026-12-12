@@ -53,7 +53,7 @@ archive) or a repo checkout (`cargo run -p herdr-rtui -- ...`).
 | #18 | Zellij-style borders + tight padding | [Configuration](#configuration) | `herdr-rtui --demo --border-style rounded --padding 0` |
 | #19 | Termux (Android arm64) | [Termux](#termux-android) | in Termux: `sh scripts/install-termux.sh` |
 
-Current release: **v0.2.0** (`herdr-rtui --version`). 24 mods ship in
+Current release: **v0.2.0** (`herdr-rtui --version`). 25 mods ship in
 `mods/`; each is snapshotted in CI and previewed in the gallery.
 
 ## Install
@@ -594,7 +594,7 @@ submitted lines echo into it.
 
 A mod is a real ES module default-exporting a tree — or a render
 function for async/stateful mods. Start from the examples:
-[`mods/README.md`](../mods/README.md) indexes 24 mods (23 runnable
+[`mods/README.md`](../mods/README.md) indexes 25 mods (24 runnable
 plus the converter fixture)
 (clock, agents dashboard, monitor, help, theme, layout, flowchart, counter,
 imports, async, compat, legacy hotkeys, …).
@@ -790,8 +790,16 @@ Something broken? Step by step:
 The report contains no terminal contents, no environment
 variables, and no secrets (home paths are shortened to `~`), and
 nothing is sent automatically — you review and paste it yourself.
-In-app version: `herdr-rtui --mod mods/report-issue/mod.js`
-shows the same steps with this session's version/status.
+In-app: `herdr-rtui --mod mods/report-issue/mod.js` (or the
+`layouts/report-issue.json` preset / `mods/layout-report-issue`)
+shows this session's version/status with buttons —
+**[ Report issue ]** copies the prefilled issue URL and opens
+it in your browser, **[ Copy diagnostics ]** copies just the
+markdown. `prefix+i` (`ctrl+b`, then `i`) does the same from
+the report mod or legacy-hotkeys. Host bindings for mod
+authors: `herdr.reportIssue()` → `{markdown, url}`,
+`herdr.copyText(text)` (OSC 52), `herdr.openUrl(url)`
+(https only, validated by the host).
 
 ## Troubleshooting
 

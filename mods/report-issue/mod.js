@@ -1,18 +1,40 @@
-// report-issue — how to file a useful bug report (issue #38).
-// Shows: current version (from changelog()), live/demo status
-// (source()/live()), terminal count, the new-issue URL, and
-// the step-by-step: run `herdr-rtui --report-issue`, paste its
-// markdown diagnostics into the issue. The host has no
-// open-URL/copy API yet, so the link is shown as text to copy
-// (mouse drag-select copies in the TUI) — the CLI also prints
-// a prefilled issue URL you can open directly.
-// Run: cargo run -p herdr-rtui -- --mod mods/report-issue/mod.js
-import { source, live, terminals, changelog, action } from "herdr";
-import { v_flex, h_flex, div, text, paragraph, button, list } from "ratatui-shell";
+// report-issue — press the button, file a useful bug report
+// (issues #38, #49). [ Report issue ] copies the prefilled
+// issue URL (diagnostics included) and opens it in your
+// browser; [ Copy diagnostics ] copies just the markdown.
+// Host bindings: herdr.reportIssue() {markdown, url},
+// herdr.copyText() (OSC 52), herdr.openUrl() (https only).
+// Nothing is sent automatically — you review and submit.
+// Run: herdr-rtui --mod mods/report-issue/mod.js
+// Layout: layouts/report-issue.json (mods/layout-report-issue)
+// Hotkey: prefix+i (ctrl+b then i) in this mod / legacy-hotkeys.
+import { source, live, terminals, changelog, action,
+         copyText, openUrl, reportIssue } from "herdr";
+import { v_flex, h_flex, div, text, paragraph, button } from "ratatui-shell";
 
-const ISSUES_NEW = "https://github.com/shawn111/herdr-rtui/issues/new";
+export const hotkeys = { "prefix+i": "report_open" };
 
+let status = "Nothing sent yet. Press [ Report issue ] when ready.";
 let showPrivacy = false;
+
+function report() {
+  const r = reportIssue();
+  return {
+    markdown: r.markdown || "",
+    url: r.url || "https://github.com/shawn111/herdr-rtui/issues/new",
+  };
+}
+
+action("report_open", () => {
+  const { url } = report();
+  copyText(url);
+  openUrl(url);
+  status = "Copied prefilled issue URL + opening browser — review, add what happened, submit.";
+});
+action("report_copy_diagnostics", () => {
+  copyText(report().markdown);
+  status = "Diagnostics copied — paste into a new issue.";
+});
 action("report_toggle_privacy", () => { showPrivacy = !showPrivacy; });
 
 function version() {
@@ -29,24 +51,20 @@ export default () => v_flex([
     text("source:    " + source()),
     text("terminals: " + terminals().length),
   ], { title: " this session ", padding: 0, weight: 3 }),
-  div([
-    paragraph("1. Run:  herdr-rtui --report-issue"),
-    paragraph("2. It prints markdown diagnostics plus a prefilled"),
-    paragraph("   issue URL. Open that URL, or paste the markdown"),
-    paragraph("   into a new issue:"),
-    text(ISSUES_NEW, { bold: true }),
-    paragraph("3. Add: what you did, what you expected, what happened."),
-    paragraph("   A --snapshot frame helps for layout bugs."),
-  ], { title: " steps ", padding: 0, weight: 5 }),
   h_flex([
+    button("[ Report issue ]", "report_open"),
+    button("[ Copy diagnostics ]", "report_copy_diagnostics"),
     button(showPrivacy ? "Hide privacy note" : "What is collected?", "report_toggle_privacy"),
-  ], { gap: 1 }),
+  ], { gap: 2 }),
+  paragraph(status, { bold: true }),
+  paragraph("Or press prefix+i (ctrl+b, then i). CLI equivalent: herdr-rtui --report-issue"),
   showPrivacy
     ? paragraph("Diagnostics contain only: version, OS/arch, hc " +
         "connected-or-demo reason, socket candidates tried, " +
         "config summary, mod path, terminal count. No terminal " +
         "contents, no environment variables, no secrets. " +
-        "Review before posting — you paste it yourself.")
-    : paragraph("Nothing is sent automatically. You review and " +
-        "paste the report yourself."),
+        "Review before posting — you submit it yourself.")
+    : paragraph("The button copies a prefilled issue URL and opens " +
+        "it in your browser. Add what you did, expected, and saw, " +
+        "then submit. A --snapshot frame helps for layout bugs."),
 ], { gap: 1 });

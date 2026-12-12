@@ -165,6 +165,13 @@ pub struct HerdrData {
     /// Honest label for `workdir`'s origin, shown in UI/check.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workdir_source: String,
+    /// Host-computed bug-report markdown (`herdr.reportIssue()`),
+    /// empty when the host did not supply one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub report_markdown: String,
+    /// Prefilled new-issue URL for `report_markdown`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub report_url: String,
     /// Extra read-only roots for file bindings (config homes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_roots: Vec<String>,
@@ -296,3 +303,30 @@ pub use render::{
     action_at, merge_border_junctions, render, render_styled, render_styled_in_frame,
     render_with_hitboxes, BorderStyle, Hitbox, PaneStyle,
 };
+
+/// A side effect a mod asked the host to perform
+/// (`herdr.copyText()` / `herdr.openUrl()`). Mods only queue
+/// effects; the host validates and executes them after a click /
+/// hotkey dispatch, so `--snapshot` never copies or opens
+/// anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostEffect {
+    CopyText(String),
+    OpenUrl(String),
+}
+
+/// Validate a mod-requested URL: https only, a real host, no
+/// whitespace/control characters (no shell/escape smuggling).
+pub fn validate_open_url(url: &str) -> Result<(), String> {
+    let rest = url.strip_prefix("https://")
+        .ok_or_else(|| "openUrl: only https:// URLs are allowed".to_string())?;
+    if url.len() > 8192 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("openUrl: URL too long or contains whitespace/control".into());
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or("");
+    if host.is_empty() || !host.contains('.') && host != "localhost" {
+        return Err("openUrl: URL has no valid host".into());
+    }
+    Ok(())
+}

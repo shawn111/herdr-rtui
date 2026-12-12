@@ -67,6 +67,8 @@ pub enum Action {
     Help,
     /// Reload config files (legacy `prefix+shift+r`).
     ReloadConfig,
+    /// Copy prefilled report-issue URL + open it in browser.
+    ReportIssue,
     /// Mod-registered named action (`herdr.action(name, fn)`),
     /// dispatched to the mod like a button click. Only mod
     /// hotkeys produce this; an unhandled name is reported.
@@ -88,6 +90,7 @@ impl Action {
             Action::ToggleSidebar => "toggle_sidebar".into(),
             Action::Help => "help".into(),
             Action::ReloadConfig => "reload_config".into(),
+            Action::ReportIssue => "report_issue".into(),
             Action::Mod(s) => s.clone(),
             Action::Unsupported(s) => format!("unsupported:{s}"),
         }
@@ -112,6 +115,7 @@ pub fn action_for_command(cmd: &str) -> Action {
         "toggle_sidebar" => Action::ToggleSidebar,
         "help" => Action::Help,
         "reload_config" | "reload" => Action::ReloadConfig,
+        "report_issue" | "report.issue" => Action::ReportIssue,
         // herdr-app commands with an rtui equivalent
         "window.close" | "app.quit" => Action::Quit,
         "agent.next" | "tab.next" | "space.next" => Action::SelectNext,
