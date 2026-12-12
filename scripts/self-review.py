@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""Self-review: real-run herdr-rtui and flag nonsense a human would spot.
+
+Demo-good is not good. This runs the actual binary (CLI, --check,
+--snapshot, every mod), then checks the output and the docs for the
+class of defect that kept shipping: demo passed off as real, blank mod
+strip, text truncated mid-word against a border, stale version/count
+claims, broken local links, gallery drift.
+
+Usage:
+  python3 scripts/self-review.py [--build] [--json] [--out DIR]
+                                 [--bin PATH] [--skip-mods]
+
+Exit 0 = no FAIL, 1 = FAIL found, 2 = could not run.
+WARNs are nonsense a human should judge; FAILs block a PR/release.
+Snapshots are written to --out (default: a temp dir, printed).
+See docs/self-review.md for the flow around this script.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+results = []  # (level, check, detail)  level: PASS | WARN | FAIL
+
+
+def report(level, check, detail=""):
+    results.append((level, check, detail))
+
+
+def run(cmd, timeout=60):
+    try:
+        p = subprocess.run(cmd, cwd=ROOT, capture_output=True,
+                           text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return -1, "", str(e)
+
+
+def read(rel):
+    p = ROOT / rel
+    return p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
+
+
+# ---------------------------------------------------------------- checks
+
+def check_cli(binary):
+    rc, out, _ = run([binary, "--version"])
+    cargo = re.search(r'^version\s*=\s*"([^"]+)"', read("Cargo.toml"), re.M)
+    version = cargo.group(1) if cargo else "?"
+    if rc == 0 and version in out:
+        report("PASS", "cli/version", out.strip())
+    else:
+        report("FAIL", "cli/version",
+               f"--version rc={rc} {out.strip()!r}, Cargo.toml says {version}")
+
+    rc, out, _ = run([binary, "--help"])
+    missing = [f for f in ("--demo", "--check", "--snapshot", "--mod")
+               if f not in out]
+    report("PASS" if rc == 0 and not missing else "FAIL", "cli/help",
+           f"rc={rc}" + (f" missing {missing}" if missing else ""))
+
+    rc, _, _ = run([binary, "--definitely-not-a-flag"])
+    report("PASS" if rc != 0 else "FAIL", "cli/unknown-flag",
+           f"unknown flag exit {rc} (must be nonzero)")
+    return version
+
+
+def check_demo_labelled(binary, outdir):
+    rc, snap, _ = run([binary, "--snapshot", "--demo", "--no-config"])
+    (outdir / "snapshot-demo.txt").write_text(snap)
+    if rc != 0 or not snap.strip():
+        report("FAIL", "demo/snapshot", f"rc={rc}, empty={not snap.strip()}")
+        return ""
+    labelled = "demo" in snap.lower()
+    report("PASS" if labelled else "FAIL", "demo/labelled",
+           "demo snapshot says demo" if labelled
+           else "demo snapshot never says demo — fake data unlabelled")
+
+    # try.html: a --demo spawn must not be sold as real, and a REAL
+    # claim must not spawn --demo. (The unkernel incident.)
+    try_html = read("docs/try.html")
+    spawns_demo = "--demo" in try_html
+    claims_real = bool(re.search(r"REAL (hc|shell|binary)", try_html))
+    if spawns_demo and claims_real:
+        report("FAIL", "demo/try-page",
+               "try.html claims REAL but spawns --demo")
+    elif spawns_demo:
+        report("WARN", "demo/try-page",
+               "try.html real-binary path still runs --demo data")
+    else:
+        report("PASS", "demo/try-page", "no --demo spawn on try page")
+    return snap
+
+
+def check_frame_nonsense(snap, label):
+    lines = snap.splitlines()
+    # Truncation: text jammed against a border with no space/ellipsis
+    # means a word was cut mid-way, e.g. "working (│", "blocked (d│".
+    cut = []
+    for i, line in enumerate(lines):
+        for m in re.finditer(r"[A-Za-z0-9(][│┤╮╯]", line):
+            cut.append(f"L{i + 1}: ...{line[max(0, m.start() - 18):m.end()]}")
+    if cut:
+        report("WARN", f"frame/truncation[{label}]",
+               f"{len(cut)} line(s) cut against border, no ellipsis: "
+               + "; ".join(cut[:3]))
+    else:
+        report("PASS", f"frame/truncation[{label}]", "no mid-word cuts")
+
+    # PS1, not placeholder (#96): a normal shell shows
+    # "$ " / "# " / "user@host:~$ " and typed text after it.
+    # "type command, Enter send" is nonsense a human spotted.
+    if "type command" in snap or "type command" in read("docs/try.html"):
+        report("FAIL", f"frame/ps1-prompt[{label}]",
+               "'type command, Enter send' placeholder instead of PS1")
+    elif any(re.search(r"[#$%]\s*│\s*$", l) for l in lines):
+        report("PASS", f"frame/ps1-prompt[{label}]",
+               "shell PS1 prompt, no placeholder")
+    else:
+        report("WARN", f"frame/ps1-prompt[{label}]",
+               "no PS1 prompt line ($/#) found in frame")
+
+    # Real tabs, not labels (#97): numbered active tab in
+    # the bar, and the old fake terminals/mods/layouts
+    # labels must be gone. (herdr-app has tabs; we must too.)
+    bar = lines[0] if lines else ""
+    if re.search(r"╭ 1 \S+ ╮", bar) and "layouts" not in bar:
+        report("PASS", f"frame/real-tabs[{label}]",
+               "numbered switchable tab in bar, no label tabs")
+    else:
+        report("FAIL", f"frame/real-tabs[{label}]",
+               f"tab bar is labels, not real tabs: {bar.strip()[:70]}")
+
+    interior = [l for l in lines if l.startswith("│")]
+    blank = [l for l in interior
+             if re.fullmatch(r"[│\s┬┴├┤─╭╮╰╯]*", l)]
+    if interior and len(blank) / len(interior) > 0.5:
+        report("WARN", f"frame/blank-pane[{label}]",
+               f"{len(blank)}/{len(interior)} interior rows blank — "
+               "pane mostly empty at default size")
+    else:
+        report("PASS", f"frame/blank-pane[{label}]",
+               f"{len(blank)}/{len(interior)} blank rows")
+
+
+def check_strip(snap, label):
+    """One-line mod strip (row 3) must carry text, not render blank."""
+    lines = snap.splitlines()
+    strip = lines[2] if len(lines) > 2 else ""
+    # Right of the sidebar separator.
+    right = strip.split("│", 1)[-1] if "│" in strip else strip
+    content = re.sub(r"[│\s]", "", right)
+    if content:
+        report("PASS", f"strip/non-blank[{label}]", right.strip()[:60])
+    else:
+        report("FAIL", f"strip/non-blank[{label}]",
+               "mod strip renders blank at default layout")
+
+
+def check_check_output(binary, outdir):
+    rc, out, _ = run([binary, "--check", "--demo", "--no-config"])
+    (outdir / "check-demo.txt").write_text(out)
+    report("PASS" if rc == 0 else "FAIL", "check/exit", f"--check rc={rc}")
+    nums = [int(n) for n in re.findall(r"^  (\d+)\. ", out, re.M)]
+    if nums and nums != list(range(1, len(nums) + 1)):
+        report("WARN", "check/numbering",
+               f"next-steps numbering is {nums}, not 1..{len(nums)}")
+    else:
+        report("PASS", "check/numbering", f"steps {nums}")
+
+
+def check_mods(binary, outdir):
+    mods = sorted(p for p in (ROOT / "mods").iterdir()
+                  if p.is_dir() and (p / "mod.js").exists())
+    bad = []
+    for mod in mods:
+        rc, snap, err = run([binary, "--snapshot", "--demo", "--no-config",
+                             "--mod", f"mods/{mod.name}/mod.js"])
+        (outdir / f"mod-{mod.name}.txt").write_text(snap)
+        if rc != 0 or not snap.strip():
+            bad.append(f"{mod.name} rc={rc} {err.strip()[:60]}")
+            continue
+        lines = snap.splitlines()
+        strip = lines[2] if len(lines) > 2 else ""
+        right = strip.split("│", 1)[-1] if "│" in strip else ""
+        if not re.sub(r"[│\s]", "", right):
+            bad.append(f"{mod.name} blank strip")
+    report("PASS" if not bad else "FAIL", "mods/snapshot",
+           f"{len(mods) - len(bad)}/{len(mods)} mods snapshot + strip ok"
+           + (f"; bad: {bad}" if bad else ""))
+    return mods
+
+
+def check_docs(version, mod_count):
+    npm = re.search(r'"version":\s*"([^"]+)"', read("npm/package.json"))
+    if npm and npm.group(1) != version:
+        report("FAIL", "docs/version-sync",
+               f"Cargo {version} != npm {npm.group(1)}")
+    else:
+        report("PASS", "docs/version-sync", f"Cargo = npm = {version}")
+
+    for rel, pat in [("README.md", r"Status: \*\*v([0-9]+(?:\.[0-9]+)+)"),
+                     ("README.zh-TW.md", r"狀態：\*\*v([0-9]+(?:\.[0-9]+)+)"),
+                     ("docs/user-guide.md", r"Current release: \*\*v([0-9]+(?:\.[0-9]+)+)")]:
+        m = re.search(pat, read(rel))
+        if not m:
+            report("WARN", f"docs/status[{rel}]", "no status version found")
+        elif m.group(1) != version:
+            report("FAIL", f"docs/status[{rel}]",
+                   f"says v{m.group(1)}, current is v{version} (stale)")
+        else:
+            report("PASS", f"docs/status[{rel}]", f"v{version}")
+
+    stale = []
+    for rel in ("README.md", "README.zh-TW.md", "docs/user-guide.md",
+                "docs/index.html", "docs/index.zh-TW.html"):
+        text = read(rel)
+        for phrase in ("coming soon", "not yet published", "will not work",
+                       "尚未發布", "即將推出"):
+            if phrase in text:
+                stale.append(f"{rel}: {phrase!r}")
+        m = re.search(r"grew to v([0-9.]+)", text)
+        if m and m.group(1) != version:
+            stale.append(f"{rel}: 'grew to v{m.group(1)}' (now v{version})")
+        for n in re.findall(r"(\d+) mods ship\b", text):
+            if int(n) != mod_count:
+                stale.append(f"{rel}: '{n} mods ship', actual {mod_count}")
+    report("PASS" if not stale else "WARN", "docs/stale-claims",
+           "; ".join(stale) if stale else "no stale claims found")
+
+
+def check_links():
+    broken = []
+    for rel in ("README.md", "README.zh-TW.md", "docs/user-guide.md",
+                "docs/index.html", "docs/index.zh-TW.html",
+                "docs/gallery.html", "docs/try.html", "AGENTS.md"):
+        text = read(rel)
+        targets = re.findall(r"\]\(([^)#\s]+)(?:#[^)]*)?\)", text)
+        targets += re.findall(r'href="([^"#]+)"', text)
+        for t in targets:
+            if t.startswith(("http://", "https://", "mailto:", "data:")):
+                continue
+            # docs/*.html are copied to the Pages site root, so
+            # assets/... resolves against the repo root there.
+            if not ((ROOT / rel).parent / t).exists() \
+                    and not (ROOT / t).exists():
+                broken.append(f"{rel} -> {t}")
+    report("PASS" if not broken else "FAIL", "docs/local-links",
+           "; ".join(sorted(set(broken))[:8]) if broken
+           else "all local links resolve")
+
+
+def check_gallery(mods):
+    previews = {p.stem for p in (ROOT / "assets/gallery").glob("*.png")}
+    names = {m.name for m in mods}
+    missing = sorted(names - previews)
+    extra = sorted(previews - names)
+    if missing or extra:
+        report("WARN", "gallery/previews",
+               f"missing previews {missing}, orphan previews {extra}")
+    else:
+        report("PASS", "gallery/previews",
+               f"{len(previews)} previews = {len(names)} mods")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--build", action="store_true",
+                    help="cargo build first (default: use existing binary)")
+    ap.add_argument("--bin", help="herdr-rtui binary path")
+    ap.add_argument("--out", help="snapshot output dir")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--skip-mods", action="store_true")
+    args = ap.parse_args()
+
+    if args.build:
+        rc, _, err = run(["cargo", "build", "--workspace"], timeout=900)
+        if rc != 0:
+            print(f"self-review: build failed\n{err[-2000:]}")
+            return 2
+    binary = args.bin or str(ROOT / "target/debug/herdr-rtui")
+    if not Path(binary).exists():
+        print(f"self-review: no binary at {binary}; run with --build")
+        return 2
+    outdir = Path(args.out) if args.out else Path(
+        tempfile.mkdtemp(prefix="herdr-rtui-self-review-"))
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    version = check_cli(binary)
+    snap = check_demo_labelled(binary, outdir)
+    if snap:
+        check_frame_nonsense(snap, "demo")
+        check_strip(snap, "demo")
+    check_check_output(binary, outdir)
+    mods = [] if args.skip_mods else check_mods(binary, outdir)
+    all_mod_dirs = [p for p in (ROOT / "mods").iterdir() if p.is_dir()]
+    check_docs(version, len(all_mod_dirs))
+    check_links()
+    if mods:
+        check_gallery(all_mod_dirs)
+
+    fails = [r for r in results if r[0] == "FAIL"]
+    warns = [r for r in results if r[0] == "WARN"]
+    if args.json:
+        print(json.dumps({"version": version, "snapshots": str(outdir),
+                          "results": [{"level": l, "check": c, "detail": d}
+                                      for l, c, d in results]}, indent=2))
+    else:
+        for level, check, detail in results:
+            print(f"{level:4} {check:28} {detail}")
+        print(f"\nself-review: {len(results) - len(fails) - len(warns)} pass, "
+              f"{len(warns)} warn, {len(fails)} fail · snapshots: {outdir}")
+        if warns or fails:
+            print("Nonsense to fix or explicitly accept in the PR "
+                  "(docs/self-review.md):")
+            for level, check, detail in warns + fails:
+                print(f"  {level} {check}: {detail}")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
