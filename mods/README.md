@@ -12,6 +12,7 @@ Edit a mod file while herdr-rtui runs and it hot-reloads.
 
 | Mod | Shows | Run |
 | --- | --- | --- |
+| [herdr](herdr/mod.js) | **Default mod**: live hc status, agent counts/table, key hints — shown when no mod/layout is configured | (default) / `--mod mods/herdr/mod.js` |
 | [example](example/mod.js) | The tour: imports, `terminals()`, clickable buttons, list — type in the host terminal pane below | `--mod mods/example/mod.js` |
 | [example-clock](example-clock/mod.js) | Async clock: render function, `setInterval`, uptime, tick bar | `--mod mods/example-clock/mod.js` |
 | [example-agents](example-agents/mod.js) | Agents dashboard: `agents()`, status counts + theme colors, table | `--mod mods/example-agents/mod.js` |

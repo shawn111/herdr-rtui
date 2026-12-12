@@ -11,6 +11,14 @@ on:
       - "assets/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
+  # Redeploy after each dev build so the unkernel try page
+  # picks up the newest dev aarch64 asset (the push-triggered
+  # run above races the release build and may bundle the
+  # previous dev, or formal latest on first switch-over).
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+    branches: [main]
 
 permissions:
   contents: read
@@ -23,6 +31,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -38,9 +47,24 @@ jobs:
           cp assets/gallery/*.png _site/assets/gallery/
           # Same-origin aarch64-musl tarball for unkernel try page
           # (GitHub release assets have no CORS for browser fetch).
+          # Source is the rolling `dev` prerelease so the browser
+          # try tracks dev, not formal latest; formal latest is
+          # only a labelled bootstrap fallback until the first
+          # dev aarch64 asset exists. Version shown on try.html
+          # comes from the tarball's versioned top directory.
           mkdir -p _site/try
-          url=$(curl -s https://api.github.com/repos/shawn111/herdr-rtui/releases/latest | grep -o 'https://[^"]*aarch64-unknown-linux-musl.tar.gz' | head -1)
-          if [ -n "$url" ]; then curl -sL "$url" -o _site/try/herdr-rtui-aarch64-musl.tar.gz; else echo "no aarch64-musl asset yet"; fi
+          dev_url="https://github.com/shawn111/herdr-rtui/releases/download/dev/herdr-rtui-dev-aarch64-unknown-linux-musl.tar.gz"
+          if curl -fsSL "$dev_url" -o _site/try/herdr-rtui-aarch64-musl.tar.gz; then
+            src="dev (rolling prerelease)"
+          else
+            echo "dev aarch64 asset not published yet; falling back to formal latest"
+            url=$(curl -s https://api.github.com/repos/shawn111/herdr-rtui/releases/latest | grep -o 'https://[^"]*aarch64-unknown-linux-musl.tar.gz' | head -1)
+            curl -fsSL "$url" -o _site/try/herdr-rtui-aarch64-musl.tar.gz
+            src="formal latest (dev asset pending)"
+          fi
+          ver=$(tar -tzf _site/try/herdr-rtui-aarch64-musl.tar.gz | head -1 | sed -E 's#^herdr-rtui-v([0-9][^/]*)-aarch64-unknown-linux-musl/.*#\1#')
+          echo "herdr-rtui ${ver} — ${src}" > _site/try/version.txt
+          cat _site/try/version.txt
           # Real herdr-core (hc) aarch64 static, sha256-verified vs upstream manifest
           curl -s https://releases.herdr.dev/core/latest.json -o /tmp/hc-manifest.json
           hc_url=$(python3 -c "import json;print(json.load(open('/tmp/hc-manifest.json'))['targets']['linux-aarch64']['url'])")

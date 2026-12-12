@@ -52,9 +52,11 @@ use std::io::{Stdout, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Build version: dev musl builds stamp `<base>-<MMDDHHMM>`
-/// (e.g. 0.2.7-12121607, issue #94) via HERDR_RTUI_BUILD_VERSION;
-/// normal builds report the workspace version.
+/// Build version: dev musl builds stamp
+/// `<next-patch>-pr<PR>-<MMDDHHMM>` (e.g. last release
+/// 0.2.7 -> 0.2.8-pr111-12122229, issue #94) via
+/// HERDR_RTUI_BUILD_VERSION; normal builds report the
+/// workspace (last released) version.
 const BASE_VERSION: &str = env!("CARGO_PKG_VERSION");
 const VERSION: &str = match option_env!("HERDR_RTUI_BUILD_VERSION") {
     Some(v) => v,
@@ -72,14 +74,14 @@ const SKILL: &str = include_str!("../../../skills/herdr-rtui/SKILL.md");
 /// builds embed the shipped example mod itself; compiler-free
 /// builds embed its JSON-tree equivalent (imports need QuickJS).
 #[cfg(feature = "quickjs")]
-const EMBEDDED_EXAMPLE_MOD: &str = include_str!("../../../mods/example/mod.js");
+const EMBEDDED_EXAMPLE_MOD: &str = include_str!("../../../mods/herdr/mod.js");
 #[cfg(not(feature = "quickjs"))]
 const EMBEDDED_EXAMPLE_MOD: &str = r#"export default {
   "type": "v_flex",
   "gap": 1,
   "children": [
-    { "type": "text", "text": "herdr-rtui — character cells, no GPU (embedded example mod)" },
-    { "type": "paragraph", "text": "No mods/example/ found next to the binary or in a config home; showing the embedded fallback. Tab switch pane, Enter terminal, Esc back." },
+    { "type": "text", "text": "herdr — default dashboard (embedded)" },
+    { "type": "paragraph", "text": "No mods/herdr/ found next to the binary or in a config home; showing the embedded default. Tab switch pane, Enter terminal, Esc back." },
     { "type": "paragraph", "text": "The terminal pane below is where you type: click a terminal (left) or that pane, type, Enter sends." }
   ]
 };"#;
@@ -292,7 +294,9 @@ impl Args {
             // we can see: try the example search, then embedded,
             // rather than exiting on a missing file.
         }
-        match named("example") {
+        // #112: default is the functional herdr dashboard,
+        // not the example tour (which read as demo even live).
+        match named("herdr").or_else(|| named("example")) {
             Some(found) => ModSource::File(found),
             None => ModSource::Embedded,
         }
@@ -303,7 +307,7 @@ impl Args {
         match self.mod_source() {
             ModSource::File(p) => p,
             ModSource::Embedded => {
-                PathBuf::from("mods/example/mod.js (embedded)")
+                PathBuf::from("mods/herdr/mod.js (embedded)")
             }
         }
     }
@@ -325,7 +329,7 @@ impl Args {
                         && e.contains("import syntax needs the quickjs feature") =>
                 {
                     ModWatcher::new_embedded(
-                        PathBuf::from("mods/example/mod.js (embedded)"),
+                        PathBuf::from("mods/herdr/mod.js (embedded)"),
                         EMBEDDED_EXAMPLE_MOD,
                         data,
                     )
@@ -333,7 +337,7 @@ impl Args {
                 Err(e) => Err(e),
             },
             ModSource::Embedded => ModWatcher::new_embedded(
-                PathBuf::from("mods/example/mod.js (embedded)"),
+                PathBuf::from("mods/herdr/mod.js (embedded)"),
                 EMBEDDED_EXAMPLE_MOD,
                 data,
             ),
@@ -1584,7 +1588,7 @@ fn check(args: &Args) -> Result<(), String> {
         None => {
             let _ = writeln!(
                 out,
-                "hc binary: not found (checked hc_path, $HC_BIN, PATH) — install hc (herdr-core), or set \"hc_path\" in settings.json / $HC_BIN to the hc binary"
+                "hc binary: not found (checked hc_path, $HC_BIN, PATH, beside herdr-rtui, ~/.local/bin) — download hc (herdr-core) from https://herdr.dev/, or set \"hc_path\" in settings.json / $HC_BIN"
             );
         }
     }
@@ -1611,7 +1615,9 @@ fn check(args: &Args) -> Result<(), String> {
         if hc_binary.is_none() {
             // #90: running the TUI again cannot fix a missing
             // hc binary — say that first, not last.
-            let _ = writeln!(out, "  {step}. Install hc (herdr-core) so `hc` is on PATH,");
+            let _ = writeln!(out, "  {step}. Download hc (herdr-core): {}", hc::HC_DOWNLOAD_URL);
+            let _ = writeln!(out, "     (release manifest: {})", hc::HC_MANIFEST_URL);
+            let _ = writeln!(out, "     Put `hc` on PATH, beside herdr-rtui, or in ~/.local/bin,");
             let _ = writeln!(out, "     or set \"hc_path\": \"/path/to/hc\" in settings.json");
             let _ = writeln!(out, "     (or $HC_BIN, or --hc-path <path>). Without hc there");
             let _ = writeln!(out, "     is no real shell: the TUI can only show demo data.");
@@ -5153,7 +5159,7 @@ mod tests {
         // #62: no mods/ anywhere -> embedded source, no error,
         // and set_data (static re-evaluate) keeps working.
         let mut w = ModWatcher::new_embedded(
-            PathBuf::from("mods/example/mod.js (embedded)"),
+            PathBuf::from("mods/herdr/mod.js (embedded)"),
             EMBEDDED_EXAMPLE_MOD,
             HerdrData::default(),
         )
@@ -5257,8 +5263,8 @@ mod tests {
         );
         assert_eq!(mod_short_name(&PathBuf::from("solo.js")), "solo");
         assert_eq!(
-            mod_short_name(&PathBuf::from("mods/example/mod.js (embedded)")),
-            "example (embedded)"
+            mod_short_name(&PathBuf::from("mods/herdr/mod.js (embedded)")),
+            "herdr (embedded)"
         );
     }
 
@@ -5269,7 +5275,7 @@ mod tests {
         let md = ratatui_shell::changelog::CHANGELOG_MD;
         assert!(md.starts_with("# Changelog"));
         // Changelog tracks the base release, not a dev stamp
-        // (VERSION may be 0.2.7-12121646 in dev musl builds).
+        // (VERSION may be 0.2.8-pr111-12122229 in dev builds).
         assert!(md.contains(&format!("## {BASE_VERSION}")));
         let entries = ratatui_shell::changelog::entries();
         // Unreleased may precede the current release entry.

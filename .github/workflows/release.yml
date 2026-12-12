@@ -2,8 +2,15 @@ name: release
 
 # Dev vs full release (issue #94):
 # - Auto DEV build: every push to main (i.e. every merged PR)
-#   builds Linux musl only, version stamped <base>-<MMDDHHMM>
-#   (Asia/Taipei, e.g. base 0.2.7 -> 0.2.7-12121607), and
+#   builds Linux musl only (x86_64 + aarch64 for the unkernel
+#   try page), version stamped <next-patch>-pr<PR>-<MMDDHHMM>
+#   (Asia/Taipei, e.g. last release 0.2.7 in Cargo.toml +
+#   PR #111 merged -> 0.2.8-pr111-12122229; semver: a
+#   prerelease of the NEXT patch sorts after 0.2.7 and
+#   before 0.2.8, whereas 0.2.7-pr111-... would sort
+#   before the already-released 0.2.7. PR number from the squash-merge
+#   subject "(#111)" / merge commit, pr0 when none is found,
+#   or the pr_number input on a manual run), and
 #   publishes it to the rolling `dev` prerelease (fixed tag +
 #   fixed asset name, replaced each merge) so it downloads
 #   anonymously with wget — Actions artifacts need a signed-in
@@ -37,6 +44,10 @@ on:
         description: "Full release tag (e.g. v0.2.8); required when full=true, ignored for dev"
         required: false
         type: string
+      pr_number:
+        description: "Dev version PR number override (e.g. 111 -> 0.2.8-pr111-MMDDHHMM); default = derive from HEAD commit"
+        required: false
+        type: string
 
 # Read only by default; the dev-prerelease and full-release
 # jobs below escalate to contents: write for publishing.
@@ -65,6 +76,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           INPUT_FULL: ${{ inputs.full }}
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PR: ${{ inputs.pr_number }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
         run: |
@@ -79,15 +91,58 @@ jobs:
             version="${tag#v}"
           else
             full=false
-            base="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+            # Cargo.toml holds the last RELEASED version, so the
+            # dev base is the next patch: 0.2.7 released ->
+            # dev 0.2.8-pr<PR>-<stamp> (semver prerelease of
+            # 0.2.8: > 0.2.7, < 0.2.8). Stamping the released
+            # base (0.2.7-pr...) would sort BEFORE 0.2.7.
+            # After a formal release, sync Cargo.toml/npm/status
+            # to that release; dev then rolls to its next patch.
+            released="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+            case "$released" in
+              *[!0-9.]*|*.*.*.*|.*|*.)
+                echo "::error::Cargo.toml version must be X.Y.Z for dev next-patch stamp, got: $released"
+                exit 1
+                ;;
+            esac
+            major="${released%%.*}"
+            rest="${released#*.}"
+            minor="${rest%%.*}"
+            patch="${rest#*.}"
+            if [ -z "$major" ] || [ -z "$minor" ] || [ -z "$patch" ] || [ "$minor" = "$rest" ]; then
+              echo "::error::Cargo.toml version must be X.Y.Z for dev next-patch stamp, got: $released"
+              exit 1
+            fi
+            patch=$((10#$patch + 1))
+            base="$((10#$major)).$((10#$minor)).${patch}"
             stamp="$(TZ=Asia/Taipei date +%m%d%H%M)"
-            version="${base}-${stamp}"
+            # PR number for traceability: manual override, else
+            # the squash-merge subject "... (#111)" (last, at
+            # end) or a merge commit "Merge pull request #111".
+            # Issue refs in the body never count. No PR found
+            # (direct commit) -> pr0, never a guessed number.
+            pr="${INPUT_PR:-}"
+            case "$pr" in
+              ''|*[!0-9]*)
+                if [ -n "$pr" ]; then
+                  echo "::error::pr_number must be numeric, got: $pr"
+                  exit 1
+                fi
+                subject="$(git log -1 --format=%s 2>/dev/null || true)"
+                pr="$(printf '%s' "$subject" | sed -nE 's/.*\(#([0-9]+)\)[[:space:]]*$/\1/p')"
+                if [ -z "$pr" ]; then
+                  pr="$(printf '%s' "$subject" | sed -nE 's/^Merge pull request #([0-9]+).*/\1/p')"
+                fi
+                ;;
+            esac
+            pr="${pr:-0}"
+            version="${base}-pr${pr}-${stamp}"
             tag="v${version}"
           fi
           if [ "$full" = "true" ]; then
             matrix='{"include":[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","archive":"tar.gz"},{"os":"ubuntu-latest","target":"x86_64-unknown-linux-musl","archive":"tar.gz","musl":true},{"os":"macos-latest","target":"aarch64-apple-darwin","archive":"tar.gz"},{"os":"macos-latest","target":"x86_64-apple-darwin","archive":"tar.gz","cross":true},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","archive":"zip"},{"os":"ubuntu-latest","target":"aarch64-unknown-linux-musl","archive":"tar.gz","musl":true,"cross":true,"zigbuild":true},{"os":"ubuntu-latest","target":"aarch64-linux-android","archive":"tar.gz","android":true}]}'
           else
-            matrix='{"include":[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-musl","archive":"tar.gz","musl":true}]}'
+            matrix='{"include":[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-musl","archive":"tar.gz","musl":true},{"os":"ubuntu-latest","target":"aarch64-unknown-linux-musl","archive":"tar.gz","musl":true,"cross":true,"zigbuild":true}]}'
           fi
           echo "full=$full version=$version tag=$tag"
           {
@@ -178,7 +233,7 @@ jobs:
         shell: bash
         env:
           # Stamp --version on the shipped binary only (dev:
-          # 0.2.7-12121607; full: tag version). Scoped to this
+          # 0.2.8-pr111-12122229; full: tag version). Scoped to this
           # step so the Test step above runs unstamped.
           HERDR_RTUI_BUILD_VERSION: ${{ needs.setup.outputs.version }}
         run: |
@@ -270,7 +325,7 @@ jobs:
           ls -lh dist
           sh scripts/publish-dev-release.sh dist
           {
-            echo "### dev build ${VERSION} (musl only, rolling prerelease)"
+            echo "### dev build ${VERSION} (musl x86_64+aarch64, rolling prerelease)"
             echo '```sh'
             echo "wget https://github.com/${GITHUB_REPOSITORY}/releases/download/dev/herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz"
             echo "wget https://github.com/${GITHUB_REPOSITORY}/releases/download/dev/SHA256SUMS.txt"

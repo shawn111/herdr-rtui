@@ -821,6 +821,7 @@ globalThis.herdr = (() => {
     output: (r.output || []).map(String),
     cwd: r.cwd ?? null,
     machine: r.machine ?? null,
+    space: r.space ?? null,
     // herdr-app-shaped aliases (api/herdr.d.ts):
     name: String(r.label ?? ""), title: String(r.label ?? ""),
     // #74: explicit status.state wins over guessing from detail.

@@ -118,11 +118,16 @@ cargo test
 
 套件已發布在 npm 上：下載對應平台的預先編譯 binary，並以 SHA-256 驗證。
 
+真實終端機需要 **herdr-core（`hc`）**——herdr-rtui 只是畫面。
+從 <https://herdr.dev/> 下載 `hc`，放到 `PATH`（或 herdr-rtui
+旁邊、或 `~/.local/bin`），然後直接執行 herdr-rtui：它會自動
+啟動 `hc` + shell。不要加 `--demo`——那會強制假的 demo 資料。
+
 ```sh
-npm install -g herdr-rtui   # downloads + SHA-256-verifies the binary for your platform
-herdr-rtui --demo
-# or run without installing:
-npx herdr-rtui --demo
+npm install -g herdr-rtui
+herdr-rtui                  # 真實模式：自動啟動 hc（先裝 hc，見上）
+herdr-rtui --check          # 診斷：找得到 hc 嗎？socket？
+npx herdr-rtui --demo       # 僅預覽：假資料，不需要 hc
 ```
 
 npm 支援：Linux x86_64（glibc；musl/Alpine/舊 glibc：
@@ -156,7 +161,7 @@ wget https://github.com/shawn111/herdr-rtui/releases/download/dev/herdr-rtui-dev
 wget https://github.com/shawn111/herdr-rtui/releases/download/dev/SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt
 tar xzf herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz
-./herdr-rtui-v*/herdr-rtui --version   # 例如 herdr-rtui 0.2.7-12121607
+./herdr-rtui-v*/herdr-rtui --version   # 例如 herdr-rtui 0.2.8-pr111-12122229
 ```
 
 平台說明，誠實版：macOS 透過與 Linux 相同的 Unix socket 與

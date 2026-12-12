@@ -66,8 +66,11 @@
   </div>
 
   <h2>Run it</h2>
-  <pre><code>npx herdr-rtui --demo   # easiest, no install
+  <pre><code># real terminals need herdr-core (hc): download from https://herdr.dev/
+# put hc on PATH (or beside herdr-rtui / ~/.local/bin), then:
 npm install -g herdr-rtui
+herdr-rtui              # auto-launches hc + shell (no --demo!)
+npx herdr-rtui --demo   # preview only: fake demo data, no hc needed
 # or from source:
 git clone https://github.com/shawn111/herdr-rtui
 cd herdr-rtui
