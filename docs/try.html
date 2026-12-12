@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Try herdr-rtui in your browser (demo)</title>
+<title>Try herdr-rtui in your browser (real hc + shell)</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css">
 <style>
 body{margin:0;background:#0e131f;color:#e8ecf4;font-family:ui-monospace,Menlo,Consolas,monospace}
@@ -10,9 +10,8 @@ main{max-width:980px;margin:auto;padding:1.5rem 1rem}h1{font-size:1.6rem}.muted{
 button{background:#161e30;color:#39ff14;border:1px solid #39ff14;border-radius:8px;padding:.5rem 1rem;cursor:pointer}
 .accent{color:#39ff14}.cyan{color:#00d4ff}code{color:#39ff14}
 </style></head><body><main>
-<h1>Try herdr-rtui <span class="accent">(browser demo)</span></h1>
-<p class="muted">Interactive demo data only — no server, no real <code>hc</code>. Click a pane, <b>Tab</b> switch pane, <b>j/k</b> select, <b>Enter</b> terminal/send, <b>Esc</b> back, <b>q</b> quit/restart.
-Real install: <code>npx herdr-rtui --demo</code></p>
+<h1>Try herdr-rtui <span class="accent">(real hc + real shell)</span></h1>
+<p class="muted">Launch below runs <b>real herdr-core (hc) + real busybox shell + real herdr-rtui</b> in unkernel Linux. Try: click terminal, type <code>echo hello; ls; cat hello.txt</code>, <b>Ctrl+B c</b> new pane, <b>Ctrl+B v</b> split, <b>}</b> expand mod strip, mouse click/type. Instant demo at bottom is fallback only.</p>
 <div id="term" tabindex="0" aria-label="herdr-rtui demo terminal"><pre id="frame"></pre></div>
 <p><button id="restart">Restart demo</button> <span id="status" class="muted"></span></p>
 <h2>Real binary in browser (unkernel)</h2>
@@ -89,23 +88,29 @@ btn.onclick=async()=>{
     const {createKernel,checkSupport}=await import(SDK);
     const support=await checkSupport();
     if(!support.ok)throw new Error('unsupported: '+((support.problems||[]).join('; ')||'checkSupport not ok'));
-    status.textContent='fetching aarch64-musl herdr-rtui…';
-    const res=await fetch('try/herdr-rtui-aarch64-musl.tar.gz');
-    if(!res.ok)throw new Error('binary tarball not published yet (HTTP '+res.status+') — needs a release with aarch64-unknown-linux-musl asset');
-    const raw=await new Response(res.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
-    const files=tarFiles(raw),pick=suffix=>Object.entries(files).find(([n])=>n.endsWith(suffix))?.[1];
-    const bin=pick('/herdr-rtui'),mod=pick('mods/example/mod.js');
+    status.textContent='fetching herdr-rtui + herdr-core (hc) aarch64…';
+    const grab=async u=>{const r=await fetch(u);if(!r.ok)throw new Error(u+' HTTP '+r.status);
+      return tarFiles(await new Response(r.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());};
+    const files=await grab('try/herdr-rtui-aarch64-musl.tar.gz');
+    const hcfiles=await grab('try/herdr-core-linux-aarch64.tar.gz');
+    const pick=(f,suffix)=>Object.entries(f).find(([n])=>n.endsWith(suffix))?.[1];
+    const bin=pick(files,'/herdr-rtui'),hc=pick(hcfiles,'herdr-core');
     if(!bin)throw new Error('herdr-rtui binary not found in tarball');
+    if(!hc)throw new Error('herdr-core (hc) binary not found in tarball');
+    const mods={};for(const [n,v] of Object.entries(files)){const m=n.match(/mods\/([^/]+)\/mod\.js$/);if(m)mods[m[1]]={'mod.js':v};}
     status.textContent='booting Linux (busybox base, no distro)…';
-    const vm=await createKernel({memoryMiB:256,mounts:{'/work':{'herdr-rtui':bin,mods:{example:{'mod.js':mod||''}}}}});
+    const vm=await createKernel({memoryMiB:512,mounts:{'/work':{'herdr-rtui':bin,'hc':hc,mods,
+      'hello.txt':'hello from real shell\nTry: ls, cat hello.txt, echo real\n',
+      'README-sample.md':'# sample\nreal files for files-diff mod\n',
+      sample:{'main.txt':'sample file\n','notes.txt':'Ctrl+B c new pane, Ctrl+B v split, } expand mod\n'}}}});
     const el=document.getElementById('real-term');el.style.display='block';
     const term=new window.Terminal({cols:100,rows:30,convertEol:true,theme:{background:'#0a0f18'}});
     term.open(el);term.focus();
-    const pty=await vm.spawn('/bin/sh',['-c','chmod +x /work/herdr-rtui; cd /work; exec ./herdr-rtui --demo --no-config'],{cols:100,rows:30,env:{TERM:'xterm-256color',HOME:'/work'}});
+    const pty=await vm.spawn('/bin/sh',['-c','chmod +x /work/herdr-rtui /work/hc; cd /work; export PATH=/work:$PATH HOME=/work SHELL=/bin/sh XDG_RUNTIME_DIR=/tmp HC_BIN=/work/hc; ./hc run --bg --name shell /bin/sh; exec ./herdr-rtui --no-config --hc-path /work/hc'],{cols:100,rows:30,env:{TERM:'xterm-256color',HOME:'/work',SHELL:'/bin/sh',PATH:'/work:/bin:/usr/bin'}});
     term.onData(d=>pty.write(d));
     (async()=>{for await(const chunk of pty.output)term.write(chunk);
       status.textContent='herdr-rtui exited — reload to run again.';})();
-    status.textContent='real herdr-rtui running — Tab/Enter/Esc/q, click panes.';
+    status.textContent='REAL hc + shell running — click terminal, echo hello; ls — Ctrl+B c/v new pane, } expand mod.';
   }catch(e){status.textContent='⚠ '+e.message;btn.disabled=false;}
 };
 </script></body></html>
