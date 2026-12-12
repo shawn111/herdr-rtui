@@ -73,6 +73,18 @@ pub struct Entry {
     /// absence is normal — file/git bindings then fall back to
     /// the process cwd and label it as such.
     pub cwd: Option<String>,
+    /// Agent/program status (`status.state`: working /
+    /// blocked / idle / done / …), when the record carries
+    /// one (#74: surfaced as a sidebar badge, not buried in
+    /// `detail` where ellipsizing hid it).
+    pub status: Option<String>,
+    /// Owning machine name, when known: a `machine` field on
+    /// the record, or the `machine/` prefix of a remote
+    /// address (`box/t3`). None = local/unknown (#71 filter).
+    pub machine: Option<String>,
+    /// Last `terminal.read` failure for this terminal, while
+    /// `output` still shows the last good screen (#74).
+    pub read_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -255,12 +267,27 @@ fn entry_from(v: &Value) -> Entry {
         _ => "terminal".into(),
     };
     // Schema: status is an object {state: idle|working|blocked|...}.
-    let detail = v
+    // Defensive: also accept a bare string status/state.
+    let status = v
         .get("status")
         .and_then(|s| s.get("state"))
         .and_then(Value::as_str)
         .map(str::to_string)
-        .or_else(|| get(&["status", "state", "program", "cwd", "machine"]))
+        .or_else(|| get(&["status", "state"]))
+        .map(|s| truncate_chars(s.trim(), 64))
+        .filter(|s| !s.is_empty());
+    let detail = status
+        .clone()
+        .or_else(|| get(&["program", "cwd", "machine", "kind", "transport"]))
+        .or_else(|| match (v.get("connected"), v.get("reachable")) {
+            (Some(Value::Bool(true)), _) | (_, Some(Value::Bool(true))) => {
+                Some("connected".into())
+            }
+            (Some(Value::Bool(false)), _) | (_, Some(Value::Bool(false))) => {
+                Some("unreachable".into())
+            }
+            _ => None,
+        })
         .unwrap_or_else(|| {
             if label == "terminal" {
                 truncate_chars(&v.to_string(), 60)
@@ -270,12 +297,25 @@ fn entry_from(v: &Value) -> Entry {
         });
     let cwd = get(&["cwd", "working_directory", "workdir"])
         .map(|c| truncate_chars(&c, 4096));
+    // Owning machine (#71): explicit field wins; else the
+    // `machine/` prefix of a remote address (`box/t3`).
+    let machine = get(&["machine", "machine_name", "host"])
+        .or_else(|| {
+            address
+                .split_once('/')
+                .map(|(m, _)| m.to_string())
+                .filter(|m| !m.is_empty())
+        })
+        .map(|m| truncate_chars(&m, 128));
     Entry {
         label: truncate_chars(&label, 256),
         detail: truncate_chars(&detail, 256),
         address: truncate_chars(&address, 256),
         output: Vec::new(),
         cwd,
+        status,
+        machine,
+        read_error: None,
     }
 }
 
@@ -497,11 +537,20 @@ pub fn rpc_call(
 #[allow(dead_code)]
 pub fn decode_read_result(result: &Value) -> Result<Vec<String>, String> {
     let cap = |lines: Vec<String>| -> Vec<String> {
-        lines
+        let mut lines: Vec<String> = lines
             .into_iter()
             .take(MAX_OUTPUT_LINES)
             .map(|l| truncate_chars(&l, 8192))
-            .collect()
+            .collect();
+        // #74 alt-screen agent TUIs (OpenCode): the screen
+        // text ends in a long blank tail, which pushed the
+        // real content out of the pane / made it look blank.
+        // Trim trailing blank lines; an all-blank screen
+        // decodes to empty so the caller keeps last-good.
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        lines
     };
     if let Some(text) = result.get("text").and_then(Value::as_str) {
         return Ok(cap(text.lines().map(str::to_string).collect()));
@@ -522,24 +571,36 @@ pub fn decode_read_result(result: &Value) -> Result<Vec<String>, String> {
 /// Fetch recent output for one terminal. Live only; demo output is
 /// maintained by the host. Errors are strings for the pane/status
 /// bar, never panics.
+/// `terminal.read` reply deadline (#74). 800 ms was too
+/// short for a busy live agent TUI (EAGAIN / timed-out reads
+/// blanked the pane); 2 s, and the TUI polls off-thread with
+/// backoff so this never freezes the UI.
+pub const READ_TIMEOUT_MS: u64 = 2000;
+
 pub fn read_terminal(snap: &Snapshot, address: &str) -> Result<Vec<String>, String> {
+    let path = snap
+        .socket
+        .as_ref()
+        .ok_or("terminal.read: no hc socket (demo)")?;
+    read_terminal_socket(path, address)
+}
+
+/// `terminal.read` on an explicit socket, so the TUI poll
+/// thread does not need a whole snapshot clone (#74).
+pub fn read_terminal_socket(path: &PathBuf, address: &str) -> Result<Vec<String>, String> {
     #[cfg(unix)]
     {
-        let path = snap
-            .socket
-            .as_ref()
-            .ok_or("terminal.read: no hc socket (demo)")?;
         let result = rpc_call(
             path,
             "terminal.read",
             json!({"terminal": address, "lines": 100}),
-            800,
+            READ_TIMEOUT_MS,
         )?;
         return decode_read_result(&result);
     }
     #[cfg(not(unix))]
     {
-        let _ = (snap, address);
+        let _ = (path, address);
         Err("terminal.read: hc Unix-socket transport not available on this platform".into())
     }
 }
@@ -831,6 +892,9 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
                     "Demo typing echoes here; it is not sent anywhere.".into(),
                 ],
                 cwd: None,
+                status: Some("working".into()),
+                machine: None,
+                read_error: None,
             },
             Entry {
                 label: "t2 codex".into(),
@@ -841,6 +905,9 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
                     "waiting for approval… (simulated)".into(),
                 ],
                 cwd: None,
+                status: Some("blocked".into()),
+                machine: None,
+                read_error: None,
             },
             Entry {
                 label: "t3 shell".into(),
@@ -851,6 +918,9 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
                     "$ ".into(),
                 ],
                 cwd: None,
+                status: Some("idle".into()),
+                machine: None,
+                read_error: None,
             },
         ],
         machines: vec![Entry {
@@ -859,6 +929,9 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
             address: String::new(),
             output: Vec::new(),
             cwd: None,
+            status: None,
+            machine: None,
+            read_error: None,
         }],
         socket: None,
         diagnostic: vec![reason.to_string()],
@@ -866,16 +939,53 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
     }
 }
 
+/// #90: when hc is missing/failed there is no real shell, so
+/// the first (selected) terminal pane itself must say why and
+/// how to fix it — a status-bar hint alone read as "can't
+/// type / no shell" with no remedy. Ends with a labelled
+/// demo prompt; typing echoes, nothing is sent.
+fn no_shell_output(reason: &str, remedy: &[&str]) -> Vec<String> {
+    let mut lines = vec![
+        "(demo — no real shell: hc is not connected)".to_string(),
+        reason.to_string(),
+    ];
+    lines.extend(remedy.iter().map(|s| s.to_string()));
+    lines.extend([
+        "Diagnose: herdr-rtui --check".to_string(),
+        "".to_string(),
+        "Typing here only echoes (demo); nothing is sent to a shell.".to_string(),
+        "demo$ ".to_string(),
+    ]);
+    lines
+}
+
 /// Demo snapshot for "hc did not answer": the reason and the
 /// remedy ride in `source` so tab/status bars cannot show a
-/// bare, unexplained "demo".
+/// bare, unexplained "demo", and in the terminal pane (#90).
 fn missing_hc_snapshot(diagnostic: Vec<String>, any_socket_existed: bool) -> Snapshot {
-    let reason = if any_socket_existed {
-        "hc socket found but not answering — start/restart hc or set HC_SOCKET"
+    let (reason, remedy): (&str, &[&str]) = if any_socket_existed {
+        (
+            "hc socket found but not answering — start/restart hc or set HC_SOCKET",
+            &[
+                "Fix: restart hc (hc server status), or point rtui at the",
+                "     right socket (HC_SOCKET / --socket / --session),",
+                "     then restart herdr-rtui.",
+            ],
+        )
     } else {
-        "hc not found — start hc or set HC_SOCKET"
+        (
+            "hc not found — no hc socket answered",
+            &[
+                "Fix: install hc (herdr-core) so `hc` is on PATH, or set",
+                "     \"hc_path\" in settings.json / $HC_BIN to the hc binary,",
+                "     then restart herdr-rtui (it auto-launches hc + a shell).",
+            ],
+        )
     };
     let mut snap = demo_snapshot(reason);
+    if let Some(first) = snap.terminals.first_mut() {
+        first.output = no_shell_output(reason, remedy);
+    }
     snap.diagnostic = diagnostic;
     snap.hc_missing = true;
     snap
@@ -1058,6 +1168,28 @@ fn new_terminal_args(name: &str, shell: &str) -> Vec<String> {
         .collect()
 }
 
+/// Machine names ride an argv (`hc run --on <machine>`), so
+/// they are allowlisted like session names (#71): no leading
+/// `-` (flag injection), no slash/space/shell metachars.
+pub fn valid_machine_name(name: &str) -> bool {
+    valid_session_name(name)
+}
+
+/// `hc run --bg --name <name> --on <machine>` (#71 new
+/// terminal on a selected machine). `--on` is the verified
+/// CLI shape (docs/commands.md list in README: `hc run
+/// --on`, `hc machine ls`); no program argument, so the
+/// *remote* machine's own shell starts — passing the local
+/// $SHELL path to another machine would be wrong. If an old
+/// hc rejects this, its error is surfaced, never faked.
+/// UNVERIFIED live: no remote machine was available here.
+fn new_terminal_on_args(name: &str, machine: &str) -> Vec<String> {
+    ["run", "--bg", "--name", name, "--on", machine]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
 /// Spawn one new shell terminal on the live core (#78:
 /// prefix+c / prefix+v / prefix+-). Same bounded runner as
 /// auto-launch; session/socket overrides ride the env so the
@@ -1069,9 +1201,28 @@ pub fn spawn_terminal(
     session_override: Option<&str>,
     name: &str,
 ) -> Result<(), String> {
+    spawn_terminal_on(hc_path, socket_override, session_override, name, None)
+}
+
+/// Spawn a shell terminal, optionally on a selected machine
+/// (#71: `hc run --bg --name <name> --on <machine>`).
+pub fn spawn_terminal_on(
+    hc_path: Option<&Path>,
+    socket_override: Option<&Path>,
+    session_override: Option<&str>,
+    name: &str,
+    machine: Option<&str>,
+) -> Result<(), String> {
+    if let Some(machine) = machine {
+        if !valid_machine_name(machine) {
+            return Err(format!(
+                "machine name {machine:?} rejected (allowed: [A-Za-z0-9][A-Za-z0-9._-]*, max 64)"
+            ));
+        }
+    }
     #[cfg(not(unix))]
     {
-        let _ = (hc_path, socket_override, session_override, name);
+        let _ = (hc_path, socket_override, session_override, name, machine);
         Err("no verified hc transport on this platform".into())
     }
     #[cfg(unix)]
@@ -1080,16 +1231,31 @@ pub fn spawn_terminal(
             "no hc binary found (checked hc_path, $HC_BIN, PATH) — install hc or set hc_path"
                 .to_string()
         })?;
-        let shell = launch_shell(&|v| std::env::var(v).ok());
+        let args = match machine {
+            Some(machine) => new_terminal_on_args(name, machine),
+            None => {
+                let shell = launch_shell(&|v| std::env::var(v).ok());
+                new_terminal_args(name, &shell)
+            }
+        };
         run_hc_command(
             &binary,
-            &new_terminal_args(name, &shell),
+            &args,
             socket_override,
             session_override,
             AUTO_LAUNCH_WAIT,
         )
     }
 }
+
+/// Why invite/exec are not sent (#71): the method names
+/// `machine.exec` and `network.invite.create/list/cancel`
+/// are verified in the schema method list (README), but
+/// their parameter shapes are not in this repo and were not
+/// verified live, so rtui must not invent params. Bindings
+/// and UI surface this exact reason instead of faking it.
+pub const UNVERIFIED_RPC_REASON: &str =
+    "exists in the hc schema, but its params are unverified in herdr-rtui — not sent (see #71)";
 
 /// Decision, pure for tests: launch only from the TUI path
 /// (caller guarantees not --demo/--check/--snapshot), only when
@@ -1173,6 +1339,17 @@ fn run_hc_command(
 fn auto_launch_demo(mut diagnostic: Vec<String>, note: String, reason: String) -> Snapshot {
     diagnostic.push(note);
     let mut snap = demo_snapshot(&reason);
+    // #90: remedy in the pane the user is trying to type in.
+    if let Some(first) = snap.terminals.first_mut() {
+        first.output = no_shell_output(
+            &reason,
+            &[
+                "Fix: install hc (herdr-core) so `hc` is on PATH, or set",
+                "     \"hc_path\" in settings.json / $HC_BIN to the hc binary,",
+                "     then restart herdr-rtui (it auto-launches hc + a shell).",
+            ],
+        );
+    }
     snap.diagnostic = diagnostic;
     snap.hc_missing = true;
     snap
@@ -1296,9 +1473,16 @@ mod tests {
         let s = missing_hc_snapshot(vec!["/run/x.sock — not found".into()], false);
         assert!(!s.live && s.hc_missing);
         assert!(s.source.contains("hc not found"), "{}", s.source);
-        assert!(s.source.contains("start hc"), "{}", s.source);
-        assert!(s.source.contains("HC_SOCKET"), "{}", s.source);
         assert_eq!(s.diagnostic.len(), 1);
+        // #90: the selected pane itself explains no-shell +
+        // remedy + labelled demo prompt.
+        let pane = s.terminals[0].output.join("\n");
+        assert!(pane.contains("no real shell"), "{pane}");
+        assert!(pane.contains("install hc"), "{pane}");
+        assert!(pane.contains("hc_path"), "{pane}");
+        assert!(pane.contains("herdr-rtui --check"), "{pane}");
+        assert!(pane.contains("only echoes (demo)"), "{pane}");
+        assert!(s.terminals[0].output.last().unwrap().starts_with("demo$"));
         let s = missing_hc_snapshot(vec!["/run/x.sock — exists but failed: refused".into()], true);
         assert!(s.source.contains("not answering"), "{}", s.source);
         // Forced demo is not "hc missing".
@@ -1337,6 +1521,53 @@ mod tests {
         .unwrap();
         assert_eq!(lines, vec!["one", "two"]);
         assert!(decode_read_result(&json!({"nope":1})).is_err());
+        // #74 alt-screen: blank tail trimmed, all-blank = empty
+        // (caller keeps last-good instead of blanking).
+        let lines = decode_read_result(
+            &json!({"text":"agent output\n\n   \n\n","complete":false}),
+        )
+        .unwrap();
+        assert_eq!(lines, vec!["agent output"]);
+        assert!(decode_read_result(&json!({"text":"\n \n\n"})).unwrap().is_empty());
+        assert!(decode_read_result(&json!({"lines":["x","",""]})).unwrap() == vec!["x"]);
+    }
+
+    #[test]
+    fn entry_status_and_machine_decoding() {
+        // #74: status.state is its own field (sidebar badge).
+        let e = entry_from(&json!({
+            "address":"box/t3","name":"opencode",
+            "status":{"state":"working"}
+        }));
+        assert_eq!(e.status.as_deref(), Some("working"));
+        // #71: remote address prefix = owning machine.
+        assert_eq!(e.machine.as_deref(), Some("box"));
+        let e = entry_from(&json!({
+            "address":"t1","machine":"laptop","status":"blocked"
+        }));
+        assert_eq!(e.status.as_deref(), Some("blocked"));
+        assert_eq!(e.machine.as_deref(), Some("laptop"));
+        // Machine record shapes are unverified live: defensive.
+        let m = entry_from(&json!({"name":"box","connected":true}));
+        assert_eq!(m.address, "box");
+        assert_eq!(m.detail, "connected");
+        let m = entry_from(&json!({"id":"box","reachable":false}));
+        assert_eq!(m.detail, "unreachable");
+    }
+
+    #[test]
+    fn machine_name_and_run_on_args() {
+        assert!(valid_machine_name("box"));
+        assert!(valid_machine_name("my-host_1.2"));
+        for bad in ["", "-rf", "--on", "a/b", "a b", "a;rm", "../x"] {
+            assert!(!valid_machine_name(bad), "{bad:?}");
+        }
+        assert_eq!(
+            new_terminal_on_args("shell2", "box"),
+            vec!["run", "--bg", "--name", "shell2", "--on", "box"]
+        );
+        // Rejected before any hc binary lookup/spawn.
+        assert!(spawn_terminal_on(None, None, None, "shell2", Some("-rf")).is_err());
     }
 
     /// Mock hc socket: answers terminal.read / terminal.send and
