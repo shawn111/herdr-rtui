@@ -6,10 +6,16 @@ downloads the matching prebuilt binary from GitHub Releases at
 install time (SHA-256 verified against the release's
 `SHA256SUMS.txt`) and exposes it as a command.
 
+Real terminals need **herdr-core (`hc`)**: download it from
+<https://herdr.dev/> and put `hc` on `PATH` (or beside
+`herdr-rtui`, or in `~/.local/bin`). Then run herdr-rtui with
+no flags — it auto-launches `hc` + a shell. `--demo` forces
+fake demo data (preview only).
+
 ```sh
 npm install -g herdr-rtui
-herdr-rtui --demo
-# or without installing:
+herdr-rtui
+# preview only, no hc needed:
 npx herdr-rtui --demo
 ```
 
