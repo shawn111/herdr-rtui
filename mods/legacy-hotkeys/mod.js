@@ -16,9 +16,11 @@
 //   prefix+w workspace picker, prefix+g session navigator.
 //
 // Only bindings with an rtui equivalent are registered below.
-// The rest (splits, close, zoom, new tab/workspace, pickers,
-// resize, settings) have no rtui action yet and are listed in
-// the panel instead of being silently dropped.
+// New tab / splits (#78) spawn a shell terminal: prefix+c
+// full pane, prefix+v beside, prefix+minus below (demo mode
+// adds a labelled demo pane). The rest (close, zoom,
+// workspace, pickers, resize, settings) have no rtui action
+// yet and are listed in the panel, not silently dropped.
 //
 // Config: settings.json "prefix" changes the prefix key;
 // "hotkeys": false disables mod hotkeys entirely, and
@@ -52,10 +54,12 @@ export const hotkeys = {
   "prefix+?": "help",
   "prefix+shift+r": "reload_config",
   "prefix+i": "report_issue", // copy+open prefilled report issue
+  "prefix+c": "new_terminal", // legacy new tab
+  "prefix+v": "split_vertical", // legacy split vertical
+  "prefix+minus": "split_horizontal", // legacy split horizontal
 };
 
 const UNSUPPORTED = [
-  "prefix+c new tab, prefix+v / prefix+minus splits",
   "prefix+x close pane, prefix+shift+x close tab, prefix+z zoom",
   "prefix+w workspace picker, prefix+g navigator, prefix+s settings",
   "prefix+r resize mode, prefix+e scrollback, prefix+[ copy mode",
