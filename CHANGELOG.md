@@ -21,6 +21,13 @@
   human says ready. npm no longer auto-publishes on release.
 
 ### Fixed
+- No-QuickJS build no longer exits when the default mod on
+  disk uses import syntax (e.g. `--check --demo` from a repo
+  checkout, which broke dev CI smoke): it falls back to the
+  embedded JSON-tree example mod. An explicit `--mod` still
+  errors clearly. Dev CI now smokes the QuickJS binary
+  before the no-QuickJS build overwrites it, then smokes
+  the no-QuickJS binary's embedded fallback too.
 - Terminal input row is a normal shell PS1 (#96): `$ `,
   `# ` for root, or the terminal's own last prompt
   (`user@host:~$`, `~ #` from real hc) reused as the input
