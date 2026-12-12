@@ -19,8 +19,12 @@ description: Run, configure, diagnose, and write mods for herdr-rtui, the Ratatu
 ## Core facts
 
 - Character cells only; no GPU/X11/Wayland. Works over SSH.
-- Never starts an `hc` server, never shells out to `hc`. Connects to an
-  existing herdr-core Unix socket or shows **labelled demo data**.
+- Auto-launches `hc` once at TUI startup when no socket answers
+  (`hc run --bg --name shell $SHELL`; `auto_launch_hc` /
+  `--no-auto-launch` opts out, `hc_path` / `--hc-path` / `$HC_BIN`
+  locates the binary). `--demo` / `--check` / `--snapshot` /
+  `--report-issue` never launch. Otherwise connects to an existing
+  herdr-core Unix socket or shows **labelled demo data**.
   Always report which mode you observed; never present demo as live.
 - Windows: no verified hc transport yet → demo mode for live data;
   mods/config/converter work. macOS: same Unix socket as Linux.
@@ -39,6 +43,10 @@ herdr-rtui --check [--demo] [--mod <path>]    # no TTY: config report,
 herdr-rtui --snapshot [--demo] [--mod <path>] # one 100x30 text frame
 herdr-rtui --changelog               # embedded changelog, plain text
 herdr-rtui --mod mods/changelog/mod.js # in-app changelog viewer
+herdr-rtui --report-issue            # markdown diagnostics + prefilled
+                                     # issue URL (no terminal contents/
+                                     # env/secrets); in-app guide:
+                                     # --mod mods/report-issue/mod.js
 herdr-rtui --help | --version | --skill
 convert-mod <input.js> [-o out.js] [--report file] [--json]
 ```
@@ -145,7 +153,8 @@ export default v_flex([text(source()), table([["terminal","detail"],
   64 KiB read/diff caps. Compat `readTextFile(path)` resolves
   through the same guard; `watchFolder` unsupported. Viewer:
   `mods/files-diff/mod.js` (click select, `prefix+d` toggle).
-- Examples: `mods/README.md` indexes 23 runnable mods. Verify any mod
+- Examples: `mods/README.md` indexes 24 mods (23 runnable + converter
+  fixture). Verify any mod
   with `herdr-rtui --check --demo --no-config --mod <path>`.
 
 ## herdr-app compat + convert-mod

@@ -867,7 +867,21 @@ impl Config {
             self.default_mod = Some(if as_path.extension().is_some() {
                 as_path
             } else {
-                self.rtui_home.join("mods").join(m).join("main.js")
+                // Installed mod (mods/<name>/main.js in a config
+                // home) first, then a bundled checkout mod
+                // (mods/<name>/mod.js) so a named mod also works
+                // fresh from a release archive / repo checkout.
+                let candidates = [
+                    self.rtui_home.join("mods").join(m).join("main.js"),
+                    self.app_home.join("mods").join(m).join("main.js"),
+                    PathBuf::from("mods").join(m).join("mod.js"),
+                    PathBuf::from("mods").join(m).join("main.js"),
+                ];
+                candidates
+                    .iter()
+                    .find(|c| c.exists())
+                    .cloned()
+                    .unwrap_or_else(|| candidates[0].clone())
             });
         }
         self.session = settings.get("session").and_then(|v| v.as_str()).map(str::to_string);
@@ -1127,18 +1141,20 @@ impl Config {
         Ok(path)
     }
 
-    pub fn print_report(&self) {
-        println!("config: app home {}", self.app_home.display());
-        println!("config: rtui home {}", self.rtui_home.display());
+    pub fn report_text(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(out, "config: app home {}", self.app_home.display());
+        let _ = writeln!(out, "config: rtui home {}", self.rtui_home.display());
         for s in &self.report.sources {
-            println!("config: read {s}");
+            let _ = writeln!(out, "config: read {s}");
         }
-        println!(
+        let _ = writeln!(out, 
             "config: theme {} bg {} fg {} accent {}",
             self.palette.name, self.palette.background, self.palette.foreground, self.palette.accent
         );
-        println!("config: prefix {}", self.prefix.describe());
-        println!(
+        let _ = writeln!(out, "config: prefix {}", self.prefix.describe());
+        let _ = writeln!(out, 
             "config: border_style {} padding {} show_tab_bar {} show_status_bar {} sidebar_width {} main_split {} auto_launch_hc {} hc_path {} border {} focus {}",
             self.border_style.name(),
             self.padding,
@@ -1155,29 +1171,29 @@ impl Config {
             self.palette.focus
         );
         if !self.report.applied.is_empty() {
-            println!("config applied: {}", self.report.applied.join(", "));
+            let _ = writeln!(out, "config applied: {}", self.report.applied.join(", "));
         }
         if !self.report.recognized.is_empty() {
-            println!(
+            let _ = writeln!(out, 
                 "config recognized (herdr-app, no cell equivalent): {}",
                 self.report.recognized.join(", ")
             );
         }
         if !self.report.unknown.is_empty() {
-            println!("config unknown (ignored): {}", self.report.unknown.join(", "));
+            let _ = writeln!(out, "config unknown (ignored): {}", self.report.unknown.join(", "));
         }
         for b in &self.report.bindings {
-            println!("keybinding: {b}");
+            let _ = writeln!(out, "keybinding: {b}");
         }
         for b in &self.report.bindings_ignored {
-            println!("keybinding ignored: {b}");
+            let _ = writeln!(out, "keybinding ignored: {b}");
         }
         for e in &self.report.errors {
-            println!("config error: {e}");
+            let _ = writeln!(out, "config error: {e}");
         }
-        println!("mods discovered ({}):", self.mods.len());
+        let _ = writeln!(out, "mods discovered ({}):", self.mods.len());
         for m in &self.mods {
-            println!(
+            let _ = writeln!(out, 
                 "  {} ({}) place={} focusable={} main={}{}",
                 m.name,
                 m.dir.display(),
@@ -1187,7 +1203,9 @@ impl Config {
                 m.manifest_error.as_ref().map(|e| format!(" error: {e}")).unwrap_or_default()
             );
         }
+            out
     }
+
 }
 
 #[cfg(test)]
@@ -1204,6 +1222,22 @@ mod tests {
     fn write(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn shipped_example_config_loads_fresh() {
+        // #34: config.example.json must pass --check on a fresh
+        // machine (empty config homes, no installed mods).
+        let dir = tmp("example");
+        let cfg = Config::load(&Overrides {
+            config_file: Some(PathBuf::from("../../config.example.json")),
+            app_home: Some(dir.join("app")),
+            rtui_home: Some(dir.join("rtui")),
+            ..Default::default()
+        });
+        assert!(cfg.report.errors.is_empty(), "{:?}", cfg.report.errors);
+        assert!(cfg.default_mod.is_none(), "{:?}", cfg.default_mod);
+        assert!(cfg.report_text().contains("config: theme"));
     }
 
     #[test]
