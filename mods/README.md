@@ -12,7 +12,7 @@ Edit a mod file while herdr-rtui runs and it hot-reloads.
 
 | Mod | Shows | Run |
 | --- | --- | --- |
-| [example](example/mod.js) | The tour: imports, `terminals()`, table, `pty_pane`, clickable buttons | `--mod mods/example/mod.js` |
+| [example](example/mod.js) | The tour: imports, `terminals()`, clickable buttons, list — type in the host terminal pane below | `--mod mods/example/mod.js` |
 | [example-clock](example-clock/mod.js) | Async clock: render function, `setInterval`, uptime, tick bar | `--mod mods/example-clock/mod.js` |
 | [example-agents](example-agents/mod.js) | Agents dashboard: `agents()`, status counts + theme colors, table | `--mod mods/example-agents/mod.js` |
 | [example-monitor](example-monitor/mod.js) | Selected-terminal monitor: `pty_pane`, `selected()`/`focused()`, mod hotkeys | `--mod mods/example-monitor/mod.js` |
@@ -31,7 +31,7 @@ Edit a mod file while herdr-rtui runs and it hot-reloads.
 | [layout-terminals](layout-terminals/mod.js) | Layout 2 **Terminals**: terminal cards grid + selected pane | `--mod mods/layout-terminals/mod.js` |
 | [layout-code](layout-code/mod.js) | Layout 3 **Code**: explorer (agents) / read-only output / terminal | `--mod mods/layout-code/mod.js` |
 | [layout-board](layout-board/mod.js) | Layout 4 **Board**: kanban columns working/blocked/idle/done | `--mod mods/layout-board/mod.js` |
-| [layout-pasture](layout-pasture/mod.js) | Layout 5 **Pasture**: agents as sheep, fence = status count | `--mod mods/layout-pasture/mod.js` |
+| [layout-pasture](layout-pasture/mod.js) | Layout 5 **Pasture**: agents as sheep, fence line + status counts | `--mod mods/layout-pasture/mod.js` |
 | [layout-1998](layout-1998/mod.js) | Layout 6 **1998**: teal/gray window chrome, Start taskbar | `--mod mods/layout-1998/mod.js` |
 | [files-diff](files-diff/mod.js) | File browser + git diff of the selected terminal's working directory: `workdir()`/`files()`/`readFile()`/`gitStatus()`/`gitDiff()`, click select, `prefix+d` preview/diff, `prefix+u` up | `--mod mods/files-diff/mod.js` |
 | [changelog](changelog/mod.js) | In-app changelog viewer: `changelog()` entries, version buttons, `herdr.action` + mod hotkeys (`prefix+]`/`prefix+[`) | `--mod mods/changelog/mod.js` (plain text: `herdr-rtui --changelog`) |
