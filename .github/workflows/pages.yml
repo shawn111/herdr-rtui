@@ -40,7 +40,14 @@ jobs:
           # (GitHub release assets have no CORS for browser fetch).
           mkdir -p _site/try
           url=$(curl -s https://api.github.com/repos/shawn111/herdr-rtui/releases/latest | grep -o 'https://[^"]*aarch64-unknown-linux-musl.tar.gz' | head -1)
-          if [ -n "$url" ]; then curl -sL "$url" -o _site/try/herdr-rtui-aarch64-musl.tar.gz; ls -lh _site/try/; else echo "no aarch64-musl asset yet"; fi
+          if [ -n "$url" ]; then curl -sL "$url" -o _site/try/herdr-rtui-aarch64-musl.tar.gz; else echo "no aarch64-musl asset yet"; fi
+          # Real herdr-core (hc) aarch64 static, sha256-verified vs upstream manifest
+          curl -s https://releases.herdr.dev/core/latest.json -o /tmp/hc-manifest.json
+          hc_url=$(python3 -c "import json;print(json.load(open('/tmp/hc-manifest.json'))['targets']['linux-aarch64']['url'])")
+          hc_sha=$(python3 -c "import json;print(json.load(open('/tmp/hc-manifest.json'))['targets']['linux-aarch64']['sha256'])")
+          curl -fsSL "$hc_url" -o _site/try/herdr-core-linux-aarch64.tar.gz
+          echo "$hc_sha  _site/try/herdr-core-linux-aarch64.tar.gz" | sha256sum -c -
+          ls -lh _site/try/
 
       - uses: actions/configure-pages@v5
 
