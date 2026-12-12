@@ -45,7 +45,7 @@ agent skill：`herdr-rtui --skill`
 （[skills/herdr-rtui/SKILL.md](skills/herdr-rtui/SKILL.md)）·
 `herdr-rtui --help` 可看分組旗標與範例。
 
-狀態：**v0.2.3。** 側邊欄 + mod 面板，採 Zellij 風格的連通邊框、
+狀態：**v0.2.6。** 側邊欄 + mod 面板，採 Zellij 風格的連通邊框、
 分頁列與狀態列；mods 支援 ES module imports、PTY pane、async mods、
 透過 `events.subscribe` 的即時更新、給 herdr-app 風格 mods 的
 gpui-shell 相容層、會報告 supported / approximated / not supported
@@ -114,11 +114,9 @@ cargo run -p herdr-rtui -- --mod mods/legacy-hotkeys/mod.js  # ctrl+b prefix key
 cargo test
 ```
 
-### 透過 npm 安裝（即將推出）
+### 透過 npm 安裝（最簡單）
 
-> **即將推出——尚未發布到 npm。** 套件已在 repo 內建置並測試，
-> 但目前已在 npm 上；
-> 在發布之前，請先用下方的 release 封存檔或從原始碼建置。
+套件已發布在 npm 上：下載對應平台的預先編譯 binary，並以 SHA-256 驗證。
 
 ```sh
 npm install -g herdr-rtui   # downloads + SHA-256-verifies the binary for your platform
