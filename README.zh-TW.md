@@ -13,6 +13,7 @@ herdr-core 裡；這裡只是一個薄而快的檢視介面，並支援 JS mods�
 
 <p align="center">
   <a href="https://shawn111.github.io/herdr-rtui/"><b>專案頁面</b></a> ·
+  <a href="https://shawn111.github.io/herdr-rtui/try.html"><b>在瀏覽器試用</b></a> ·
   <a href="https://shawn111.github.io/herdr-rtui/gallery.html"><b>Mod 畫廊</b></a> ·
   <a href="docs/user-guide.md"><b>使用者指南</b></a> ·
   <a href="https://github.com/shawn111/herdr-rtui/releases"><b>Releases／下載</b></a>
@@ -44,7 +45,7 @@ agent skill：`herdr-rtui --skill`
 （[skills/herdr-rtui/SKILL.md](skills/herdr-rtui/SKILL.md)）·
 `herdr-rtui --help` 可看分組旗標與範例。
 
-狀態：**v0.2.0。** 側邊欄 + mod 面板，採 Zellij 風格的連通邊框、
+狀態：**v0.2.3。** 側邊欄 + mod 面板，採 Zellij 風格的連通邊框、
 分頁列與狀態列；mods 支援 ES module imports、PTY pane、async mods、
 透過 `events.subscribe` 的即時更新、給 herdr-app 風格 mods 的
 gpui-shell 相容層、會報告 supported / approximated / not supported
@@ -116,7 +117,7 @@ cargo test
 ### 透過 npm 安裝（即將推出）
 
 > **即將推出——尚未發布到 npm。** 套件已在 repo 內建置並測試，
-> 但目前還不在 npm registry 上，所以下面的指令還不能用；
+> 但目前已在 npm 上；
 > 在發布之前，請先用下方的 release 封存檔或從原始碼建置。
 
 ```sh
