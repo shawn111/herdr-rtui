@@ -3,6 +3,26 @@
 ## Unreleased
 
 ### Added
+- The how-this-was-built story got its best chapter: my wife
+  asking "Who are you chatting with?" — Gemini (ideas), Muse
+  (building), 麻糬, another Muse on my wife's phone (麻糬檢查
+  review issues), and a good friend's pairmux (inspiration),
+  with a human still deciding what is ready. README,
+  README.zh-TW and both project pages.
+- Credit to [Gemini](https://gemini.google.com/) (Google) in the
+  how-this-was-built story (README, README.zh-TW, project pages,
+  user guide, `docs/self-review.md`): the idea was shaped in
+  conversation with Gemini / Google AI Mode, and Gemini later
+  suggested the Critic → Evidence → Fix loop behind the
+  self-review / `verify-real.sh` gate. Thank you, Gemini.
+- Credit to [pairmux](https://github.com/treeleaves30760/pairmux)
+  (persistent terminals for AI agents, human takeover/hand-back;
+  by a colleague and good friend) in README, README.zh-TW, the
+  project pages and the user guide, plus
+  `docs/pairmux-learning.md`: adoptable ideas (takeover/hand-back
+  state, awaiting-input recognition, skill install/eval, doctor
+  probe) studied from its public docs. Ideas only, no code
+  copied; pairmux is MIT, herdr-rtui stays Apache-2.0.
 - `scripts/verify-real.sh` anti-fake gate + critic pass in
   AGENTS.md: stub markers in production code, both test
   suites (QuickJS and no-QuickJS), missing-`HC_SOCKET`
@@ -28,10 +48,17 @@
 ### Changed
 - Dev builds are Linux musl only (#94): push/PR CI tests the
   musl target, every push to `main` (merged PR) auto-builds
-  a musl-only dev artifact stamped `<base>-<MMDDHHMM>`
+  a musl-only dev build stamped `<base>-<MMDDHHMM>`
   (e.g. `0.2.7-12121607`), and the full multi-platform
   matrix/release plus npm publish run only manually when a
   human says ready. npm no longer auto-publishes on release.
+- Dev build download (#94): the dev build now publishes to a
+  rolling `dev` prerelease (fixed tag + asset name, replaced
+  each merge) instead of only a workflow artifact, because
+  Actions artifacts need a signed-in GitHub session and 404
+  for `wget`. Public URL, no login:
+  `wget https://github.com/shawn111/herdr-rtui/releases/download/dev/herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz`
+  Prerelease only — never "Latest", npm untouched.
 
 ### Fixed
 - Dev musl artifact build no longer fails its own test step:
