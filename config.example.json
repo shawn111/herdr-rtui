@@ -13,7 +13,6 @@
     "remap": {}
   },
   "layout": "main",
-  "mod": "legacy-hotkeys",
   "padding": 0,
   "prefix": "ctrl+b",
   "session": "default",
