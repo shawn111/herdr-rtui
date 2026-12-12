@@ -59,12 +59,16 @@ cargo run -p herdr-rtui -- --skill   # agent skill text (skills/herdr-rtui/SKILL
 
 ## Releases (dev musl vs full, issue #94)
 
-- **Dev (default): Linux musl only.** Push/PR CI (`test`, `snapshot`)
-  builds/tests the x86_64 musl target only; all functions/code stay
-  in tree. A manual `release` run with `full=false` (default) builds
-  only the musl tarball, version-stamped `<base>-<MMDDHHMM>`
-  (Asia/Taipei, e.g. `0.2.7-12121607`), as a workflow artifact —
-  no GitHub Release, no npm, so "latest" never moves on a dev build.
+- **Dev (default): Linux musl only, auto-built.** Push/PR CI
+  (`test`, `snapshot`) builds/tests the x86_64 musl target only;
+  all functions/code stay in tree. Every push to `main` (merged
+  PR) auto-runs `release` as a dev build: musl tarball only,
+  version-stamped `<base>-<MMDDHHMM>` (Asia/Taipei, e.g.
+  `0.2.7-12121607`), uploaded as workflow artifact
+  `herdr-rtui-<version>-musl-dev` (14-day retention) to download
+  and test — no GitHub Release, no npm, so "latest" never moves
+  on a dev build. Manual `release` run `full=false` rebuilds one
+  on demand. Never build all platforms for dev.
 - **Full (human-ready only):** rebuild all platforms only when a
   human says ready — manual `test` run with `full=true` for the
   macOS/Windows/Android matrix, then manual `release` run with
