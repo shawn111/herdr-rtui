@@ -51,6 +51,16 @@ jobs:
       - name: Unit tests
         run: cargo test --workspace --target "$TARGET"
 
+      # Smoke BEFORE the no-QuickJS build below overwrites
+      # target/.../debug: that binary cannot load the
+      # import-syntax default mod found in this checkout
+      # (it falls back to the embedded JSON-tree example,
+      # smoked separately after).
+      - name: Smoke check (no TTY)
+        run: |
+          "./target/$TARGET/debug/herdr-rtui" --check --demo
+          "./target/$TARGET/debug/herdr-rtui" --version
+
       # Compiler-free / JSON-mod path must keep working too
       # (this is the fallback for a machine without a C compiler).
       - name: Build + test without QuickJS
@@ -58,9 +68,12 @@ jobs:
           cargo build --workspace --no-default-features --target "$TARGET"
           cargo test --workspace --no-default-features --target "$TARGET"
 
-      - name: Smoke check (no TTY)
+      # No-QuickJS binary from the checkout root: default mod
+      # on disk uses imports, so this proves the embedded
+      # JSON-tree fallback instead of exiting 1.
+      - name: Smoke check without QuickJS (embedded fallback)
         run: |
-          "./target/$TARGET/debug/herdr-rtui" --check --demo
+          "./target/$TARGET/debug/herdr-rtui" --check --demo --no-config
           "./target/$TARGET/debug/herdr-rtui" --version
 
   # Catch Windows/macOS breakage before release: native build +
