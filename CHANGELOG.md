@@ -2,7 +2,31 @@
 
 ## Unreleased
 
+### Changed
+- Dev builds are Linux musl only (#94): push/PR CI tests the
+  musl target, a default manual release run produces a
+  musl-only dev artifact stamped `<base>-<MMDDHHMM>`
+  (e.g. `0.2.7-12121607`), and the full multi-platform
+  matrix/release plus npm publish run only manually when a
+  human says ready. npm no longer auto-publishes on release.
+
 ### Fixed
+- QuickJS mod runtime resource caps (#82): 64 MiB heap and
+  1 MiB stack limits, mod source/import size budgets, UI tree
+  node/depth/string caps validated iteratively at entry,
+  iterative tree count/drop and render depth guard, one
+  absolute deadline per host entry (native file/git calls
+  refuse to start after it), and session poisoning on
+  interrupt/OOM/stack-overflow. Hostile-mod tests cover
+  memory bombs, recursion, deep/wide trees and oversize
+  source/imports.
+- Self-review nonsense: sidebar terminal/machine rows now
+  truncate with an ellipsis instead of jamming mid-word
+  against the border; the demo terminal shows a simulated
+  session plus real-function help instead of a mostly blank
+  pane; `--check` next-steps numbering is sequential
+  (was 1,1,2,3,4 with --demo); README history updated to
+  v0.2.7. `scripts/self-review.py`: 18 pass, 0 warn.
 - Mod `gitStatus()` / `gitDiff()` can no longer execute
   commands from a malicious repo's config/attributes (#80):
   fsmonitor, hooks, pager, ssh/askpass, credential helper and
