@@ -12,13 +12,18 @@ function runBinary(name) {
     process.exit(1);
   }
   const bin = path.join(__dirname, '..', 'vendor', resolved.target, name + resolved.exe);
+  if (!fs.existsSync(bin) && !process.env.HERDR_RTUI_LAZY_INSTALL) {
+    console.error('herdr-rtui: first run, downloading binary...');
+    const inst = spawnSync(process.execPath, [path.join(__dirname,'..','scripts','install.js')], {stdio:'inherit', env:{...process.env, HERDR_RTUI_LAZY_INSTALL:'1'}});
+    if (inst.status !== 0) console.error('herdr-rtui: download failed');
+  }
   if (!fs.existsSync(bin)) {
     console.error(
       `herdr-rtui: downloaded binary not found at ${bin}\n` +
         'The postinstall download may have been skipped or failed. Fix:\n' +
         '  npm rebuild herdr-rtui        # re-run the download\n' +
         'or reinstall:\n' +
-        '  npm install -g herdr-rtui --foreground-scripts\n' +
+        '  npm install -g --allow-scripts=herdr-rtui herdr-rtui\n' +
         '(Do not set HERDR_RTUI_SKIP_DOWNLOAD=1 unless you provide the binary yourself.)'
     );
     process.exit(1);
