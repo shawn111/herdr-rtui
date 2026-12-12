@@ -5,6 +5,9 @@
 ### Fixed
 - npm wrapper lazy-downloads binary on first run when install-scripts are blocked (#55).
 - Closed-issue review doc (#54): 24 fixed, 14 partial.
+- Input inside the pane (#58): prompt + text + cursor are the last row inside the terminal/output pane (demo and live), not the bottom status bar (hints only). Editing: Left/Right/Home/End/Delete, Ctrl+A/E/U/K/W.
+- Mouse click focus (#59): focus switches on press, one-cell press/release drift still counts as a click, shared border column/row focus the main/output side.
+- Mouse selection (#60): highlight/copy clamp to the starting pane's interior; dragging across a border no longer selects the next pane.
 - Pane resize (#57): drag preserves grab offset (no jump), stored sizes normalize to the current frame so resize works both directions, sidebar capped at half the frame, default split 65% so both separators exist; `{` opens split at 65%.
 
 ## 0.2.1 — 2026-12-12
