@@ -21,6 +21,15 @@
 
 ### Added
 
+- Report-issue layout + button (issue #49): the report mod now
+  has a **[ Report issue ]** button (copies the prefilled issue
+  URL, opens it in the browser) and **[ Copy diagnostics ]**,
+  plus `layouts/report-issue.json` / `mods/layout-report-issue`
+  preset and `prefix+i` hotkey. New host bindings
+  `herdr.reportIssue()` / `herdr.copyText()` (OSC 52) /
+  `herdr.openUrl()` (https only, host-validated; mods queue
+  effects, `--snapshot` never copies/opens). Gallery: 25 mods.
+
 - Auto-launch hc (issue #33): on TUI startup, if no hc socket
   answers, rtui runs `hc run --bg --name shell $SHELL` once
   (`sh` fallback), retries the socket ~5 s, and connects to the
