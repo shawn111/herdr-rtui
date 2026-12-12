@@ -13,6 +13,8 @@
     "remap": {}
   },
   "layout": "main",
+  "layout_version": 2,
+  "main_split": 0,
   "padding": 0,
   "prefix": "ctrl+b",
   "session": "default",

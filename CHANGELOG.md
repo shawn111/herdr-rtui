@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.5 — 2026-12-12
+
+### Fixed
+- Mod panel is one line by default (#70): the mod pane is a
+  one-line strip at the top right (3 rows incl. borders) and
+  the terminal pane gets the rest. Drag its separator down or
+  press `}` to expand it, `{` shrinks back to one line.
+  `main_split: 0` in settings = one-line strip (new default);
+  a saved old-default `main_split` (35/65, auto-persisted by
+  earlier versions) migrates to the strip once — any other
+  saved value still wins.
+
 ## 0.2.4 — 2026-12-12
 
 ### Fixed

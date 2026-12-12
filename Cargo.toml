@@ -5,7 +5,7 @@ members = ["crates/ratatui-shell", "crates/herdr-rtui", "crates/convert-mod"]
 [workspace.package]
 edition = "2021"
 license = "Apache-2.0"
-version = "0.2.4"
+version = "0.2.5"
 
 [workspace.dependencies]
 ratatui = "0.29"
