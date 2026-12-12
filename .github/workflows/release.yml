@@ -2,12 +2,16 @@ name: release
 
 # Dev vs full release (issue #94):
 # - Auto DEV build: every push to main (i.e. every merged PR)
-#   builds Linux musl only, version stamped <base>-<MMDDHHMM>,
-#   uploaded as a workflow artifact to download and test.
-#   Manual run with full=false does the same on demand.
-#   Linux musl (x86_64) only, Asia/Taipei stamp (e.g. base
-#   0.2.7 -> 0.2.7-12121607). No GitHub Release, no npm:
-#   "latest" stays the last human-approved full release.
+#   builds Linux musl only, version stamped <base>-<MMDDHHMM>
+#   (Asia/Taipei, e.g. base 0.2.7 -> 0.2.7-12121607), and
+#   publishes it to the rolling `dev` prerelease (fixed tag +
+#   fixed asset name, replaced each merge) so it downloads
+#   anonymously with wget — Actions artifacts need a signed-in
+#   session and 404 for wget. Manual run with full=false does
+#   the same on demand. It is a prerelease, never "Latest",
+#   and npm is untouched: "latest" stays the last
+#   human-approved full release.
+#     wget https://github.com/shawn111/herdr-rtui/releases/download/dev/herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz
 # - Full (manual run with full=true + tag, or pushing a v* tag):
 #   all platforms (Linux gnu+musl, macOS arm64+x86_64, Windows,
 #   Android/Termux, aarch64-musl) published as a GitHub Release.
@@ -25,7 +29,7 @@ on:
   workflow_dispatch:
     inputs:
       full:
-        description: "Full multi-platform GitHub Release (human-ready only); default = dev musl artifact"
+        description: "Full multi-platform GitHub Release (human-ready only); default = dev musl prerelease"
         required: false
         type: boolean
         default: false
@@ -34,8 +38,8 @@ on:
         required: false
         type: string
 
-# Dev artifact needs read only; the full-release job below
-# escalates to contents: write for publishing.
+# Read only by default; the dev-prerelease and full-release
+# jobs below escalate to contents: write for publishing.
 permissions:
   contents: read
 
@@ -238,32 +242,47 @@ jobs:
             dist/*.zip
           if-no-files-found: error
 
-  # Dev: workflow artifact only. No GitHub Release (so Pages /
-  # npm "latest" keep pointing at the last full release).
-  dev-artifact:
+  # Dev: rolling `dev` prerelease, replaced each merge. Public
+  # release assets download anonymously (wget); workflow
+  # artifacts do not. Prerelease = never "Latest", so Pages /
+  # npm "latest" keep pointing at the last full release.
+  dev-release:
     if: needs.setup.outputs.full == 'false'
     needs: [setup, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download archives
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Checksums
+      - name: Publish rolling dev prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.setup.outputs.version }}
         run: |
           set -euo pipefail
-          cd dist
-          ls -lh
-          sha256sum *.tar.gz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          ls -lh dist
+          sh scripts/publish-dev-release.sh dist
           {
-            echo "### dev build ${{ needs.setup.outputs.version }} (musl only, not a release)"
-            echo "Download artifact \`herdr-rtui-${{ needs.setup.outputs.version }}-musl-dev\` from this run, unzip, verify SHA256SUMS.txt, run ./herdr-rtui --version."
+            echo "### dev build ${VERSION} (musl only, rolling prerelease)"
+            echo '```sh'
+            echo "wget https://github.com/${GITHUB_REPOSITORY}/releases/download/dev/herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz"
+            echo "wget https://github.com/${GITHUB_REPOSITORY}/releases/download/dev/SHA256SUMS.txt"
+            echo "sha256sum -c SHA256SUMS.txt"
+            echo "tar xzf herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz"
+            echo "./herdr-rtui-v*/herdr-rtui --version"
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload dev artifact
+      # Fallback copy if the prerelease publish ever fails;
+      # the wget URL above is the canonical download.
+      - name: Upload dev artifact (fallback)
         uses: actions/upload-artifact@v4
         with:
           name: herdr-rtui-${{ needs.setup.outputs.version }}-musl-dev
