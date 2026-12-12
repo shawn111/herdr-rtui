@@ -55,7 +55,7 @@ archive) or a repo checkout (`cargo run -p herdr-rtui -- ...`).
 | #18 | Zellij-style borders + tight padding | [Configuration](#configuration) | `herdr-rtui --demo --border-style rounded --padding 0` |
 | #19 | Termux (Android arm64) | [Termux](#termux-android) | in Termux: `sh scripts/install-termux.sh` |
 
-Current release: **v0.2.7** (`herdr-rtui --version`). 25 mods ship in
+Current release: **v0.2.7** (`herdr-rtui --version`). 26 mods ship in
 `mods/`; each is snapshotted in CI and previewed in the gallery.
 
 ## Install
@@ -64,22 +64,27 @@ Current release: **v0.2.7** (`herdr-rtui --version`). 25 mods ship in
 
 The `herdr-rtui` package is live on npm. It requires Node.js 18+ and downloads the prebuilt binary for your platform from GitHub Releases, verifying its SHA-256 against the release's `SHA256SUMS.txt` before installing. If install scripts are blocked, the first run downloads it instead.
 
-1. Run it without installing:
+0. **Install herdr-core (`hc`) first** — herdr-rtui is only the
+   view; without `hc` there is no real shell and the TUI can
+   only show labelled demo data. Download `hc` from
+   <https://herdr.dev/> (release manifest:
+   <https://releases.herdr.dev/core/latest.json>) and put it on
+   `PATH`, beside `herdr-rtui`, or in `~/.local/bin`.
 
-   ```sh
-   npx herdr-rtui --demo
-   ```
-
-2. Or install globally:
+1. Install globally, then run it — **no `--demo`** (that flag
+   forces fake data). On startup herdr-rtui auto-launches
+   `hc` + a shell if no core is running:
 
    ```sh
    npm install -g herdr-rtui
+   herdr-rtui
+   herdr-rtui --check   # diagnose first run: hc found? socket?
    ```
 
-3. Try it with demo data (no `hc` needed):
+2. Preview only, without `hc` (fake data, labelled demo):
 
    ```sh
-   herdr-rtui --demo
+   npx herdr-rtui --demo
    ```
 
 4. Update later: `npm update -g herdr-rtui`.
@@ -126,7 +131,11 @@ cd herdr-rtui-<tag>-x86_64-unknown-linux-musl
 Every merge to `main` auto-builds a Linux x86_64 musl-only dev
 build and publishes it to the rolling `dev` prerelease (fixed
 tag and asset name, replaced each merge; version-stamped like
-`0.2.7-12121607`). It is a prerelease, never the stable
+`0.2.8-pr111-12122229` — next patch after the last release
+(`0.2.7`), merged PR number, then Asia/Taipei `MMDDHHMM`,
+so `--version` names the PR it came from; as a semver
+prerelease of `0.2.8` it sorts after `0.2.7` and before
+`0.2.8`). It is a prerelease, never the stable
 "Latest" release, and npm is not published from it. Download
 with plain `wget`, no GitHub login needed:
 
@@ -692,7 +701,7 @@ submitted lines echo into it.
 
 A mod is a real ES module default-exporting a tree — or a render
 function for async/stateful mods. Start from the examples:
-[`mods/README.md`](../mods/README.md) indexes 25 mods (24 runnable
+[`mods/README.md`](../mods/README.md) indexes 26 mods (25 runnable
 plus the converter fixture)
 (clock, agents dashboard, monitor, help, theme, layout, flowchart, counter,
 imports, async, compat, legacy hotkeys, …).
@@ -917,7 +926,9 @@ Demo means no `hc` socket answered and auto-launch did not fix it
    `auto-launch: enabled/disabled`, whether an hc binary was
    found, and `hc socket candidates tried:` (every path,
    `not found` vs `exists but failed`).
-3. `hc not found — install hc`: install herdr-core, or point
+3. `hc not found — install hc`: download herdr-core from
+   <https://herdr.dev/> and put `hc` on `PATH` (or beside
+   `herdr-rtui`, or in `~/.local/bin`), or point
    rtui at the binary: `"hc_path": "/path/to/hc"` in settings,
    `--hc-path /path/to/hc`, or `$HC_BIN`.
 4. `hc server status` — is the core running? Manual start:

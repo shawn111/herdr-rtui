@@ -15,7 +15,8 @@ button{background:#161e30;color:#39ff14;border:1px solid #39ff14;border-radius:8
 <div id="term" tabindex="0" aria-label="herdr-rtui demo terminal"><pre id="frame"></pre></div>
 <p><button id="restart">Restart demo</button> <span id="status" class="muted"></span></p>
 <h2>Real binary in browser (unkernel)</h2>
-<p class="muted">Runs the <b>real aarch64-musl herdr-rtui binary</b> on
+<p class="muted">Runs the <b>real aarch64-musl herdr-rtui binary</b> from the rolling
+<b>dev</b> prerelease (not formal latest): <b id="try-version">version loading…</b>. On
 <a href="https://github.com/pithings/unkernel">unkernel</a> (real Linux kernel compiled to WASM).
 Smallest distro choice: <b>none</b> — unkernel's busybox base shell (0 MB extra) + our static musl
 binary, vs Alpine erofs 3.86 MiB / Debian ~74-78 MB. A glibc (gnu) binary would not run on
@@ -72,6 +73,10 @@ draw();term.focus();
 <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.js"></script>
 <script type="module">
 const status=document.getElementById('real-status'),btn=document.getElementById('launch');
+let tryVersion='';
+fetch('try/version.txt').then(r=>r.ok?r.text():'').then(t=>{tryVersion=t.trim();
+  document.getElementById('try-version').textContent=tryVersion||'dev build';})
+  .catch(()=>{document.getElementById('try-version').textContent='dev build';});
 const SDK='https://cdn.jsdelivr.net/npm/unkernel@0.3.0-261211-8c60aa6/dist/web.mjs';
 function tarFiles(buf){ // minimal ustar reader: name -> Uint8Array
   const out={},u=new Uint8Array(buf),dec=new TextDecoder();
@@ -110,7 +115,7 @@ btn.onclick=async()=>{
     term.onData(d=>pty.write(d));
     (async()=>{for await(const chunk of pty.output)term.write(chunk);
       status.textContent='herdr-rtui exited — reload to run again.';})();
-    status.textContent='REAL hc + shell running — click terminal, echo hello; ls — Ctrl+B c/v new pane, } expand mod.';
+    status.textContent='REAL hc + shell running ('+(tryVersion||'dev build')+') — click terminal, echo hello; ls — Ctrl+B c/v new pane, } expand mod.';
   }catch(e){status.textContent='⚠ '+e.message;btn.disabled=false;}
 };
 </script></body></html>

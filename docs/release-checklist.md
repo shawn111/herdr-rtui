@@ -4,7 +4,12 @@
 
 - Dev: push/PR CI is Linux musl only. Every push to `main`
   (merged PR) auto-builds a musl-only dev build stamped
-  `<base>-<MMDDHHMM>` (e.g. `0.2.7-12121607`) and publishes
+  `<next-patch>-pr<PR>-<MMDDHHMM>` (e.g. last release
+  `0.2.7` in `Cargo.toml` -> `0.2.8-pr111-12122229`; semver
+  prerelease of the next patch, so it sorts after `0.2.7`
+  and before `0.2.8` — `0.2.7-pr...` would sort before the
+  released `0.2.7`. PR number from the merge commit; `pr0`
+  if none) and publishes
   it to the rolling `dev` prerelease, replacing the previous
   asset. Download it with plain `wget` — no GitHub login
   (Actions artifacts need one and 404 for `wget`):
@@ -22,8 +27,12 @@
   "Latest"; no npm, never all platforms for dev.
 - Full, only when a human says ready: manual `test` run
   `full=true` (all platforms), manual `release` run
-  `full=true` + tag, verify assets, then manual
+  `full=true` + tag (the next patch the dev builds were
+  prereleases of, e.g. `v0.2.8`), verify assets, then manual
   `npm-publish` run. npm never auto-publishes on release.
+  After it ships, sync `Cargo.toml` / npm / status lines to
+  that release so dev stamps roll to the following patch;
+  bumping them before the tag would make dev skip a patch.
 
 ## Original v0.1.0 gate (historical)
 
