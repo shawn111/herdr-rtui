@@ -299,6 +299,8 @@ pub use loader::{
     load_mod, load_mod_with, parse_mod_source, parse_mod_source_with, ModKind,
     ModWatcher,
 };
+/// Hitbox action for a mod `pty_pane` click (#68).
+pub const PTY_PANE_ACTION: &str = "__pty_pane_focus";
 pub use render::{
     action_at, merge_border_junctions, render, render_styled, render_styled_in_frame,
     render_with_hitboxes, BorderStyle, Hitbox, PaneStyle,
