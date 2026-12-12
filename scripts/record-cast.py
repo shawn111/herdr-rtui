@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Record a scripted demo TUI session as an asciicast v2 (.cast) file.
+
+Every PR should carry an asciinema cast as evidence (see AGENTS.md).
+This drives the real TUI in a PTY at a fixed 100x30 with demo data
+only -- no live hc, no auto-launch, no user config -- and sends a
+fixed key script: Tab (switch pane), Enter (focus terminal),
+Esc (back), q (quit).
+
+If the `asciinema` CLI is available it does the recording; otherwise
+this script captures the PTY itself and writes asciicast v2 JSON
+lines (header + [time, "o"/"i", data] events), which asciinema
+player / asciinema.org accept.
+
+Usage:
+    python3 scripts/record-cast.py [--binary PATH] [--output PATH]
+                                   [--cols 100] [--rows 30]
+                                   [--no-asciinema]
+"""
+
+import argparse
+import codecs
+import fcntl
+import json
+import os
+import pty
+import select
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+# (delay_seconds_from_start, bytes_to_send, label)
+KEY_SCRIPT = [
+    (0.8, b"\t", "Tab"),
+    (1.4, b"\r", "Enter"),
+    (2.0, b"\x1b", "Esc"),
+    (2.6, b"q", "q"),
+]
+TIMEOUT = 15.0
+
+
+def set_winsize(fd, cols, rows):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
+def drive_pty(argv, cols, rows, env):
+    """Run argv in a PTY, send KEY_SCRIPT, return (exit_code, events)."""
+    master, slave = pty.openpty()
+    set_winsize(slave, cols, rows)
+    proc = subprocess.Popen(
+        argv,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=env,
+        close_fds=True,
+    )
+    os.close(slave)
+    os.set_blocking(master, False)
+
+    events = []
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    start = time.monotonic()
+    pending = list(KEY_SCRIPT)
+    exit_code = None
+    while True:
+        now = time.monotonic() - start
+        while pending and pending[0][0] <= now:
+            _, data, _label = pending.pop(0)
+            try:
+                os.write(master, data)
+            except OSError:
+                pass
+            events.append([round(now, 6), "i", data.decode("utf-8", "replace")])
+        if now > TIMEOUT:
+            proc.kill()
+            exit_code = proc.wait()
+            break
+        readable, _, _ = select.select([master], [], [], 0.05)
+        if master in readable:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                chunk = b""
+            if chunk:
+                text = decoder.decode(chunk)
+                if text:
+                    events.append([round(time.monotonic() - start, 6), "o", text])
+                continue
+        if proc.poll() is not None:
+            # Drain whatever is left, then finish.
+            try:
+                while True:
+                    chunk = os.read(master, 65536)
+                    if not chunk:
+                        break
+                    text = decoder.decode(chunk)
+                    if text:
+                        events.append(
+                            [round(time.monotonic() - start, 6), "o", text]
+                        )
+            except OSError:
+                pass
+            exit_code = proc.returncode
+            break
+    os.close(master)
+    tail = decoder.decode(b"", final=True)
+    if tail:
+        events.append([round(time.monotonic() - start, 6), "o", tail])
+    return exit_code, events
+
+
+def write_cast(path, cols, rows, title, events):
+    header = {
+        "version": 2,
+        "width": cols,
+        "height": rows,
+        "title": title,
+        "env": {"TERM": "xterm-256color"},
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(header) + "\n")
+        for event in events:
+            fh.write(json.dumps(event) + "\n")
+
+
+def validate_cast(path, cols, rows):
+    with open(path, encoding="utf-8") as fh:
+        lines = [line for line in fh.read().splitlines() if line.strip()]
+    if len(lines) < 2:
+        raise SystemExit(f"cast {path}: too few lines ({len(lines)})")
+    header = json.loads(lines[0])
+    if header.get("version") != 2:
+        raise SystemExit(f"cast {path}: header version != 2: {header!r}")
+    if header.get("width") != cols or header.get("height") != rows:
+        raise SystemExit(
+            f"cast {path}: size {header.get('width')}x{header.get('height')}"
+            f" != {cols}x{rows}"
+        )
+    outputs = 0
+    for line in lines[1:]:
+        event = json.loads(line)
+        if not (isinstance(event, list) and len(event) == 3):
+            raise SystemExit(f"cast {path}: bad event {event!r}")
+        if event[1] == "o" and event[2]:
+            outputs += 1
+    if outputs == 0:
+        raise SystemExit(f"cast {path}: no output events")
+    return len(lines) - 1, outputs
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", default="./target/debug/herdr-rtui")
+    parser.add_argument("--output", default="herdr-rtui.cast")
+    parser.add_argument("--cols", type=int, default=100)
+    parser.add_argument("--rows", type=int, default=30)
+    parser.add_argument("--title", default="herdr-rtui --demo (Tab/Enter/Esc/q)")
+    parser.add_argument(
+        "--no-asciinema",
+        action="store_true",
+        help="force the built-in PTY capture even if asciinema exists",
+    )
+    args = parser.parse_args()
+
+    if not os.path.isfile(args.binary):
+        raise SystemExit(
+            f"binary not found: {args.binary} (build first: cargo build --workspace)"
+        )
+
+    # Demo data only: deterministic, no live hc, no user config.
+    tui_argv = [args.binary, "--demo", "--no-config", "--no-auto-launch"]
+    env = dict(os.environ, TERM="xterm-256color")
+
+    asciinema = None if args.no_asciinema else shutil.which("asciinema")
+    if asciinema:
+        argv = [
+            asciinema,
+            "rec",
+            "--cols", str(args.cols),
+            "--rows", str(args.rows),
+            "--title", args.title,
+            "--overwrite",
+            "--command", shlex.join(tui_argv),
+            args.output,
+        ]
+        exit_code, _events = drive_pty(argv, args.cols, args.rows, env)
+        method = f"asciinema ({asciinema})"
+    else:
+        exit_code, events = drive_pty(tui_argv, args.cols, args.rows, env)
+        write_cast(args.output, args.cols, args.rows, args.title, events)
+        method = "built-in PTY capture (asciinema not found)"
+
+    if exit_code != 0:
+        raise SystemExit(
+            f"recorded process exited {exit_code} (expected 0 via q); "
+            f"cast kept at {args.output}"
+        )
+    total, outputs = validate_cast(args.output, args.cols, args.rows)
+    size = os.path.getsize(args.output)
+    print(
+        f"cast: {args.output} ({size} bytes, {args.cols}x{args.rows}, "
+        f"{total} events, {outputs} output, via {method})"
+    )
+    print("keys: " + " ".join(label for _, _, label in KEY_SCRIPT))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

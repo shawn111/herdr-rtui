@@ -2,13 +2,16 @@ name: snapshot
 
 on:
   push:
+  pull_request:
   workflow_dispatch:
 
 # Run the TUI in CI and take a snapshot of it:
 #  - snapshot.txt : one 100x30 frame rendered as plain text (--snapshot)
 #  - herdr-rtui.cast : an asciinema recording of the real TUI in a PTY
-# Both are uploaded as the `herdr-rtui-snapshot` artifact, and the
-# text snapshot is also printed to the job summary.
+# The cast is uploaded as the `herdr-rtui-cast` artifact (every PR
+# carries one as evidence; see AGENTS.md), the rest as the
+# `herdr-rtui-snapshot` artifact, and the text snapshot is also
+# printed to the job summary.
 
 jobs:
   snapshot:
@@ -66,21 +69,33 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           exit $fail
 
-      - name: Asciinema recording of the TUI
+      - name: Asciinema cast of the TUI (scripted keys)
         env:
-          SHELL: /bin/bash
           TERM: xterm-256color
         run: |
-          # asciinema gives the TUI a real PTY. Feed it `q` after a
-          # couple of seconds so it draws a few frames, then quits.
-          # timeout is a backstop so CI can never hang on the TUI.
-          (sleep 3; printf 'q') | timeout 30 asciinema rec \
-            --cols 100 --rows 30 \
-            --title "herdr-rtui --demo" \
-            --command "./target/debug/herdr-rtui --demo" \
-            herdr-rtui.cast || true
+          # Real TUI in a PTY, demo data only, fixed 100x30,
+          # scripted Tab / Enter / Esc / q. Uses the asciinema
+          # CLI installed above; scripts/record-cast.py falls
+          # back to its own PTY capture if asciinema is absent,
+          # and validates the cast (header + events) either way.
+          python3 scripts/record-cast.py \
+            --binary ./target/debug/herdr-rtui \
+            --output herdr-rtui.cast
           ls -l herdr-rtui.cast
-          head -c 500 herdr-rtui.cast; echo
+          {
+            echo '## asciinema cast'
+            echo ''
+            echo 'Download the `herdr-rtui-cast` artifact and play it with'
+            echo '`asciinema play herdr-rtui.cast`, or upload it to'
+            echo 'asciinema.org and link it from the PR.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload cast artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: herdr-rtui-cast
+          path: herdr-rtui.cast
+          if-no-files-found: error
 
       - name: Upload snapshot artifact
         uses: actions/upload-artifact@v4
@@ -89,6 +104,5 @@ jobs:
           path: |
             snapshot.txt
             check.txt
-            herdr-rtui.cast
             snapshots/
           if-no-files-found: error
