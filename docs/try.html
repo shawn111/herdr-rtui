@@ -43,7 +43,7 @@ function frame(){
  terms.forEach(t=>mod.push(pad(t[0]+' '+t[1],30)+t[2]+' (demo)'));
  mod.push('├ output: '+terms[sel][0]+' '+terms[sel][1]+' '+'─'.repeat(Math.max(0,mw-18-terms[sel][1].length))+'┤');
  out.slice(-8).forEach(x=>mod.push(x));
- mod.push('> '+(input||'type command, Enter send'));
+ mod.push('$ '+input);
  while(mod.length<26)mod.push('');
  mod.push('─'.repeat(mw-1)+'╯');
  for(let i=0;i<27;i++)L.push(pad(side[i]||'',sw)+pad(mod[i]||'',mw));
