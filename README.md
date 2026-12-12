@@ -9,6 +9,23 @@ draws character cells only — no GPUI, no wgpu, no X11/Wayland — and
 works over SSH. Live state (terminals, agents) stays in headless
 herdr-core; this is a thin, fast view on it, with JS mods.
 
+<p align="center">
+  <a href="https://shawn111.github.io/herdr-rtui/"><b>Project page</b></a> ·
+  <a href="https://shawn111.github.io/herdr-rtui/gallery.html"><b>Mod gallery</b></a> ·
+  <a href="docs/user-guide.md"><b>User guide</b></a> ·
+  <a href="https://github.com/shawn111/herdr-rtui/releases"><b>Releases / downloads</b></a>
+</p>
+
+- **Project page:** <https://shawn111.github.io/herdr-rtui/> — overview,
+  preview, and install options.
+- **Mod gallery:** <https://shawn111.github.io/herdr-rtui/gallery.html> —
+  every mod previewed from a real `--snapshot`, with its run command.
+- **User guide:** [docs/user-guide.md](docs/user-guide.md) — step-by-step
+  install, config, keys/mouse, mods, layouts, and troubleshooting.
+- **Releases:** <https://github.com/shawn111/herdr-rtui/releases> —
+  prebuilt archives for Linux, macOS, Windows, and Termux/Android,
+  with `SHA256SUMS.txt`.
+
 [![herdr-rtui preview](assets/preview.gif)](https://asciinema.org/a/CNOACekh3KRor9i0)
 
 Watch it run: [herdr-rtui --demo on asciinema](https://asciinema.org/a/CNOACekh3KRor9i0)
@@ -29,8 +46,9 @@ pane, async mods, live updates via `events.subscribe`, a gpui-shell
 compatibility layer for herdr-app-style mods, a `convert-mod` tool
 that reports supported / approximated / not supported, herdr-app-like
 config, legacy prefix hotkeys, mouse select-and-copy, six layout
-presets, a files + git-diff viewer, an in-app changelog viewer, and
-23 example/layout mods, each snapshotted in CI and previewed in the
+presets, a files + git-diff viewer, an in-app changelog viewer, a
+report-issue guide (`--report-issue` diagnostics + prefilled issue
+URL), and 24 example/layout mods, each snapshotted in CI and previewed in the
 gallery. Builds for Linux (glibc + musl), macOS (Apple Silicon +
 Intel), Windows x86_64, and Android arm64 (Termux; prebuilt archive
 is the no-QuickJS JSON-mod build, native build for full JS).
@@ -411,7 +429,9 @@ fetch, no async hc calls from mods) — timers and promises only.
 (`scroll` = lines up from the tail) pin a terminal / scrollback
 offset. In the TUI: j/k or Up/Down select, Enter focuses the
 pane, typing edits a line buffer (shown in the status bar),
-Enter submits the line, Esc unfocuses, q quits when unfocused.
+Tab/Shift-Tab switches pane (sidebar/mod/PTY), Enter focuses the
+terminal, Enter submits the line, Esc goes back, q quits in the
+sidebar. Mouse click focuses a pane; sidebar click selects.
 Mouse: click mod buttons; left-drag selects text over the frame
 and copies on release via OSC 52 (`copied N chars` in the status
 bar; Ctrl+C/y re-copy a selection, Esc clears it; Shift+drag is
