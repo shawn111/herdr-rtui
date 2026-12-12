@@ -31,6 +31,20 @@
   Claims need evidence; anything not run is `UNVERIFIED:`.
 
 ### Fixed
+- Remaining open-issue sweep (except #86, left for later):
+  #75 mod install (`--install-mod`, `--list-mods`, `mod.js`
+  discovery), #90 no-shell demo is labelled `demo$` with
+  install-hc remedy in pane/check, #87 Windows openUrl is
+  shell-free (rundll32) with allowlist URL validation,
+  #49 report button visible at all splits and `Ctrl+B i`
+  works with default mod, #88 user-guide mismatches,
+  #77 convert skill/image references, #71 selectable/filterable
+  machines + new terminal on machine (`hc run --on`),
+  invite/exec bindings honestly reject unverified params,
+  #74 terminal.read keep-last-good, blank-tail trim,
+  off-thread polling with backoff, agent status badges.
+  PowerShell install quoting (#87 remainder) still pending
+  approval to edit the flagged installer script.
 - convert-mod can no longer destroy or corrupt (#85): `-o` /
   `--report` refuse same-file input/output/report (incl.
   symlinks/hard links), writes are atomic temp+rename,
