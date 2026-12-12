@@ -31,6 +31,39 @@
   Claims need evidence; anything not run is `UNVERIFIED:`.
 
 ### Fixed
+- convert-mod can no longer destroy or corrupt (#85): `-o` /
+  `--report` refuse same-file input/output/report (incl.
+  symlinks/hard links), writes are atomic temp+rename,
+  missing/flag-like values are errors (no file named
+  `--json`); a masked-source lexer carries block-comment /
+  regex / template-literal state across lines (template
+  `${}` code still converted), unsupported calls are removed
+  by exact span (unrelated code on the line survives, removed
+  code preserved in the TODO comment), local `exec`/`run`
+  functions are never deleted, aliased/namespace and
+  side-effect/multi-line/dynamic/re-export imports convert,
+  and newline filenames cannot inject into the header.
+- Terminal restore, bad colors, paste (#84): raw mode /
+  alternate screen / mouse capture / bracketed paste are
+  restored by an RAII guard + main-thread panic hook on
+  every exit path (normal, partial-setup error, panic);
+  config/theme colors must be `#rrggbb` — invalid values
+  (`"#12345é"`, `"red"`) are `--check` errors and ignored
+  instead of panicking `--snapshot`; bracketed paste is
+  enabled and inserts text into the focused pane's line
+  (newlines/tabs become spaces, never submit/refocus;
+  paste elsewhere is ignored with a status note).
+- Keybindings no longer fall through to built-in handling
+  (#83): a dispatched `keys.json`/mod binding consumes the
+  key — `alt-down -> agent.next` moves one terminal (not
+  two), `q -> app.help` does not quit, `prefix+]` does not
+  resize/persist the sidebar, `ctrl-c` and selection keys
+  (Esc/`y`) can be remapped, an explicit binding for the
+  prefix chord wins over prefix mode, and unsupported
+  commands are consumed + reported instead of falling
+  through. Shifted glyphs normalize (`}` = `shift-]`,
+  `Q` = `shift-q`). Regression coverage:
+  `scripts/test-keybindings-pty.py` (12 PTY cases).
 - `--check` with an explicitly named hc socket (`--socket`,
   config `socket`, or `$HC_SOCKET`) that does not answer now
   exits nonzero (`check: failed … demo data is not a pass`)
