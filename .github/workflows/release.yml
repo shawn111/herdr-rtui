@@ -99,8 +99,6 @@ jobs:
     needs: setup
     runs-on: ${{ matrix.os }}
     env:
-      # Stamps --version (dev: 0.2.7-12121607; full: tag version).
-      HERDR_RTUI_BUILD_VERSION: ${{ needs.setup.outputs.version }}
       CC_x86_64_unknown_linux_musl: musl-gcc
     strategy:
       fail-fast: false
@@ -174,6 +172,11 @@ jobs:
 
       - name: Build release
         shell: bash
+        env:
+          # Stamp --version on the shipped binary only (dev:
+          # 0.2.7-12121607; full: tag version). Scoped to this
+          # step so the Test step above runs unstamped.
+          HERDR_RTUI_BUILD_VERSION: ${{ needs.setup.outputs.version }}
         run: |
           if [ "${{ matrix.zigbuild }}" = "true" ]; then
             cargo zigbuild --release --workspace --target ${{ matrix.target }}
