@@ -15,6 +15,7 @@
 - [ ] Asciinema cast: CI `herdr-rtui-cast` artifact from this PR
       (link the run, or an asciinema.org upload of the cast):
       <!-- cast link / artifact: -->
+- [ ] Cast reviewed; any new issue found while recording filed and linked:
 - [ ] Docs updated where behavior changed (user guide / README / CHANGELOG)
 - [ ] Public text is generic (no private/company/machine details)
 

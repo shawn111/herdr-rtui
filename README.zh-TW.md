@@ -1,0 +1,750 @@
+# herdr-rtui
+
+<p align="center"><a href="README.md">English</a> | <strong>繁體中文</strong></p>
+
+<p align="center"><img src="assets/logo.png" alt="herdr-rtui logo" width="220"></p>
+
+一個以 Ratatui 撰寫的 **herdr-core（`hc`）** 終端機用戶端，專為
+**herdr-app 太慢**的機器而做：GPUI/wgpu 渲染在無頭（headless）／
+無 GPU 的機器上會退回軟體渲染（llvmpipe）。這個用戶端只畫字元格
+（character cells）——不用 GPUI、不用 wgpu、不用 X11/Wayland——
+而且可以透過 SSH 使用。即時狀態（終端機、agents）留在無頭的
+herdr-core 裡；這裡只是一個薄而快的檢視介面，並支援 JS mods。
+
+<p align="center">
+  <a href="https://shawn111.github.io/herdr-rtui/"><b>專案頁面</b></a> ·
+  <a href="https://shawn111.github.io/herdr-rtui/gallery.html"><b>Mod 畫廊</b></a> ·
+  <a href="docs/user-guide.md"><b>使用者指南</b></a> ·
+  <a href="https://github.com/shawn111/herdr-rtui/releases"><b>Releases／下載</b></a>
+</p>
+
+- **專案頁面：** <https://shawn111.github.io/herdr-rtui/>（英文）／
+  <https://shawn111.github.io/herdr-rtui/index.zh-TW.html>（繁體中文）——
+  總覽、預覽與安裝選項。
+- **Mod 畫廊：** <https://shawn111.github.io/herdr-rtui/gallery.html> ——
+  每個 mod 都以真實的 `--snapshot` 預覽，並附執行指令。
+- **使用者指南：** [docs/user-guide.md](docs/user-guide.md) —— 逐步說明
+  安裝、設定、按鍵／滑鼠、mods、版面與疑難排解（目前為英文）。
+- **Releases：** <https://github.com/shawn111/herdr-rtui/releases> ——
+  Linux、macOS、Windows 與 Termux/Android 的預先編譯封存檔，
+  附 `SHA256SUMS.txt`。
+
+[![herdr-rtui 預覽](assets/preview.gif)](https://asciinema.org/a/CNOACekh3KRor9i0)
+
+看它實際運行：[asciinema 上的 herdr-rtui --demo](https://asciinema.org/a/CNOACekh3KRor9i0)
+（錄製於 2026-12-11；若尚未綁定帳號，請透過 asciinema 帳號連結
+認領／保存，否則可能過期）
+
+**文件：** [使用者指南](docs/user-guide.md)（安裝、設定、按鍵、
+mods、疑難排解）·
+[畫廊](https://shawn111.github.io/herdr-rtui/gallery.html)
+（每個 mod 都以真實 snapshot 預覽，包含六種版面預設：
+Herdr / Terminals / Code / Board / Pasture / 1998）·
+agent skill：`herdr-rtui --skill`
+（[skills/herdr-rtui/SKILL.md](skills/herdr-rtui/SKILL.md)）·
+`herdr-rtui --help` 可看分組旗標與範例。
+
+狀態：**v0.2.0。** 側邊欄 + mod 面板，採 Zellij 風格的連通邊框、
+分頁列與狀態列；mods 支援 ES module imports、PTY pane、async mods、
+透過 `events.subscribe` 的即時更新、給 herdr-app 風格 mods 的
+gpui-shell 相容層、會報告 supported / approximated / not supported
+的 `convert-mod` 工具、herdr-app 風格設定、舊版 prefix 熱鍵、
+滑鼠選取複製、六種版面預設、檔案 + git diff 檢視器、應用內
+changelog 檢視器、回報問題指南（`--report-issue` 診斷資訊 +
+預填好的 issue URL），以及 24 個範例／版面 mods，每個都在 CI 中
+snapshot 並在畫廊預覽。提供 Linux（glibc + musl）、macOS
+（Apple Silicon + Intel）、Windows x86_64 與 Android arm64
+（Termux；預先編譯封存檔是無 QuickJS 的 JSON-mod 版本，
+完整 JS 需原生編譯）的建置。Windows 的即時 `hc` 傳輸尚未驗證，
+所以 Windows 上即時資料以清楚標示的 demo 模式運行。
+
+已用真實 `hc`（upstream 0.1.23）驗證：`--check` 連線成功、
+pane 中顯示 `terminal.read` 輸出、從聚焦的 pane 執行
+`terminal.send`、以及 `events.subscribe` 即時更新。當沒有 hc
+socket 回應時，側邊欄資料是 demo 資料並會如此標示。每個功能的
+逐步說明：[使用者指南的功能索引](docs/user-guide.md#feature-index-by-issue)
+與[功能導覽](docs/user-guide.md#feature-tour-step-by-step)。
+
+## 版面結構（Layout）
+
+```
+crates/ratatui-shell/   declarative UiNode tree -> Ratatui cells,
+                        QuickJS mod loader (rquickjs), hot reload
+crates/herdr-rtui/      the binary: sidebar + mod panel + status bar,
+                        hc socket adapter with demo fallback
+crates/convert-mod/     herdr-app mod -> ratatui-shell mod converter
+                        + supported/approximated/not-supported report
+mods/example/mod.js     real-JS example mod (import style)
+mods/example-imports/   relative-import example (mod.js + helper.js)
+mods/example-async/     async mod: clock + counter (render function
+                        + setInterval)
+mods/example-json/      JSON-tree mod (no-JS-engine builds)
+mods/example-compat/    herdr-app-style mod (View class, fluent
+                        gpui chains) running via the compat layer
+mods/example-convert/   converter fixture (mixed supported /
+                        approximated / not-supported APIs)
+mods/legacy-hotkeys/    legacy herdr prefix hotkeys as a mod
+config.example.json     example settings.json (herdr-app format
+                        + rtui keys)
+keys.example.json       example keys.json (herdr-app format)
+.github/workflows/test.yml  CI: build + unit tests + --check smoke,
+                        both default and --no-default-features
+.github/workflows/snapshot.yml  CI: --snapshot text frame +
+                        asciinema recording of the TUI, uploaded
+                        as the herdr-rtui-snapshot artifact
+```
+
+## 建置與執行
+
+需要 Rust 工具鏈；預設建置還需要 C 編譯器（gcc/clang），
+因為 rquickjs 會編譯 QuickJS。
+
+```sh
+cargo run -p herdr-rtui              # TUI: j/k select, Enter focus pane, q quit
+cargo run -p herdr-rtui -- --check   # no TTY: probe hc, load mod, print tree
+cargo run -p herdr-rtui -- --snapshot --demo  # one frame as plain text
+cargo run -p herdr-rtui -- --demo    # force demo sidebar data
+cargo run -p herdr-rtui -- --mod mods/example-json/mod.js
+cargo run -p herdr-rtui -- --mod mods/example-imports/mod.js
+cargo run -p herdr-rtui -- --mod mods/example-async/mod.js
+cargo run -p herdr-rtui -- --mod mods/example-compat/mod.js
+cargo run -p convert-mod -- mods/example-convert/input.js -o /tmp/converted.js
+cargo run -p herdr-rtui -- --mod mods/legacy-hotkeys/mod.js  # ctrl+b prefix keys
+cargo test
+```
+
+### 透過 npm 安裝（即將推出）
+
+> **即將推出——尚未發布到 npm。** 套件已在 repo 內建置並測試，
+> 但目前還不在 npm registry 上，所以下面的指令還不能用；
+> 在發布之前，請先用下方的 release 封存檔或從原始碼建置。
+
+```sh
+npm install -g herdr-rtui   # downloads + SHA-256-verifies the binary for your platform
+herdr-rtui --demo
+# or run without installing:
+npx herdr-rtui --demo
+```
+
+npm 支援：Linux x86_64（glibc；musl/Alpine/舊 glibc：
+`HERDR_RTUI_TARGET=x86_64-unknown-linux-musl npm install -g herdr-rtui`）、
+macOS Apple Silicon + Intel、Windows x86_64。`convert-mod` 也會一併
+安裝。用 `npm update -g herdr-rtui` 更新、
+`npm uninstall -g herdr-rtui` 移除。Termux/Android 不經 npm——
+請看下方的封存檔／原生選項。
+
+### 下載
+
+預先編譯封存檔在
+[releases 頁面](https://github.com/shawn111/herdr-rtui/releases)
+（每個都包含 `herdr-rtui`、`convert-mod`、README、CHANGELOG
+與 `mods/`；用 `SHA256SUMS.txt` 驗證）：
+
+| 平台 | 封存檔 |
+| --- | --- |
+| Linux x86_64（glibc） | `herdr-rtui-<tag>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux x86_64（musl，靜態） | `herdr-rtui-<tag>-x86_64-unknown-linux-musl.tar.gz` |
+| macOS Apple Silicon | `herdr-rtui-<tag>-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `herdr-rtui-<tag>-x86_64-apple-darwin.tar.gz` |
+| Windows x86_64 | `herdr-rtui-<tag>-x86_64-pc-windows-msvc.zip` |
+| Android arm64（Termux） | `herdr-rtui-<tag>-aarch64-linux-android.tar.gz` |
+
+平台說明，誠實版：macOS 透過與 Linux 相同的 Unix socket 與
+`hc` 通訊。Windows 上還沒有驗證過的 `hc` 傳輸（named pipe /
+TCP 未驗證），所以 Windows 建置在那之前以清楚標示的 demo
+模式運行——mods、設定與 converter 都能用。Windows 的設定
+家目錄是 `%USERPROFILE%\.config\herdr-app` / `herdr-rtui`，
+與 herdr-app 在每個 OS 上的 `~/.config` 版面一致。
+Termux（Android arm64）是 Unix，所以設定家目錄、mods、
+滑鼠／觸控點擊與 `hc` Unix socket 都以相同方式運作；
+Android 封存檔以 NDK 交叉編譯（bionic，API 24+），自 v0.2.0
+起提供。預先編譯的 Termux 封存檔是無 QuickJS（JSON-mod）
+版本；要完整 JS mods，請改在 Termux 內原生建置（封存檔在
+你的裝置上跑不起來時也是備案）：
+
+```sh
+pkg install git
+git clone https://github.com/shawn111/herdr-rtui
+cd herdr-rtui
+sh scripts/install-termux.sh   # pkg rust+clang, build, install to $PREFIX/bin
+herdr-rtui --demo
+```
+
+手機小螢幕：在 `~/.config/herdr-rtui/settings.json` 設定
+`"sidebar_width": 18`（或更低）與 `"border_style": "none"`
+可以多一點空間。觸控、OSC 52 複製、透過 SSH 連到 `hc`，
+請看使用者指南的 Termux 章節。
+
+免編譯器／最小建置（只有 JSON-tree mods）：
+
+```sh
+cargo build --no-default-features -p herdr-rtui
+./target/debug/herdr-rtui --check --mod mods/example-json/mod.js
+```
+
+TUI 運行時編輯 mod 檔案——存檔即熱重載（每 250 ms tick
+輪詢 mtime；mod import 的檔案也會被監視；出錯時保留最後
+一個好的 tree，狀態列顯示重載次數／最後錯誤）。
+
+### 在無頭／無 GPU 的機器上
+
+- 只畫字元格，所以不需要 GPU / Mesa / Vulkan / 字型堆疊。
+- 相依套件刻意輕量：ratatui、crossterm、serde/serde_json、
+  rquickjs（可選）。Edition 2021。
+- 若 C 編譯器不方便，先用 `--no-default-features` 與
+  JSON-tree mods，等 QuickJS 值得再說。
+- 第一次執行：`./target/debug/herdr-rtui --check`——若 hc
+  正在運行，應顯示 `hc connected (<socket>)` 並列出真實
+  終端機；若顯示 `demo data (...)`，原因寫在括號裡。
+
+## Mods
+
+一個 mod 是真正 ES module，預設匯出一個 tree——或是
+render function，供 async／有狀態的 mods 使用（見下方
+Async mods）。Import 風格，herdr-app 式：
+
+```js
+import { terminals, machines, source, live } from "herdr";
+import { v_flex, text, table, button } from "ratatui-shell";
+import { helper } from "./helper.js"; // relative to the mod file
+
+const rows = terminals().map(t => [t.label, t.detail]);
+export default v_flex([
+  text(live() ? "live" : "demo: " + source()),
+  table([["terminal", "detail"], ...rows]),
+  button("Refresh", "refresh"),
+], { gap: 1 });
+```
+
+Host 提供的虛擬模組：
+
+- `"herdr"` —— `terminals` / `machines` / `source` / `live` /
+  `selected` / `focused` named exports，外加一個包含相同內容的
+  default export 物件。它們讀取 host 目前的 herdr-core
+  snapshot，在載入、熱重載、選取／聚焦變更、輸出輪詢與
+  refresh（按 `r` 或點擊 `refresh` 按鈕）時更新：
+  `terminals()` 回傳 `[{label, detail, address, output}, ...]`
+  （`output` = 最近的輸出列），`selected()` 是側邊欄選取的
+  終端機位址，`focused()` 表示其 pane 是否有鍵盤焦點，
+  `source()` 是字串，`live()` 表示資料是即時的還是清楚
+  標示的 demo。Static-tree mods 在 refresh 時以全新的
+  QuickJS runtime 重新求值，所以 tree 不會快取到過期
+  snapshot；render-function mods 保留 runtime（狀態／
+  計時器），只看到新 snapshot。
+- `"ratatui-shell"` —— builders（`v_flex`、`h_flex`、`div`、
+  `text`、`paragraph`、`button`、`list`、`table`、`pty_pane`）
+  作為 named exports，外加一個包含全部的 default export 物件。
+- `"gpui-kit"`、`"gpui-base"` 與 `"gpui"` —— herdr-app 相容
+  別名：fluent builders、`View`、`cx`、gpui-base 元件
+  （`Button.new(id)`、`TextView`、…）。見相容章節。
+
+相對 imports（`./helper.js`、`../shared.js`）從 import
+檔案的目錄解析；只載入 `.js` / `.mjs` 檔案（無副檔名的
+specifier 先試 `.js`，再試 `.mjs`）。被 import 的檔案會被
+監視，所以編輯 helper 會熱重載 mod。其他 bare specifier
+是載入錯誤並會指出模組名稱；未知模組、缺檔案與語法錯誤
+都保留最後一個好的 tree，並顯示在狀態列／`--check` 輸出。
+相對 import 範例見 `mods/example-imports/`。
+
+向下相容：builder globals 與 `herdr` global 仍會注入，
+所以 import 之前的 mods 繼續能用；default export 為純
+JSON 物件也可以——該 JSON-tree 形式是
+`--no-default-features` 建置唯一支援的形式，在那裡
+imports 會報告需要 quickjs feature。按鈕在渲染時記錄
+hitboxes；點擊會派發其 `on_click` 動作——host 處理
+`refresh` 與 `quit`，mod 註冊的 fluent `.on_click(fn)`
+handlers 以 `(event, cx)` 執行，鍵盤 `r`/`q` 繼續能用。
+
+節點：`v_flex`、`h_flex`、`div`、`text`、`paragraph`、
+`button`、`list`、`table`、`pty_pane`。`gap`/`padding`
+是格（cells），不是像素。未知節點類型渲染為可見的
+placeholder，而不是當機。
+
+### gpui-shell 相容性（herdr-app mods）
+
+以 herdr-app 風格寫的 mod 可以在這裡跑，在誠實的限制內。
+已對照 herdrdev/herdr-app master 的 `api/herdr.d.ts`
+（564 行）、`api/gpui-kit.d.ts`（gpui-shell 0.7.1 宣告，
+約 22k 行：`div()`/`v_flex()`/`h_flex()` fluent
+`NativeElement` chains、`.child(string)` 文字、抽象 `View`
+含 `init(props, cx)` / `render(cx)`、`cx.notify()` /
+`cx.spawn` / `cx.timer` / `cx.sleep`），以及一個隨附 mod
+（`defaults/mods/toast/main.js`）驗證。見
+`mods/example-compat/`：
+
+```js
+import { View, div } from "gpui-kit";
+import { v_flex, Button } from "gpui-base";
+import { agents, theme, platform } from "herdr";
+
+export default class M extends View {
+  init(props, cx) { this.clicks = 0; }
+  render(cx) {
+    const t = theme();
+    return v_flex().p(16).gap(12).bg(t.background)
+      .child(div().font_semibold().child("agents: " + agents().length))
+      .child(Button.new("count").px(12).rounded(6)
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { this.clicks++; cx.notify(); })
+        .child("Count"));
+  }
+}
+```
+
+能用的：fluent chains（`.child` / `.children` / `.when` /
+`.map`）、字串 children、`View` 子類別 default export
+（實例化一次、`init` 一次、每次 re-render 呼叫
+`render(cx)`）、`cx.notify()` re-render、`cx.spawn` /
+`cx.timer` / `cx.sleep` 在 host tick 上、`.on_click(fn)`
+由滑鼠點擊派發、gpui-base 元件近似（`Button`/`Link`/
+`Checkbox`/`Switch`/`Tab` 作為按鈕、`Tabs` 作為一列、
+`TextView` 作為段落）、gpui `list(id, count, get_key,
+render)` eager 渲染、`image()`/`svg()` 作為文字 placeholder。
+
+像素→格對應：gpui 的長度是像素，這裡是格——
+`gap`/`p`/`px`/`pl`/`pr` 以約 8 px 一格對應（正長度至少
+1），`py`/`pt`/`pb` 最多 1 列，tailwind 後綴（`gap_2` =
+8 px）同理；`w`/`h`/`size` 變成 flex weights，`flex_1` 是
+weight 3；`bg`/`text_color` hex 顏色套用到格；
+`font_semibold` 以上與 `text_size` ≥ 16 是粗體，
+`text_size` ≤ 11 與 light weights 是 dim；`border` 畫格
+邊框盒。對齊（`items_*` / `justify_*`）、margins、
+min/max sizes 被忽略。
+
+未知 style 方法是回傳 element 的 no-ops（Proxy），所以
+herdr-app mod 會降級而不是當機——hover、cursor、圓角、
+陰影、絕對定位、mouse-move／key／scroll handlers 都在
+那一類。那種沉默正是 `convert-mod` 存在的稽核理由（下方）。
+
+`herdr` 相容對應：`agents()` 從 terminals 衍生（狀態從
+snapshot 解析；pane/space/tab 合成），`spaces()` 是一個
+合成 space、terminals 作為 tabs，`panes()` 從 terminals
+衍生（記錄有 cwd 時用之，branch 為 null），`props()` 是
+`{}`，`theme()` 是固定 rtui 調色盤、token 名稱相同，
+`platform()` 回傳 `"rtui"` 讓 mod 可以分支，
+`shared`/`setShared` 只有記憶體。要注意的差異：rtui
+`focused()` 是 bool（pane 鍵盤焦點），herdr-app 的回傳
+物件|null；`machines()` 項目同時帶 rtui（`label`/`detail`）
+與 herdr-app（`name`/`layout`）欄位。檔案/git 存取是
+唯讀且有界：`workdir()` / `files()` / `readFile()` /
+`gitStatus()` / `gitDiff()` 操作選取終端機的工作目錄
+（有標示的 process-cwd fallback；`--demo` 時 demo fixture），
+路徑被守衛在 workdir/config homes 內，讀取上限 64 KiB——
+見 `mods/files-diff/`。相容 `readTextFile` 透過同一守衛
+解析。沒有 rtui 等價物的 host APIs——`exec`、`hc`、
+`run`（app 指令）、`openOverlay`、`notify`、檔案選擇器、
+`writeTextFile`、`nextCommand`、`watchFolder`、
+`terminalRows`——被呼叫時拋出清楚的
+"not supported in herdr-rtui" 錯誤，永遠不默默假裝。
+
+### convert-mod：稽核 herdr-app mod
+
+```sh
+cargo run -p convert-mod -- path/to/herdr-app-mod.js -o converted.js
+cargo run -p convert-mod -- path/to/mod.js --json --report report.json
+```
+
+報告列出四組——**Supported**、**Converted**（gpui imports
+改寫為 `"ratatui-shell"`）、**Approximated**（像素→格
+styles、合成的 agents/spaces、…）與 **Not supported**——
+每項發現附行號與建議替代（若有）。沒有東西被默默丟棄：
+不支援的 chain links 被移除、不支援的 statements 被註解，
+都標 `TODO(convert-mod)`，所以轉換後檔案仍能載入
+（用 `--check` 檢查）。Exit code：`0` 無不支援、
+`2` 有不支援發現、`1` usage/IO 錯誤。它是逐行 scanner
+（imports、fluent method calls、已知的 `herdr`/`cx` 呼叫），
+不是完整 JS parser——未知方法列為 not supported，因為
+runtime 對它們是 no-op。試 `mods/example-convert/input.js`
+（每組都有發現的 fixture；exit 2）或
+`mods/example-compat/mod.js`。
+
+用真東西測過：herdr-app `defaults/mods/` 隨附的全部 24 個
+mods 都能在 rtui 載入並 snapshot，轉換後輸出也能載入——
+矩陣、主要不支援 APIs 與畫廊／版面說明在
+[docs/compat-test-report.md](docs/compat-test-report.md)。
+
+### Async mods
+
+匯出 render *function* 而不是 tree，host 會讓 mod 的
+QuickJS runtime 存活——模組狀態與計時器在 host refresh
+後存續，計時器觸發、promise jobs 結算或 herdr 資料變更時
+重新呼叫 `render()`：
+
+```js
+import { terminals } from "herdr";
+import { v_flex, text, list } from "ratatui-shell";
+
+let ticks = 0;
+setInterval(() => { ticks++; }, 1000);
+
+export default function render() {
+  return v_flex([
+    text("ticks: " + ticks),
+    list(terminals().map(t => t.label)),
+  ]);
+}
+```
+
+`export function render() { ... }` 也可以，`render` 可以是
+`async`。計時器由 host 驅動：`setTimeout` / `setInterval`
+/ `clearTimeout` / `clearInterval`（額外 callback 引數會
+傳遞），外加 `sleep(ms)` helper（global，也是
+`"ratatui-shell"` export）。它們只在 TUI loop tick 時觸發
+——loop 在下一個計時器 deadline 醒來，所以輸入、點擊與
+PTY 輪詢不被阻塞。Promise/microtask jobs 在同一 tick
+pump，所以 top-level `await sleep(100)`、計時器 callback
+裡的 `await` 與 async `render` 都能用；mod 第一次結算前
+顯示 `mod loading…` placeholder。時鐘 + 計數器範例見
+`mods/example-async/`。
+
+邊界，讓 mod 不能 hang 或淹沒 host：最多 64 個存活計時器、
+`setInterval` 至少 clamp 到 50 ms、錯過的 interval beats
+跳過（不 catch-up burst）、每 tick 最多 256 次計時器
+觸發與 1000 個 promise jobs，且每個 JS entry（load /
+tick / render）都有 interrupt 邊界——失控 callback 保留
+最後一個好的 tree、在狀態列浮現，且 session 在熱重載前
+不再被 re-enter。計時器或 render 錯誤也保留最後一個好的
+tree；callback 拋錯的 interval 會被取消。熱重載永遠以
+全新 runtime 開始，重置狀態與計時器。Static-tree mods
+保留舊語意（refresh 時重新求值；它們設的計時器那時被
+丟棄）——有狀態的東西請用 render function。`--check` /
+`--snapshot` 求值一次、永遠不等計時器：render-function
+mod 顯示第一次 render、還在等計時器的 mod 顯示 loading
+placeholder、永遠無法結算的 top-level `await`（沒有
+pending 計時器）是載入錯誤，不是 hang。仍然沒有 async
+*host* APIs（沒有 fetch、mods 不能 async 呼叫 hc）——
+只有計時器與 promises。
+
+### PTY pane
+
+`pty_pane()` 顯示側邊欄選取終端機的輸出；
+`pty_pane("t1")` 與 `pty_pane({terminal: "t1", scroll: 5})`
+（`scroll` = 從尾端往上幾行）釘住終端機／scrollback
+offset。在 TUI 中：j/k 或 Up/Down 選取、Enter 聚焦
+pane、打字編輯行緩衝（顯示在狀態列）、Tab/Shift-Tab
+切換 pane（側邊欄/mod/PTY）、Enter 聚焦終端機、Enter
+送出行、Esc 返回、側邊欄中 q 離開。滑鼠點擊聚焦 pane；
+點擊側邊欄選取。滑鼠：點擊 mod 按鈕；左拖在畫面上選取
+文字、放開時透過 OSC 52 複製（狀態列顯示
+`copied N chars`；Ctrl+C/y 重新複製選取、Esc 清除；
+Shift+拖曳是 OSC 52 關閉時你終端機自己的選取 fallback）。
+
+它如何跟 hc 說話，誠實版：這是**讀取輪詢，不是 attach
+串流**。Host 大約每秒為選取終端機輪詢
+`terminal.read {terminal, lines: 100}`，並以
+`terminal.send {terminal, text}` 送出整行（不在 UI
+thread 上；hc 可能等人的 draft 或約 3 秒安靜才遞送，
+並拒絕被 block 的程式）。這符合 plain-mode RPCs：
+`terminal.send` 是貼上 + Enter，`terminal.keys` 是安靜
+等待後的 named keys——兩者都不是原始按鍵。原始串流存在
+（framed connection 上的 `terminal.attach`，DATA frames
+帶終端機 bytes），但渲染它需要 VT emulator／cell buffer，
+這個用戶端還沒有；那是真 attach pane 誠實的下一步，
+連同 resize（RESIZE frames）與超出 `terminal.read`
+回傳的 scrollback。Demo 模式下 pane 顯示清楚標示的模擬
+輸出，送出的行 echo 進去，所以互動可以離線測試。
+
+### 即時更新
+
+當 hc socket 回應時，TUI 在自己的專用 plain-mode
+connection 上保持背景 `events.subscribe {}` 訂閱——
+文件記載的形狀：回覆是 snapshot（plain mode 下
+`{seq, terminals, channel: null}`），且
+"this connection now carries only notifications"
+（`schema/README.md`，Events）。不需要 framed connection。
+Notifications 是沒有 id 的 JSON-RPC：`event {seq, type,
+terminal, data}`、每 15 秒 `heartbeat {seq}`、以及給落後
+訂閱者的 `missed {seq, terminals}`。
+
+在相關事實變更時（`created`、`lost`、`restarted`、
+`keep`、`finished`、`removed`、`status`、`turn`、`title`、
+`labels` 或 `missed`），host 重新 snapshot
+（`terminal.list` + `machine.list` + 選取的
+`terminal.read`）並以新 `herdr` 資料 re-render mods——
+deltas 不增量套用，所以 `missed` 不需要特殊處理。
+Bursts 合併為每 TUI tick 最多一次 refresh。`foreground`
+（約 2/s）、`size` 與 `doc` 事件不顯示、不觸發 refresh。
+側邊欄選取以終端機位址跨 refresh 保留。狀態列顯示
+`events: live`、`events: reconnecting (...)` 或
+`events: demo`。連線掉落以 backoff 重試（0.5 秒倍增到
+10 秒上限，成功 subscribe 時重置）；45 秒沒有 heartbeat
+也重連。錯誤永遠不讓 TUI 當機，demo 模式永遠不訂閱。
+`--check` / `--snapshot` 是一次性的，不訂閱。
+
+誠實限制：這是對照 schema 與 mock socket 驗證的，不是
+即時 core。終端機*輸出*仍透過 `terminal.read` 輪詢到達
+（events 帶事實，不是畫面 bytes）；attach 串流仍是那裡的
+下一步。
+
+### 設定：herdr-app 風格（`settings.json`、`keys.json`、themes）
+
+rtui 讀取與 herdr-app 相同的設定檔（2026-12-11 對照
+herdrdev/herdr-app master 驗證：`src/settings.rs`、
+`src/mods.rs::app_dir`、`defaults/keys.json`、
+`defaults/AGENTS.md`）：
+
+- App home：`$HERDR_APP_HOME`，否則
+  `$XDG_CONFIG_HOME/herdr-app`，否則 `~/.config/herdr-app`，
+  內含 `settings.json`（人：theme、colors、fonts、sounds、
+  zoom、...）、`keys.json`（scoped chord -> command）、
+  `themes/<name>.json`、`layouts/<name>.json` 與
+  `mods/<name>/main.js` + `mod.json`（`place`、`size`、
+  `focusable`、`palette`、`link_handlers`）。
+- rtui home：`$HERDR_RTUI_HOME`，否則
+  `$XDG_CONFIG_HOME/herdr-rtui`，否則
+  `~/.config/herdr-rtui`，相同檔名／格式。每個 key 的
+  優先順序：**CLI 旗標 > rtui home > herdr-app home >
+  預設值**（`--config <file>` 再疊一個 settings 檔在最上；
+  `--app-home`、`--theme`、`--session`、`--socket`、
+  `--no-config` 也存在）。缺失／格式錯誤的檔案會被報告，
+  該層 fallback——永遠不當機。`--check` 印出完整報告：
+  已套用 keys、已辨識但無格等價物的 herdr-app keys
+  （fonts、sounds、zoom、...）、被忽略的未知 keys、
+  被接受／忽略的 keybindings、以及發現的 mods。
+
+今日已套用：`theme`（預設 `graphite`/`ink`/`moss`/`paper`
+採 herdr-app 調色盤、`{light, dark}` 配對加 `appearance`、
+或 `themes/<name>.json`）、`colors` token 覆寫
+（accent/background/foreground/chrome/selection/border/dim）、
+具名 `layout` 的 root theme/colors、預設 `mod`（名稱或
+路徑；否則任一家目錄發現的第一個 docked mod）、
+`session`/`socket` 給 hc、`sidebar_width`、`prefix`、
+`border_style`/`padding`（下方）、以及 `hotkeys`
+啟用／停用／remap（下方）。`keys.json` 中 command 有
+rtui 等價物的綁定即時派發（`agent.next/prev/select`、
+`tab.next/prev/select`、`pane.go:down/up/left/right`、
+`layout.toggle`、`app.help`、`window.close`）；其餘在
+`--check` 列為 ignored，不默默丟棄。見
+`config.example.json` / `keys.example.json`。
+
+版面預設是 Zellij 風格：頂部 tab bar（圓角 active tab
+`╭ main ╮`）、底部 mode/help 狀態列（`NORMAL`/`PANE`
+pill、按鍵提示、終端機數），以及一個連通的 pane frame
+——相鄰 panes 共用單一邊框線與 tee junctions
+（`├┤┬┴┼`）、圓角（`╭─╮│╰─╯`）、pane 標題嵌入上邊框、
+聚焦 pane 的邊框 accent 色加粗、未聚焦 panes dim。
+用 `settings.json` 的 `"show_tab_bar": false` /
+`"show_status_bar": false`（或 `--no-tab-bar` /
+`--no-status-bar`）隱藏 bars。它可由使用者設定、不是
+寫死的：在 `settings.json` 設定
+`"border_style": "rounded" | "plain" | "heavy" | "double" | "none"`
+或傳 `--border-style <style>`（無效值在 `--check` 報告並
+fallback 到 rounded）。邊框顏色來自 theme `colors`：
+`border`（未聚焦）與 `border_focus`（聚焦；預設
+`accent`）。Margins 預設緊湊：0 外 margin、無雙邊框
+（側邊欄、mod 面板與 flush mod panes 共用邊框線；
+mod 的 `gap > 0` 保留其作者間距）、0 垂直 padding。
+`"padding": 0 | 1 | 2`（或 `--padding <n>`）在 pane
+邊框內加那麼多水平格，若你想要空氣。`border_style`
+遵循 herdr 設定模式（`settings.json` 中 snake_case key、
+顏色作為 tokens）；它與其他 rtui-only keys（`layout`、
+`mod`、`session`、`socket`、`sidebar_width`、`prefix`、
+`hotkeys`、`padding`、`show_tab_bar`、`show_status_bar`）
+是同一檔案／格式中的 extensions——見使用者指南的
+稽核表。
+
+未套用（已辨識、會報告）：fonts/字型大小、sounds、
+zoom、terminal metrics/opacity/scroll speed、clipboard、
+telemetry、updates、worktrees、版面結構本身（rtui 是
+一個側邊欄 + mod 面板介面，不是 herdr-app 的版面樹）、
+programs.json。舊版 herdr 的 `~/.config/herdr/config.toml`
+**不**解析——它的熱鍵改以 mod 形式提供。
+
+### Mod 熱鍵 + 舊版 herdr 熱鍵
+
+Mods 以兩種方式註冊熱鍵（host 派發、設定可停用／remap、
+`keys.json` 衝突時優先）：
+
+```js
+export const hotkeys = { "prefix+q": "quit", "ctrl-r": "refresh" };
+// or, during load:
+import { hotkey } from "herdr";
+hotkey("prefix+n", "select_next");
+```
+
+Key specs 接受 herdr-app chords（`ctrl-shift-p`、`alt-j`）、
+舊版 prefix 序列（`prefix+q`、`prefix+shift+n`）與一般鍵。
+動作：`quit`、`refresh`、`select_next`、`select_prev`、
+`select_index:<n>`、`focus`、`unfocus`、`toggle_sidebar`、
+`help`、`reload_config`。PTY pane 聚焦時，一般打字永遠
+不被偷——只攔截 prefix 鍵與 ctrl/alt/cmd chords。設定：
+settings.json 中 `"prefix": "ctrl+b"`、`"hotkeys": false`，
+或 `"hotkeys": {"remap": {"prefix+q": "refresh"},
+"disable": ["prefix+b"]}`。
+
+`mods/legacy-hotkeys/` 以 mod 形式提供舊版 herdr（TUI）
+預設——prefix `ctrl+b`（對照 herdrdev/herdr master
+`src/config/model.rs` 驗證）：`prefix+q` quit（detach）、
+`prefix+n/p` 下一個／上一個、`prefix+1..9` 選取、
+`prefix+h/j/k/l` unfocus/next/prev/focus、`prefix+tab`
+循環、`prefix+b` 切換側邊欄、`prefix+?` help、
+`prefix+shift+r` reload config。還沒有 rtui 等價物的舊版
+綁定（splits `prefix+v`/`prefix+minus`、close、zoom、
+new tab、pickers、resize、settings）列在 mod 面板中，
+不註冊。
+
+## herdr-core 介面：已驗證 vs 未驗證
+
+2026-12-11 對照公開 master 的
+[herdrdev/herdr-core](https://github.com/herdrdev/herdr-core)
+與 [herdrdev/herdr-app](https://github.com/herdrdev/herdr-app)
+驗證（GitHub API + raw files；兩者皆 Apache-2.0）：
+
+- `schema/hc.openrpc.json` + `schema/README.md`：hc API 是
+  OpenRPC；`hc schema` 或 `rpc.discover` 方法從運行中的
+  core 回傳它。Plain mode 是 JSON-RPC 2.0、每行一則訊息、
+  透過 Unix socket；`hc connect` 透過 stdin/stdout 說它
+  （`ssh box hc connect`）。Schema README 範例：
+  `terminal.list` → `{terminals:[...], hidden_finished, machines:[]}`。
+- 47 個 RPC 方法，包含 `hello`、`terminal.list`、
+  `terminal.read`、`terminal.send`、`terminal.attach`、
+  `machine.list`、`machine.exec`、`network.status`、
+  `network.invite.create/list/cancel`、`events.subscribe`、
+  `rpc.discover`。
+- PTY-pane 方法（schema + `schema/README.md` +
+  `docs/commands.md`，2026-12-11 重新檢查）：
+  `terminal.read {terminal, lines}` →
+  `{text, complete, how}`；`terminal.send {terminal, text,
+  force?, if?, wait?}` 貼上後按 Enter（draft/quiet 等待，
+  除非 `force` 否則拒絕被 block 的）；`terminal.keys
+  {terminal, keys[]}` 在約 3 秒安靜後按 named keys。
+  `terminal.attach {terminal, cols, rows, observe?,
+  history?}` 需要 framed connection（`hello` 帶
+  `framed: true`）：frames 是
+  `[channel u32 LE][kind u8][len u32 LE][payload]`，
+  DATA (0) 帶原始終端機 bytes，CREDIT/CLOSE/RESIZE/
+  FOCUS/FACTS 控制串流，attach 回傳串流 `channel`。
+  `Terminal` 記錄帶 `address`（`t7`）、`name`、
+  `status {state, ...}`、`state`、`cols`/`rows`。
+- **沒有** `agents.list` / `spaces.list` RPC。`agents()`、
+  `spaces()`、`terminals()`、`exec()`、`hc()` 是
+  **herdr-app mod APIs**（`api/herdr.d.ts`，564 行），
+  預設 mods（`defaults/mods/*/main.js`）從 `"herdr"`
+  import 它們、從 `"gpui-kit"` / `"gpui-base"` import UI
+  builders。herdr-shell（`crates/herdr-shell`）是那些
+  mods 的 QuickJS host。
+- 相容介面（2026-12-11 重新檢查）：`api/gpui-kit.d.ts`
+  宣告模組 `gpui-kit`（div/svg/image/list/uniform_list、
+  `View`、`Context`/`AsyncContext` 含 `notify`/`spawn`/
+  `timer`/`sleep`）、`gpui`（gpui-kit 別名）、`gpui-base`
+  （v_flex/h_flex、Button/Link/Checkbox/Switch/TextView/
+  Tabs/Tab/Progress 元件），外加 rtui 不提供的 node-ish
+  模組（`fs/promises`、`net`、…）。Fluent element 方法
+  回傳 element；字串 child 是文字。隨附 mods
+  （`defaults/mods/*/main.js`，如 toast）繼承 `View` 並
+  chain 像素 styles（`.px(18).gap(12).bg(t.popover)
+  .hover(...).on_click(...)`）。
+- `docs/commands.md`（675 行，生成）：`hc ls`、
+  `hc run --on`、`hc attach`、`hc exec`、`hc send`、
+  `hc read`、`hc connect`、`hc schema`、`hc machine ls`、…
+  那裡沒列 `hc invite` CLI，雖然 RPC 有
+  `network.invite.*`。
+- 即時更新（schema + `schema/README.md` Events，
+  2026-12-11 檢查）：`events.subscribe {terminal?,
+  children_of?, labels?, docs?}` 回覆
+  `{seq, terminals, channel}`——plain mode 下 `channel`
+  是 null，connection 之後只帶 notifications（`event` /
+  每 15 秒 `heartbeat` / `missed` + 新 snapshot），
+  notifications 沒有 id。事件類型：created、lost、
+  restarted、keep、finished、removed、status、turn、
+  title、labels、size、foreground、doc。
+- Socket 路徑（`docs/security.md`）：`$HC_SOCKET` 覆寫；
+  否則 `$XDG_RUNTIME_DIR/herdr-core/<session>.sock`，否則
+  `/run/user/<uid>/herdr-core/…`，否則
+  `~/.local/state/herdr-core/<session>/`。Session 來自
+  `$HC_SESSION`，預設 `default`。
+
+即時驗證（upstream `hc` 0.1.23）：`terminal.list` 解碼、
+`terminal.read` 輪詢、`terminal.send` 行送出、以及
+`events.subscribe` 更新。
+
+未驗證／不宣稱：
+
+- Framed `terminal.attach` 串流（原始 bytes + VT
+  emulator）——未實作；pane 輪詢 `terminal.read` 並送出
+  整行。Adapter 防禦性解碼並 fallback 到 raw JSON。
+- Windows 即時 `hc` 傳輸（named pipe / TCP 未驗證）——
+  那裡是 demo 模式。Invite 過期、non-admin peer 權利。
+- Google AI Mode 提案中超出上述的任何東西（crate
+  版面、相容性宣稱）——視為設計輸入，不是事實。
+
+Adapter 永遠不啟動 hc server、永遠不 shell out 到 `hc`；
+它只連到既有 socket，讀取 timeout 800 ms。
+
+## 下一步
+
+1. **Attach 串流** —— framed `terminal.attach` + pane 中
+   的 VT emulator／cell buffer（原始 bytes、RESIZE、真
+   按鍵），取代讀取輪詢。
+2. **Windows 即時 hc** —— 驗證 named-pipe/TCP 傳輸，
+   讓 Windows 建置離開 demo-only 模式。
+
+## 致謝／靈感
+
+- [Zellij](https://zellij.dev/) —— 一個很棒的終端機
+  工作區專案；它的 pane 邊框風格（圓角、標題在上邊框、
+  聚焦 pane 高亮）是 herdr-rtui 上述預設邊框的靈感。
+- [herdr-app / herdr-core](https://herdr.dev/) —— 這個
+  用戶端在無頭機器上互補的 app，也是 rtui 讀取的
+  設定/mod 格式來源。
+- [Ratatui](https://ratatui.rs/) —— 這裡一切繪製所用的
+  字元格 UI 函式庫。
+
+## 這是怎麼做出來的——真正的 vibe coding
+
+這個專案不是在文件裡規劃出來的。它發生在一個晚上
+的對話裡，大多透過手機語音，2026-12-11。
+
+起點是一個簡單限制：**herdr-app 在無頭、無 GPU 的機器上
+太慢。** GPU app 跑軟體渲染，對那種環境是錯誤的形狀。
+畫字元格的終端機用戶端是正確的形狀。
+
+所以我沒有 fork herdr-app，而是拿了一段我一直在進行的
+Google AI Mode 對話——"is it possible build an herdr-tui
+built also support mod but just for ratatui"、"I like 1+3"、
+"could we create ratatui-shell"、"or a whole new project?"
+——把連結丟進聊天：*instead herdr-app, how about this?*
+
+從那裡開始是純粹的 vibe coding，誠實意義上的：
+
+- 我說 "scaffold the herdr-rtui MVP for me"，Muse
+  （Meta 的 personal agent）在猜測之上建置之前，先檢查
+  herdr-core 實際暴露什麼，然後 scaffold 了這個
+  workspace：ratatui-shell、TUI、含熱重載的 QuickJS
+  mods、含清楚標示 demo fallback 的 hc adapter、以及
+  unit tests。
+- 我說 "create a repo for it"——公開。GitHub connector
+  建不了它（403），所以透過我的瀏覽器以 shawn111 建立，
+  檔案也以同樣方式逐目錄上傳，因為 connector push 也被
+  擋。連 `.gitignore` 都得在 web editor 重建。那一切
+  都不乾淨；反正它能用。
+- 我說 "also build GitHub action to unit test"——所以 CI
+  每次 push 跑 `cargo build` + `cargo test`。第一次
+  執行：綠燈。
+- 我說 "use GitHub action to do for it and take snapshot
+  maybe with asciinema"——所以加了 `--snapshot`，第二個
+  workflow 用 asciinema 錄製真實 TUI 並上傳
+  `snapshot.txt`、`check.txt` 與 `herdr-rtui.cast` 作為
+  artifact。第一次 snapshot 執行：38 秒綠燈。
+- 然後：「update the readme about how we built the
+  project. For me it is a true vibe coding.」所以這一節
+  存在。
+
+沒有 roadmap 會議、沒有 spec、沒有假裝 AI 生成的部分
+是逐行手工打造。一個有方向的人，跟 AIs 說話、掌舵、
+修正錯字與錯誤轉向（"Heather Cole" 是 herdr-core 的
+herd invite，不是人），堅持測試與 snapshot，讓它必須
+在 CI 中證明自己。
+
+它還不是的：用真實 `hc` 測試過。那是下一步，可能會
+打破 adapter 的假設。Vibe 把它做出來；驗證會讓它成真。
+
+— Shawn (shawn111), 2026-12-11
+
+更新：之後它用真實 upstream `hc` 0.1.23 測試（issue
+#3）、以 v0.1.0 發布，並成長到 v0.2.0——見 changelog。
+Vibe 把它做出來；驗證讓它成真。
+
+## 授權
+
+Apache-2.0。見 [LICENSE](LICENSE)。

@@ -1,5 +1,7 @@
 # herdr-rtui
 
+<p align="center"><strong>English</strong> | <a href="README.zh-TW.md">繁體中文</a></p>
+
 <p align="center"><img src="assets/logo.png" alt="herdr-rtui logo" width="220"></p>
 
 A Ratatui terminal client for **herdr-core (`hc`)**, built for machines
