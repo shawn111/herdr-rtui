@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>herdr-rtui — herdr-core 的 Ratatui 終端機用戶端</title>
+<meta name="description" content="快速的字元格終端機用戶端，給 herdr-core 使用，支援 JavaScript mods。無 GPU，可透過 SSH 使用。">
+<link rel="icon" href="assets/logo-icon.png">
+<style>
+  :root { --bg:#0e131f; --fg:#e8ecf4; --muted:#9aa7bd; --green:#39ff14; --cyan:#00d4ff; --card:#161e30; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"PingFang TC","Microsoft JhengHei",monospace; line-height:1.6; }
+  main { max-width:860px; margin:0 auto; padding:2.5rem 1.25rem 4rem; }
+  .lang { text-align:center; color:var(--muted); margin:0 0 1rem; }
+  .logo { display:block; width:220px; margin:0 auto; border-radius:24px; }
+  h1 { text-align:center; font-size:2.4rem; margin:.6rem 0 0; }
+  .tag { text-align:center; color:var(--muted); margin:.4rem 0 1.6rem; }
+  .prompt { color:var(--green); }
+  .buttons { text-align:center; margin:1.4rem 0 2rem; }
+  .buttons a { display:inline-block; margin:.25rem; padding:.55rem 1.1rem; border:1px solid var(--green); border-radius:8px; color:var(--green); text-decoration:none; }
+  .buttons a.alt { border-color:var(--cyan); color:var(--cyan); }
+  .preview { width:100%; border-radius:12px; border:1px solid #26324d; }
+  h2 { margin-top:2.4rem; color:var(--cyan); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:1rem; }
+  .card { background:var(--card); border-radius:12px; padding:1rem 1.1rem; }
+  .card h3 { margin:.2rem 0 .4rem; color:var(--green); font-size:1rem; }
+  .card p { margin:0; color:var(--muted); font-size:.92rem; }
+  pre { background:#0a0f18; border:1px solid #26324d; border-radius:12px; padding:1rem; overflow-x:auto; }
+  code { color:var(--green); }
+  footer { text-align:center; color:var(--muted); margin-top:3rem; font-size:.9rem; }
+  a { color:var(--cyan); }
+</style>
+</head>
+<body>
+<main>
+  <p class="lang"><a href="index.html">English</a> | <strong>繁體中文</strong></p>
+  <img class="logo" src="assets/logo.png" alt="herdr-rtui logo">
+  <h1>herdr-rtui</h1>
+  <p class="tag"><span class="prompt">&gt;_</span> herdr-core 的 Ratatui 終端機用戶端 — 字元格、無 GPU、可透過 SSH 使用</p>
+
+  <div class="buttons">
+    <a href="https://github.com/shawn111/herdr-rtui">GitHub</a>
+    <a class="alt" href="gallery.html">Mod 畫廊</a>
+    <a class="alt" href="https://github.com/shawn111/herdr-rtui/blob/main/docs/user-guide.md">使用者指南</a>
+    <a class="alt" href="https://asciinema.org/a/CNOACekh3KRor9i0">看它運行</a>
+    <a class="alt" href="https://github.com/shawn111/herdr-rtui/issues">Issues</a>
+  </div>
+
+  <a href="https://asciinema.org/a/CNOACekh3KRor9i0"><img class="preview" src="assets/preview.gif" alt="herdr-rtui 預覽"></a>
+
+  <h2>為什麼</h2>
+  <p>GPU 終端機 app 在無頭／無 GPU 的機器上會退回軟體渲染，
+  感覺很慢。herdr-rtui 只畫字元格 — 不用 GPUI、不用 wgpu、
+  不用 X11/Wayland。即時狀態留在無頭的 herdr-core；
+  這是一個薄而快的檢視介面，並支援 JavaScript mods。</p>
+
+  <h2>功能</h2>
+  <div class="grid">
+    <div class="card"><h3>JS mods</h3><p>支援 ES imports 的 QuickJS mods：<code>import { terminals } from "herdr"</code>、<code>"ratatui-shell"</code> 的 builders、熱重載。</p></div>
+    <div class="card"><h3>PTY pane</h3><p>選取終端機、聚焦其 pane、讀取即時輸出、送回整行。</p></div>
+    <div class="card"><h3>Async mods</h3><p>Render-function mods、計時器、<code>sleep()</code>、top-level await — 有邊界，失控 mod 不能 hang 住 UI。</p></div>
+    <div class="card"><h3>即時事件</h3><p>真實的 <code>events.subscribe</code> 訂閱，含 heartbeat 與重連。</p></div>
+    <div class="card"><h3>點擊派發</h3><p>按鈕可點擊；鍵盤與滑鼠都能用。</p></div>
+    <div class="card"><h3>Snapshot CI</h3><p>GitHub Actions 每次 push 渲染文字 snapshot 並錄製 asciinema cast。</p></div>
+  </div>
+
+  <h2>執行它</h2>
+  <pre><code>git clone https://github.com/shawn111/herdr-rtui
+cd herdr-rtui
+cargo run -p herdr-rtui -- --demo   # no hc needed
+cargo run -p herdr-rtui             # against a running hc
+herdr-rtui --help                   # grouped flags + examples
+herdr-rtui --skill                  # agent-readable skill text</code></pre>
+  <p>完整手冊：<a href="https://github.com/shawn111/herdr-rtui/blob/main/docs/user-guide.md">使用者指南</a>
+  （安裝、設定、按鍵、mods、疑難排解，目前為英文）。
+  預先編譯下載：<a href="https://github.com/shawn111/herdr-rtui/releases">releases</a>；
+  npm 安裝即將推出——尚未發布。</p>
+
+  <h2>寫一個 mod</h2>
+  <pre><code>import { terminals, source } from "herdr";
+import { v_flex, paragraph, table, button } from "ratatui-shell";
+
+export default v_flex(
+  paragraph("source: " + source()),
+  table(["terminal", "detail"],
+        terminals().map(t =&gt; [t.label, t.detail])),
+  button("Refresh (r)", "refresh"),
+);</code></pre>
+
+  <h2>這是怎麼做出來的</h2>
+  <p>真正的 vibe coding：一個晚上，人透過手機語音掌舵、
+  AIs 建置、測試與 CI 證明它能跑。完整故事在
+  <a href="https://github.com/shawn111/herdr-rtui/blob/main/README.zh-TW.md">README（繁體中文）</a>。</p>
+
+  <footer>herdr-rtui · Apache-2.0 · 以 Ratatui + QuickJS 建置 · 邊框靈感來自 <a href="https://zellij.dev/">Zellij</a></footer>
+</main>
+</body>
+</html>
