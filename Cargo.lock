@@ -257,6 +257,7 @@ name = "herdr-rtui"
 version = "0.2.7"
 dependencies = [
  "crossterm",
+ "libc",
  "ratatui",
  "ratatui-shell",
  "serde",

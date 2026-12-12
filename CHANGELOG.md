@@ -12,6 +12,18 @@
   config is ignored. Regression test with a hostile fixture
   repo (fsmonitor/textconv/filter/hook marker) included.
 
+- hc socket trust (#81): candidate sockets must be real
+  sockets owned by your uid with no access for others, in a
+  private (non-group/other-writable) directory, and the
+  peer uid is verified (SO_PEERCRED / getpeereid) — a
+  pre-planted fake hc on a shared tmpdir is refused.
+  Session names are allowlisted
+  (`[A-Za-z0-9][A-Za-z0-9._-]*`), so `--session` /
+  `$HC_SESSION` cannot traverse paths. All RPC replies are
+  size-capped (4 MiB line), deadline-bound, write-timed-out,
+  and id-checked; terminal/machine/output arrays are capped
+  and multibyte truncation can no longer panic.
+
 ## 0.2.7 — 2026-12-12
 
 ### Added
