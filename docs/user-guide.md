@@ -301,7 +301,8 @@ focused pane, and live `events.subscribe` updates.
 ## Using the TUI
 
 Layout, Zellij-style: a tab bar (top), one connected pane frame —
-terminal sidebar (left) and mod panel (right) sharing a border
+left sidebar (spaces with terminals nested under each, then machines — like
+herdr-app) and mod panel (right) sharing a border
 line, bordered mod panes sharing lines with each other and with
 the frame (`├┤┬┴┼` junctions, rounded outer corners, title in the
 top border, focused pane accent+bold, unfocused dim) — and a
@@ -320,23 +321,28 @@ row inside the terminal/output pane, and the terminal
 count, then last action/error, event state (`events: live` /
 `reconnecting` / `demo`), mod reload count, data source
 (`hc connected …` or `demo data`), and timer count. Hide either
-bar with `show_tab_bar` / `show_status_bar` (below).
+bar with `show_tab_bar` / `show_status_bar`, and the left
+spaces/machines sidebar with `show_sidebar` (below) or
+`Ctrl+B b` at runtime.
 
 | Key / action | What it does |
 | --- | --- |
 | `Tab` / `Shift-Tab` | Switch pane: sidebar → mod → terminal (PTY) pane, and back |
 | `j` / `Down`, `k` / `Up` | Select terminal in the sidebar |
+| `s` / click a space | Switch space (#110): its first terminal is selected; terminals stay nested under their space. Spaces group terminals by record space, else cwd folder, else `main` (hc has no spaces RPC); `space.next`/`space.prev`/`space.select:<n>` in keys.json do the same |
+| `m` / click a machine | Select a machine below the terminals; `f` filters terminals to it, `Enter` new terminal on it, `y` copy address. `(none reported by hc)` when hc lists none |
 | `Enter` | Focus the selected terminal's PTY pane |
 | typing + `Enter` (PANE) | Submit a line to the terminal (demo: echoes, labelled not sent) |
 | `Backspace`/`Delete`, `←`/`→`, `Home`/`End`, `Ctrl+A/E/U/K/W` (PANE) | Edit the input line inside the pane |
-| `Esc` (MOD/PANE) | Back to the sidebar |
+| `Ctrl+B b` (`prefix+b`) | Hide/show the left spaces/machines sidebar; the terminal pane takes the full width. Works with the default mod (built-in), keys.json/mod bindings still win, `hotkeys` remap/disable applies. Focus never stays on the hidden sidebar (Tab/Esc skip it) |
+| `Esc` (MOD/PANE) | Back to the sidebar (mod pane when the sidebar is hidden) |
 | `r` | Refresh snapshot + mod data |
 | `q` / `Esc` (sidebar) | Quit |
 | Mouse click | Focus the clicked pane; sidebar click also selects that terminal; mod buttons (`refresh`, `quit`, `.on_click`) still click |
 | Mouse left-drag | Select text over the frame; copies on release (OSC 52) |
 | Mouse drag separator | Drag the sidebar/main border to resize the sidebar (16 cells minimum, at most half the frame width, leaving the main pane at least 20 cells when the frame allows); drag the horizontal border of a split main area to resize the split (15–80%, drag to the top for the one-line strip). One cell of grab tolerance; release saves to settings.json |
 | `[` / `]` | Narrow / widen the sidebar by 2 cells (saved) |
-| `{` / `}` | Shrink / grow the mod pane: it starts as a one-line strip over the terminal pane; `}` expands it (15%, then +5% steps, past 80% it fills the main area), `{` shrinks back to one line (saved as `main_split`; dragging the separator works too) |
+| `{` / `}` | Shrink / grow the mod pane: it starts as a one-line strip over the terminal pane (an explicit `--mod` starts expanded at 65% so the mod you asked for is visible, unless settings saved a `main_split`); `}` expands it (15%, then +5% steps, past 80% it fills the main area), `{` shrinks back to one line (saved as `main_split`; dragging the separator works too) |
 | `Ctrl+B` then `c` | New tab (#97): live spawns a shell terminal (`hc run --bg`), selects + focuses it in the new tab; demo adds a labelled demo pane |
 | `Ctrl+B` then `v` / `-` | Split vertical (beside) / horizontal (below): new terminal focused, previous stays visible; click either pane to select (two panes max) |
 | `Ctrl+C` / `y` (selection) | Copy the current selection again |
@@ -406,11 +412,12 @@ for both, and herdr-app ignores keys it does not know.
 | `session` (rtui extension) | hc session name |
 | `socket` (rtui extension) | hc socket path |
 | `sidebar_width` (rtui extension) | Sidebar width in cells (clamped 16–60 in settings, default 22; on screen also at most half the frame width); dragging the separator or `[` / `]` rewrites this key in the rtui-home settings.json (or the `--config` file), preserving other keys; under `--no-config` resize is session-only and the status bar says so |
-| `main_split` (rtui extension) | Main-area split: `0` (default) = one-line mod strip over the terminal pane (largest area, below); `15`–`80` = percent of main height for the mod pane; `100` = mod pane fills the main area. Drag the horizontal separator, or `}` to expand / `{` to shrink (from `100`, `{` returns to the one-line strip); persisted like `sidebar_width`. A saved old-default `35`/`65` migrates to `0` once (`layout_version`); other saved values win |
+| `main_split` (rtui extension) | Main-area split: `0` (default) = one-line mod strip over the terminal pane (largest area, below; explicit `--mod` overrides to 65% only when no `main_split` was saved); `15`–`80` = percent of main height for the mod pane; `100` = mod pane fills the main area. Drag the horizontal separator, or `}` to expand / `{` to shrink (from `100`, `{` returns to the one-line strip); persisted like `sidebar_width`. A saved old-default `35`/`65` migrates to `0` once (`layout_version`); other saved values win |
 | `border_style` (rtui extension) | Pane border lines, Zellij-style: `rounded` (default, `╭─╮│╰─╯`), `plain`, `heavy`, `double`, or `none`; CLI `--border-style` wins; invalid values are reported in `--check` and fall back to `rounded`. Title sits in the top border; focused pane is accent+bold, unfocused dim. Colors: `colors.border` / `colors.border_focus` (rtui extension token; focus defaults to `accent`) |
 | `padding` (rtui extension) | Horizontal cells inside pane borders, `0` (default, tight Zellij-style: 0 outer margin, connected shared borders) / `1` / `2`; 0 vertical padding always; CLI `--padding` wins; invalid values reported in `--check`, fall back to `0`. `padding > 0` is deliberate air: mod panes no longer share the frame's side borders |
 | `show_tab_bar` (rtui extension) | Zellij-style top tab bar, `true` (default) / `false`; CLI `--no-tab-bar` wins; non-boolean values reported in `--check`, fall back to `true` |
 | `show_status_bar` (rtui extension) | Bottom mode/help status bar, `true` (default) / `false`; CLI `--no-status-bar` wins; non-boolean values reported in `--check`, fall back to `true` |
+| `show_sidebar` (rtui extension) | Left spaces/machines sidebar, `true` (default) / `false`; CLI `--no-sidebar` / `--show-sidebar` wins; `Ctrl+B b` toggles at runtime (session only, not persisted); non-boolean values reported in `--check`, fall back to `true` |
 | `auto_launch_hc` (rtui extension) | Auto-launch hc at TUI startup when no socket answers, `true` (default) / `false`; CLI `--auto-launch` / `--no-auto-launch` wins; non-boolean values reported in `--check`, fall back to `true`. Never applies to `--demo` / `--check` / `--snapshot` |
 | `hc_path` (rtui extension) | hc binary for auto-launch: a path, or a bare name searched on `PATH`; CLI `--hc-path` wins, else `$HC_BIN`, else `hc` on `PATH` |
 | `prefix` (rtui extension) | Legacy hotkey prefix chord (default `ctrl+b`) |
@@ -446,6 +453,7 @@ Example (trimmed; the repo's `config.example.json` carries more keys):
   "padding": 0,
   "show_tab_bar": true,
   "show_status_bar": true,
+  "show_sidebar": true,
   "hotkeys": { "enabled": true, "disable": [], "remap": {} }
 }
 ```
@@ -478,8 +486,9 @@ then `terminal`, later wins per chord), chord → command. Chords look like `ctr
 `alt-j`, `cmd-,`. Layers merge per section+chord.
 
 Commands with an rtui equivalent dispatch live. Terminal/agent
-selection: `agent.next` / `space.next`, `agent.prev` / `space.prev`,
-`agent.select:<n>` / `space.select:<n>`, `pane.go:down|right|up|left`,
+selection: `agent.next`, `agent.prev`, `agent.select:<n>`;
+spaces: `space.next`, `space.prev`, `space.select:<n>` (switch
+the active space in the left sidebar, #110), `pane.go:down|right|up|left`,
 `pane.focus` / `agent.focus`. Tabs (a different target — not
 terminal selection): `tab.next`, `tab.prev`, `tab.select:<n>`,
 `tab.new`, `tab.close` / `pane.close`. Splits: `pane.split` /
