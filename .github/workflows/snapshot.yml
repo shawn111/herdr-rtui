@@ -14,16 +14,31 @@ on:
 # printed to the job summary.
 
 jobs:
+  # Dev CI is Linux musl only (#94); snapshot/cast evidence
+  # comes from the same musl binary devs run.
   snapshot:
+    name: snapshot (linux musl)
     runs-on: ubuntu-latest
+    env:
+      TARGET: x86_64-unknown-linux-musl
+      CC_x86_64_unknown_linux_musl: musl-gcc
     steps:
       - uses: actions/checkout@v4
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install musl tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-unknown-linux-musl
 
       - name: Install asciinema
         run: |
@@ -32,12 +47,12 @@ jobs:
           asciinema --version
 
       - name: Build
-        run: cargo build --workspace
+        run: cargo build --workspace --target "$TARGET"
 
       - name: Text snapshot (no TTY)
         run: |
-          ./target/debug/herdr-rtui --check --demo | tee check.txt
-          ./target/debug/herdr-rtui --snapshot --demo | tee snapshot.txt
+          ./target/x86_64-unknown-linux-musl/debug/herdr-rtui --check --demo | tee check.txt
+          ./target/x86_64-unknown-linux-musl/debug/herdr-rtui --snapshot --demo | tee snapshot.txt
           {
             echo '## herdr-rtui snapshot'
             echo '```'
@@ -53,10 +68,10 @@ jobs:
           for mod in mods/*/mod.js mods/example-convert/input.js; do
             name="$(basename "$(dirname "$mod")")"
             echo "== $name ($mod)"
-            if ! ./target/debug/herdr-rtui --check --demo --no-config --mod "$mod" > "snapshots/${name}.check.txt" 2>&1; then
+            if ! ./target/x86_64-unknown-linux-musl/debug/herdr-rtui --check --demo --no-config --mod "$mod" > "snapshots/${name}.check.txt" 2>&1; then
               echo "::error::mod $name failed --check"; cat "snapshots/${name}.check.txt"; fail=1; continue
             fi
-            if ! ./target/debug/herdr-rtui --snapshot --demo --no-config --mod "$mod" > "snapshots/${name}.txt" 2>&1; then
+            if ! ./target/x86_64-unknown-linux-musl/debug/herdr-rtui --snapshot --demo --no-config --mod "$mod" > "snapshots/${name}.txt" 2>&1; then
               echo "::error::mod $name failed --snapshot"; cat "snapshots/${name}.txt"; fail=1; continue
             fi
             echo "ok: $name"
@@ -79,7 +94,7 @@ jobs:
           # back to its own PTY capture if asciinema is absent,
           # and validates the cast (header + events) either way.
           python3 scripts/record-cast.py \
-            --binary ./target/debug/herdr-rtui \
+            --binary ./target/x86_64-unknown-linux-musl/debug/herdr-rtui \
             --output herdr-rtui.cast
           ls -l herdr-rtui.cast
           {
