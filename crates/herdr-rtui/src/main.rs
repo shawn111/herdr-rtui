@@ -366,6 +366,8 @@ struct App {
     focus_pane: FocusPane,
     /// Line being typed while the PTY pane is focused.
     input: String,
+    /// Cursor position in `input`, in chars (0..=char count).
+    input_cursor: usize,
 }
 
 impl App {
@@ -426,15 +428,92 @@ impl App {
             (Mod, false) => Sidebar,
         };
     }
+    fn cursor_byte(&self) -> usize {
+        self.input
+            .char_indices()
+            .nth(self.input_cursor)
+            .map(|(i, _)| i)
+            .unwrap_or(self.input.len())
+    }
+    fn clamp_cursor(&mut self) {
+        self.input_cursor = self.input_cursor.min(self.input.chars().count());
+    }
     fn type_char(&mut self, c: char) {
         if self.focused() {
-            self.input.push(c);
+            self.clamp_cursor();
+            let at = self.cursor_byte();
+            self.input.insert(at, c);
+            self.input_cursor += 1;
         }
     }
     fn backspace(&mut self) {
-        if self.focused() {
-            self.input.pop();
+        if self.focused() && self.input_cursor > 0 {
+            self.clamp_cursor();
+            self.input_cursor -= 1;
+            let at = self.cursor_byte();
+            self.input.remove(at);
         }
+    }
+    fn delete(&mut self) {
+        if self.focused() {
+            self.clamp_cursor();
+            let at = self.cursor_byte();
+            if at < self.input.len() {
+                self.input.remove(at);
+            }
+        }
+    }
+    fn move_cursor(&mut self, delta: i32) {
+        if self.focused() {
+            self.clamp_cursor();
+            self.input_cursor =
+                (self.input_cursor as i32 + delta).clamp(0, self.input.chars().count() as i32)
+                    as usize;
+        }
+    }
+    fn cursor_home(&mut self) {
+        if self.focused() {
+            self.input_cursor = 0;
+        }
+    }
+    fn cursor_end(&mut self) {
+        if self.focused() {
+            self.input_cursor = self.input.chars().count();
+        }
+    }
+    /// Ctrl+U: clear the line. Ctrl+K: kill to end.
+    /// Ctrl+W: delete the word before the cursor.
+    fn kill_line(&mut self) {
+        if self.focused() {
+            self.input.clear();
+            self.input_cursor = 0;
+        }
+    }
+    fn kill_to_end(&mut self) {
+        if self.focused() {
+            self.clamp_cursor();
+            let at = self.cursor_byte();
+            self.input.truncate(at);
+        }
+    }
+    fn delete_word_before(&mut self) {
+        if !self.focused() || self.input_cursor == 0 {
+            return;
+        }
+        self.clamp_cursor();
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut start = self.input_cursor;
+        while start > 0 && chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        while start > 0 && !chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        self.input = chars[..start]
+            .iter()
+            .chain(chars[self.input_cursor..].iter())
+            .collect();
+        self.input_cursor = start;
     }
     /// Enter while focused: take the buffered line (possibly
     /// empty). The caller sends it live, or echoes it in demo.
@@ -442,6 +521,7 @@ impl App {
         if !self.focused() {
             return None;
         }
+        self.input_cursor = 0;
         Some(std::mem::take(&mut self.input))
     }
 }
@@ -455,18 +535,38 @@ impl App {
 struct Selection {
     anchor: (u16, u16),
     head: (u16, u16),
+    /// Interior of the pane the drag started in (#60):
+    /// highlight/copy never cross its border. None = whole
+    /// frame (unit tests / legacy paths).
+    bounds: Option<ratatui::layout::Rect>,
 }
 
 impl Selection {
     fn is_drag(&self) -> bool {
-        self.anchor != self.head
+        // A real mouse often drifts a cell between press and
+        // release; that is still a click, not a text drag.
+        // Only movement beyond one cell selects text (#59).
+        self.anchor.0.abs_diff(self.head.0) > 1
+            || self.anchor.1.abs_diff(self.head.1) > 1
     }
-    /// (start, end) in reading order, so dragging up/left works.
+    fn clamp_point(&self, pt: (u16, u16)) -> (u16, u16) {
+        match self.bounds {
+            Some(b) if b.width > 0 && b.height > 0 => (
+                pt.0.clamp(b.x, b.x + b.width - 1),
+                pt.1.clamp(b.y, b.y + b.height - 1),
+            ),
+            _ => pt,
+        }
+    }
+    /// (start, end) in reading order, so dragging up/left
+    /// works; both ends clamped to the starting pane (#60).
     fn ordered(&self) -> ((u16, u16), (u16, u16)) {
-        if (self.anchor.1, self.anchor.0) <= (self.head.1, self.head.0) {
-            (self.anchor, self.head)
+        let anchor = self.clamp_point(self.anchor);
+        let head = self.clamp_point(self.head);
+        if (anchor.1, anchor.0) <= (head.1, head.0) {
+            (anchor, head)
         } else {
-            (self.head, self.anchor)
+            (head, anchor)
         }
     }
     /// Inclusive x-range selected on row `y` of a `width`-wide
@@ -480,12 +580,17 @@ impl Selection {
         if y < sy || y > ey {
             return None;
         }
-        let last = width - 1;
+        // Middle rows span the starting pane's interior,
+        // not the whole frame (#60).
+        let (lo, hi) = match self.bounds {
+            Some(b) if b.width > 0 => (b.x, (b.x + b.width - 1).min(width - 1)),
+            _ => (0, width - 1),
+        };
         Some(match (y == sy, y == ey) {
-            (true, true) => (sx.min(last), ex.min(last)),
-            (true, false) => (sx.min(last), last),
-            (false, true) => (0, ex.min(last)),
-            (false, false) => (0, last),
+            (true, true) => (sx.clamp(lo, hi), ex.clamp(lo, hi)),
+            (true, false) => (sx.clamp(lo, hi), hi),
+            (false, true) => (lo, ex.clamp(lo, hi)),
+            (false, false) => (lo, hi),
         })
     }
 }
@@ -946,15 +1051,39 @@ struct LayoutState {
 
 impl LayoutState {
     fn from_cfg(cfg: &config::Config) -> Self {
-        LayoutState { sidebar_width: cfg.sidebar_width, main_split: cfg.main_split }
+        // Normalize stored values into the live ranges so a
+        // size saved on a wider/taller terminal cannot leave
+        // resize stuck in one direction on this frame.
+        LayoutState {
+            sidebar_width: cfg.sidebar_width.clamp(16, 60),
+            main_split: if cfg.main_split >= 100 { 100 } else { clamp_main_split(cfg.main_split) },
+        }
+    }
+    /// Bring the stored size in line with what is actually
+    /// drawn on this frame (geometry clamps for display).
+    fn normalize(&mut self, frame_width: u16) {
+        self.sidebar_width = clamp_sidebar_width(self.sidebar_width, frame_width);
     }
 }
 
 /// Sidebar drag clamp: at least 16 cells, at most 60% of the
 /// frame width (tiny frames keep the 16-cell floor).
 fn clamp_sidebar_width(width: u16, frame_width: u16) -> u16 {
-    let max = ((frame_width as u32 * 60) / 100) as u16;
+    // At most half the frame, and leave the main pane at
+    // least 24 cells when the frame can afford it, so the
+    // sidebar never swallows a narrow terminal.
+    let half = frame_width / 2;
+    let leave_main = frame_width.saturating_sub(20);
+    let max = half.min(leave_main).max(16).min(frame_width.max(16));
     width.clamp(16, max.max(16))
+}
+
+/// Keyboard sidebar step from the *effective* (drawn) width,
+/// so `[` and `]` both move visibly even when the stored
+/// width was clamped by a narrower frame.
+fn step_sidebar_width(current: u16, delta: i32, frame_width: u16) -> u16 {
+    let effective = clamp_sidebar_width(current, frame_width) as i32;
+    clamp_sidebar_width((effective + delta).max(0) as u16, frame_width)
 }
 
 /// Split drag clamp: the mod pane keeps 20..=80% of the main
@@ -964,12 +1093,12 @@ fn clamp_main_split(pct: u16) -> u16 {
 }
 
 /// `{` / `}` step: 5% at a time; `{` from closed opens at
-/// 80%, `}` past 80% closes the split (back to 100).
+/// a sensible 65% (not a sliver), `}` past 80% closes.
 fn step_main_split(current: u16, grow: bool) -> u16 {
     if grow {
         if current >= 80 { 100 } else { clamp_main_split(current + 5) }
     } else if current >= 100 {
-        80
+        65
     } else {
         clamp_main_split(current.saturating_sub(5))
     }
@@ -979,6 +1108,25 @@ fn step_main_split(current: u16, grow: bool) -> u16 {
 enum ResizeKind {
     Sidebar,
     Split,
+}
+
+/// An in-progress separator drag. `offset` is how far from
+/// the separator line the pointer grabbed it (the hit area
+/// has +-1 tolerance); preserving it stops the pane jumping
+/// a cell on grab and makes small drags move both ways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResizeDrag {
+    kind: ResizeKind,
+    offset: i32,
+}
+
+fn start_resize_drag(geo: &Geometry, kind: ResizeKind, x: u16, y: u16) -> ResizeDrag {
+    let sep = match kind {
+        ResizeKind::Sidebar => geo.sidebar.x + geo.sidebar.width.saturating_sub(1),
+        ResizeKind::Split => geo.output.map(|o| o.y).unwrap_or(geo.main.y),
+    };
+    let pointer = match kind { ResizeKind::Sidebar => x, ResizeKind::Split => y };
+    ResizeDrag { kind, offset: pointer as i32 - sep as i32 }
 }
 
 /// Pane rectangles for one frame, shared by draw() and the
@@ -1093,6 +1241,12 @@ fn pane_at(
             return Some((FocusPane::Pane, None));
         }
     }
+    if inside(geo.main) {
+        // Shared sidebar/mod border column counts as the mod
+        // side, so clicking the main pane's left edge focuses
+        // it instead of the sidebar (output handled above).
+        return Some((FocusPane::Mod, None));
+    }
     if cfg.sidebar_visible && geo.sidebar.width > 0 && inside(geo.sidebar) {
         // First terminal row sits below the top border.
         let row = y.saturating_sub(geo.sidebar.y + 1) as usize;
@@ -1105,24 +1259,65 @@ fn pane_at(
     None
 }
 
+/// Interior rect of the pane containing (x, y), for clamping
+/// a mouse selection to its starting pane (#60). Borders are
+/// excluded; tab/status bars clamp to their own row.
+fn selection_bounds(
+    geo: &Geometry,
+    cfg: &config::Config,
+    x: u16,
+    y: u16,
+) -> ratatui::layout::Rect {
+    let inside = |r: ratatui::layout::Rect| {
+        x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+    };
+    let pane = if geo.output.is_some_and(inside) {
+        geo.output.unwrap()
+    } else if inside(geo.main) {
+        geo.main
+    } else if cfg.sidebar_visible && inside(geo.sidebar) {
+        geo.sidebar
+    } else if inside(geo.tab_bar) {
+        return geo.tab_bar;
+    } else if inside(geo.status_bar) {
+        return geo.status_bar;
+    } else {
+        return geo.pane_area;
+    };
+    if cfg.border_style.border_type().is_some() && pane.width > 2 && pane.height > 2 {
+        ratatui::layout::Rect {
+            x: pane.x + 1,
+            y: pane.y + 1,
+            width: pane.width - 2,
+            height: pane.height - 2,
+        }
+    } else {
+        pane
+    }
+}
+
 /// Apply a resize drag position to the layout (live).
 fn apply_resize_drag(
     layout: &mut LayoutState,
-    kind: ResizeKind,
+    drag: ResizeDrag,
     geo: &Geometry,
     frame: ratatui::layout::Rect,
     x: u16,
     y: u16,
 ) {
-    match kind {
+    // Undo the grab offset: the separator follows the
+    // pointer's movement, not its absolute cell.
+    let ex = (x as i32 - drag.offset).max(0) as u16;
+    let ey = (y as i32 - drag.offset).max(0) as u16;
+    match drag.kind {
         ResizeKind::Sidebar => {
             layout.sidebar_width =
-                clamp_sidebar_width(x.saturating_sub(geo.pane_area.x) + 1, frame.width);
+                clamp_sidebar_width(ex.saturating_sub(geo.pane_area.x) + 1, frame.width);
         }
         ResizeKind::Split => {
             let total = geo.main.height + geo.output.map(|o| o.height).unwrap_or(0);
             let total = total.saturating_sub(1).max(1); // shared border row
-            let top = y.saturating_sub(geo.main.y) + 1;
+            let top = ey.saturating_sub(geo.main.y) + 1;
             layout.main_split =
                 clamp_main_split(((top as u32 * 100) / total as u32) as u16);
         }
@@ -1181,6 +1376,62 @@ fn draw_tab_bar(f: &mut Frame, area: ratatui::layout::Rect, snap: &hc::Snapshot,
         Paragraph::new(Line::from(spans)).style(Style::default().bg(chrome)),
         area,
     );
+}
+
+/// The terminal input line, drawn as the last row *inside*
+/// the terminal/output pane (#58) — prompt, text, and a
+/// reversed-video cursor — never in the bottom status bar.
+/// Long lines scroll horizontally to keep the cursor visible.
+/// Returns the cursor cell (for the real terminal cursor)
+/// when the pane is focused.
+fn draw_input_row(
+    f: &mut Frame,
+    area: ratatui::layout::Rect,
+    app: &App,
+    cfg: &config::Config,
+) -> Option<(u16, u16)> {
+    if area.width < 3 || area.height == 0 {
+        return None;
+    }
+    let focused = app.focused();
+    let accent = color(&cfg.palette.accent);
+    let fg = color(&cfg.palette.foreground);
+    let bg = color(&cfg.palette.background);
+    let prompt_style = if focused {
+        Style::default().fg(accent).bg(bg).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(color(&cfg.palette.dim)).bg(bg)
+    };
+    let text_style = Style::default().fg(fg).bg(bg);
+    let chars: Vec<char> = app.input.chars().collect();
+    let cursor = app.input_cursor.min(chars.len());
+    // Cells available for text+cursor after "> ".
+    let avail = (area.width as usize).saturating_sub(2).max(1);
+    let start = if cursor >= avail { cursor + 1 - avail } else { 0 };
+    let mut spans = vec![Span::styled("> ", prompt_style)];
+    let before: String = chars[start..cursor].iter().collect();
+    if !before.is_empty() {
+        spans.push(Span::styled(before, text_style));
+    }
+    let cursor_char = chars.get(cursor).copied().unwrap_or(' ');
+    spans.push(Span::styled(
+        cursor_char.to_string(),
+        if focused {
+            text_style.add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default().fg(color(&cfg.palette.dim)).bg(bg)
+        },
+    ));
+    let after_end = (start + avail).min(chars.len());
+    if cursor + 1 < after_end {
+        let after: String = chars[cursor + 1..after_end].iter().collect();
+        spans.push(Span::styled(after, text_style));
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
+        area,
+    );
+    focused.then_some((area.x + 2 + (cursor - start) as u16, area.y))
 }
 
 fn draw(
@@ -1276,6 +1527,7 @@ fn draw(
         )
         .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.background)));
     let inner = main_block.inner(mod_area);
+    let main_inner = inner;
     f.render_widget(main_block, mod_area);
     if bordered && cfg.padding == 0 {
         ratatui_shell::render_styled_in_frame(f, inner, mod_area, &watcher.node, hitboxes, &pane);
@@ -1300,14 +1552,47 @@ fn draw(
             .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.background)));
         let inner = block.inner(output_area);
         f.render_widget(block, output_area);
+        // Last interior row is the input line (#58); output
+        // scrolls in the rows above it.
+        let (output_rows, input_row) = if inner.height >= 2 {
+            (
+                ratatui::layout::Rect { height: inner.height - 1, ..inner },
+                Some(ratatui::layout::Rect {
+                    y: inner.y + inner.height - 1,
+                    height: 1,
+                    ..inner
+                }),
+            )
+        } else {
+            (inner, None)
+        };
         let lines: Vec<Line> = term
             .map(|t| {
-                let keep = inner.height as usize;
+                let keep = output_rows.height as usize;
                 let start = t.output.len().saturating_sub(keep);
                 t.output[start..].iter().map(|l| Line::from(l.clone())).collect()
             })
             .unwrap_or_default();
-        f.render_widget(Paragraph::new(lines), inner);
+        f.render_widget(Paragraph::new(lines), output_rows);
+        if let Some(row) = input_row {
+            if let Some((cx, cy)) = draw_input_row(f, row, app, cfg) {
+                f.set_cursor_position((cx, cy));
+            }
+        }
+    } else if app.focused() {
+        // No split output pane: input still lives inside the
+        // main pane's last interior row, not the status bar.
+        let inner = main_inner;
+        if inner.height >= 1 && inner.width >= 3 {
+            let row = ratatui::layout::Rect {
+                y: inner.y + inner.height - 1,
+                height: 1,
+                ..inner
+            };
+            if let Some((cx, cy)) = draw_input_row(f, row, app, cfg) {
+                f.set_cursor_position((cx, cy));
+            }
+        }
     }
     // Sidebar/mod shared column (and any other touching
     // borders) become proper ┬/┴/├/┤ junctions.
@@ -1319,17 +1604,11 @@ fn draw(
         // then source/events/reloads/action/error detail.
         let chrome = color(&cfg.palette.chrome);
         let (mode, hints) = if app.focused() {
-            let input: String = {
-                let chars: Vec<char> = app.input.chars().collect();
-                if chars.len() > 24 {
-                    format!("…{}", chars[chars.len() - 24..].iter().collect::<String>())
-                } else {
-                    app.input.clone()
-                }
-            };
+            // Hints only — the input line itself is inside
+            // the terminal pane (#58).
             (
                 "PANE ",
-                format!(" input> {input}_ · Enter send · Tab/Esc back "),
+                " Enter send · ←/→ edit · Tab/Esc back ".to_string(),
             )
         } else if app.focus_pane == FocusPane::Mod {
             (
@@ -1494,7 +1773,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
     // Mouse/keyboard pane resize (issue #22): live layout,
     // seeded from config, persisted on release / keypress.
     let mut layout = LayoutState::from_cfg(&args.cfg);
-    let mut resize_drag: Option<ResizeKind> = None;
+    let mut resize_drag: Option<ResizeDrag> = None;
     // Last rendered frame, captured in the draw closure, for
     // selection text extraction (see copy_selection).
     let mut last_frame: Option<ratatui::buffer::Buffer> = None;
@@ -1868,7 +2147,34 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                     }
                                 }
                                 KeyCode::Backspace => app.backspace(),
-                                KeyCode::Char(c) => app.type_char(c),
+                                KeyCode::Delete => app.delete(),
+                                KeyCode::Left => app.move_cursor(-1),
+                                KeyCode::Right => app.move_cursor(1),
+                                KeyCode::Home => app.cursor_home(),
+                                KeyCode::End => app.cursor_end(),
+                                KeyCode::Char(c)
+                                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                {
+                                    match c.to_ascii_lowercase() {
+                                        'a' => app.cursor_home(),
+                                        'e' => app.cursor_end(),
+                                        'u' => app.kill_line(),
+                                        'k' => app.kill_to_end(),
+                                        'w' => app.delete_word_before(),
+                                        _ => {}
+                                    }
+                                }
+                                // Plain/shift chars type; ctrl/alt
+                                // chords never insert letters.
+                                KeyCode::Char(c)
+                                    if !key.modifiers.intersects(
+                                        KeyModifiers::CONTROL
+                                            | KeyModifiers::ALT
+                                            | KeyModifiers::SUPER,
+                                    ) =>
+                                {
+                                    app.type_char(c)
+                                }
                                 _ => {}
                             }
                         } else {
@@ -1911,10 +2217,8 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         .map(|b| b.area.width)
                                         .unwrap_or(100);
                                     let delta: i32 = if key.code == KeyCode::Char(']') { 2 } else { -2 };
-                                    layout.sidebar_width = clamp_sidebar_width(
-                                        (layout.sidebar_width as i32 + delta).max(0) as u16,
-                                        frame_w,
-                                    );
+                                    layout.sidebar_width =
+                                        step_sidebar_width(layout.sidebar_width, delta, frame_w);
                                     persist_layout!(format!("sidebar {}", layout.sidebar_width));
                                 }
                                 KeyCode::Char('{') | KeyCode::Char('}') => {
@@ -1945,31 +2249,54 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                 .map(|b| b.area)
                                 .unwrap_or(ratatui::layout::Rect::new(0, 0, 100, 30));
                             let geo = pane_geometry(frame, &args.cfg, &layout);
+                            layout.normalize(frame.width);
                             match resize_hit(&geo, &args.cfg, mouse.column, mouse.row) {
                                 Some(kind) => {
-                                    resize_drag = Some(kind);
+                                    resize_drag = Some(start_resize_drag(&geo, kind, mouse.column, mouse.row));
                                     selection = None;
                                 }
                                 None => {
+                                    // Focus on press, not only on
+                                    // same-cell release (#59): a
+                                    // click that drifts or becomes
+                                    // a selection still switches
+                                    // focus to the clicked pane.
+                                    if let Some((pane, selected)) = pane_at(
+                                        &geo,
+                                        &args.cfg,
+                                        mouse.column,
+                                        mouse.row,
+                                        snap.terminals.len(),
+                                    ) {
+                                        app.focus_pane = pane;
+                                        if let Some(i) = selected {
+                                            app.selected = i;
+                                            refresh_output(&mut snap, app.selected);
+                                        }
+                                        watcher.set_data(herdr_data(&snap, &app, &args));
+                                    }
                                     selection = Some(Selection {
                                         anchor: (mouse.column, mouse.row),
                                         head: (mouse.column, mouse.row),
+                                        bounds: Some(selection_bounds(
+                                            &geo, &args.cfg, mouse.column, mouse.row,
+                                        )),
                                     });
                                 }
                             }
                         }
                         MouseEventKind::Drag(MouseButton::Left) => {
-                            if let Some(kind) = resize_drag {
+                            if let Some(drag) = resize_drag {
                                 let frame = last_frame
                                     .as_ref()
                                     .map(|b| b.area)
                                     .unwrap_or(ratatui::layout::Rect::new(0, 0, 100, 30));
                                 let geo = pane_geometry(frame, &args.cfg, &layout);
                                 apply_resize_drag(
-                                    &mut layout, kind, &geo, frame,
+                                    &mut layout, drag, &geo, frame,
                                     mouse.column, mouse.row,
                                 );
-                                last_action = Some(match kind {
+                                last_action = Some(match drag.kind {
                                     ResizeKind::Sidebar => {
                                         format!("sidebar {} — release to save", layout.sidebar_width)
                                     }
@@ -1982,11 +2309,11 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                             }
                         }
                         MouseEventKind::Up(MouseButton::Left) => {
-                            if let Some(kind) = resize_drag.take() {
+                            if let Some(drag) = resize_drag.take() {
                                 // Release ends the resize and
                                 // persists it; never a click,
                                 // never a text selection.
-                                persist_layout!(match kind {
+                                persist_layout!(match drag.kind {
                                     ResizeKind::Sidebar => {
                                         format!("sidebar {}", layout.sidebar_width)
                                     }
@@ -2019,8 +2346,8 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                     if let Some((pane, selected)) = pane_at(
                                         &geo,
                                         &args.cfg,
-                                        mouse.column,
-                                        mouse.row,
+                                        sel.anchor.0,
+                                        sel.anchor.1,
                                         snap.terminals.len(),
                                     ) {
                                         app.focus_pane = pane;
@@ -2033,8 +2360,8 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                     if let Some(action) =
                                         ratatui_shell::action_at(
                                             &hitboxes,
-                                            mouse.column,
-                                            mouse.row,
+                                            sel.anchor.0,
+                                            sel.anchor.1,
                                         )
                                         .map(str::to_string)
                                     {
@@ -2120,7 +2447,7 @@ mod tests {
         assert_eq!(app.focus_pane, FocusPane::Sidebar);
         assert!(!app.focus(0));
         // Selection clamps, pane focus drops with no terminals.
-        let mut app = App { selected: 5, focus_pane: FocusPane::Pane, input: String::new() };
+        let mut app = App { selected: 5, focus_pane: FocusPane::Pane, ..App::default() };
         app.clamp(0);
         assert_eq!(app.selected, 0);
         assert!(!app.focused());
@@ -2151,6 +2478,74 @@ mod tests {
         assert!(output.iter().any(|l| l.contains("demo")), "{output:?}");
         // Other terminals untouched.
         assert!(!snap.terminals[1].output.iter().any(|l| l.contains("echo hi")));
+    }
+
+    #[test]
+    fn input_editing_cursor_keys() {
+        // #58: insert/delete at cursor, home/end, ctrl kills.
+        let mut app = App::default();
+        assert!(app.focus(3));
+        for c in "echo hi".chars() { app.type_char(c); }
+        assert_eq!(app.input_cursor, 7);
+        app.move_cursor(-2);
+        app.type_char('X');
+        assert_eq!(app.input, "echo Xhi");
+        app.backspace();
+        assert_eq!(app.input, "echo hi");
+        app.delete();
+        assert_eq!(app.input, "echo i");
+        app.cursor_home();
+        app.delete_word_before(); // nothing before cursor
+        assert_eq!(app.input, "echo i");
+        app.cursor_end();
+        app.delete_word_before();
+        assert_eq!(app.input, "echo ");
+        app.kill_to_end();
+        app.type_char('x');
+        app.cursor_home();
+        app.kill_to_end();
+        assert!(app.input.is_empty());
+        for c in "ls -la".chars() { app.type_char(c); }
+        app.kill_line();
+        assert!(app.input.is_empty() && app.input_cursor == 0);
+        // Unicode cursor moves by char, not byte.
+        for c in "aé中".chars() { app.type_char(c); }
+        app.move_cursor(-1);
+        app.backspace();
+        assert_eq!(app.input, "a中");
+        assert_eq!(app.submit().unwrap(), "a中");
+        assert_eq!(app.input_cursor, 0);
+    }
+
+    #[test]
+    fn selection_clamped_to_starting_pane() {
+        // #60: drag from sidebar across the border into the
+        // mod pane: highlight/copy stay in sidebar interior.
+        let cfg = config::Config::default();
+        let frame = ratatui::layout::Rect::new(0, 0, 100, 30);
+        let layout = LayoutState { sidebar_width: 28, main_split: 65 };
+        let geo = pane_geometry(frame, &cfg, &layout);
+        let bounds = selection_bounds(&geo, &cfg, 5, 5);
+        assert_eq!(bounds.x, 1);
+        assert_eq!(bounds.x + bounds.width - 1, 26, "sidebar interior right edge");
+        let sel = Selection { anchor: (5, 5), head: (90, 25), bounds: Some(bounds) };
+        let ((sx, sy), (ex, ey)) = sel.ordered();
+        assert_eq!((sx, sy), (5, 5));
+        assert!(ex <= 26 && ey < geo.pane_area.y + geo.pane_area.height - 1, "clamped: {ex},{ey}");
+        assert_eq!(sel.row_range(10, 100), Some((1, 26)), "middle rows = pane interior");
+        let buffer = ratatui::buffer::Buffer::with_lines(
+            (0..30).map(|_| "x".repeat(100)).collect::<Vec<_>>(),
+        );
+        let text = selection_text(&buffer, &sel);
+        assert!(text.lines().all(|l| l.chars().count() <= 26), "{text}");
+        // Drag starting in output pane clamps to its interior.
+        let out = geo.output.unwrap();
+        let bounds = selection_bounds(&geo, &cfg, 60, out.y + 2);
+        assert_eq!(bounds.x, geo.main.x + 1);
+        assert_eq!(bounds.y, out.y + 1);
+        let sel = Selection { anchor: (60, out.y + 2), head: (0, 0), bounds: Some(bounds) };
+        let ((sx, sy), _) = sel.ordered();
+        assert_eq!((sx, sy), (bounds.x, bounds.y), "clamped up-left to interior");
     }
 
     #[test]
@@ -2317,34 +2712,38 @@ mod tests {
             "third         ",
         ]);
         // Single row, partial.
-        let sel = Selection { anchor: (6, 0), head: (10, 0) };
+        let sel = Selection { anchor: (6, 0), head: (10, 0), bounds: None };
         assert_eq!(selection_text(&buffer, &sel), "world");
         // Multi-row: partial first/last, full middle, trailing
         // spaces trimmed per line.
-        let sel = Selection { anchor: (6, 0), head: (4, 2) };
+        let sel = Selection { anchor: (6, 0), head: (4, 2), bounds: None };
         assert_eq!(
             selection_text(&buffer, &sel),
             "world\nsecond line\nthird"
         );
         // Dragging up/left selects the same text.
-        let sel = Selection { anchor: (4, 2), head: (6, 0) };
+        let sel = Selection { anchor: (4, 2), head: (6, 0), bounds: None };
         assert_eq!(
             selection_text(&buffer, &sel),
             "world\nsecond line\nthird"
         );
         // Head past the frame edge clamps instead of panicking.
-        let sel = Selection { anchor: (0, 2), head: (99, 99) };
+        let sel = Selection { anchor: (0, 2), head: (99, 99), bounds: None };
         assert_eq!(selection_text(&buffer, &sel), "third");
     }
 
     #[test]
     fn mouse_drag_vs_click_threshold() {
         // Same cell down/up is a click (button dispatch).
-        let click = Selection { anchor: (5, 5), head: (5, 5) };
+        let click = Selection { anchor: (5, 5), head: (5, 5), bounds: None };
         assert!(!click.is_drag());
-        // Any movement, even one cell, is a drag-select.
-        assert!(Selection { anchor: (5, 5), head: (6, 5) }.is_drag());
-        assert!(Selection { anchor: (5, 5), head: (5, 6) }.is_drag());
+        // One-cell drift is still a click (#59: real mice
+        // move between press and release; that must focus).
+        assert!(!Selection { anchor: (5, 5), head: (6, 5), bounds: None }.is_drag());
+        assert!(!Selection { anchor: (5, 5), head: (5, 6), bounds: None }.is_drag());
+        // Beyond one cell is a drag-select.
+        assert!(Selection { anchor: (5, 5), head: (7, 5), bounds: None }.is_drag());
+        assert!(Selection { anchor: (5, 5), head: (5, 7), bounds: None }.is_drag());
     }
 
     #[test]
@@ -2369,7 +2768,7 @@ mod tests {
     #[test]
     fn selection_highlight_reverses_cells_only() {
         let mut buffer = ratatui::buffer::Buffer::with_lines(["abc", "def"]);
-        let sel = Selection { anchor: (1, 0), head: (1, 1) };
+        let sel = Selection { anchor: (1, 0), head: (1, 1), bounds: None };
         highlight_selection(&mut buffer, &sel);
         assert!(!buffer[(0, 0)].modifier.contains(Modifier::REVERSED));
         assert!(buffer[(1, 0)].modifier.contains(Modifier::REVERSED));
@@ -2433,11 +2832,17 @@ mod tests {
         assert!(lines[29].starts_with("NORMAL"), "status bar: {}", lines[29]);
         assert!(lines[29].contains("j/k select"), "{}", lines[29]);
         assert!(lines[29].contains("3 terminals"), "{}", lines[29]);
-        // Focused: mode pill flips to PANE with input hints.
-        let app = App { selected: 0, focus_pane: FocusPane::Pane, input: "ls".into() };
+        // Focused: mode pill flips to PANE with hints only;
+        // the input line itself is the last row inside the
+        // output pane (#58), not in the status bar.
+        let app = App { selected: 0, focus_pane: FocusPane::Pane, input: "ls".into(), input_cursor: 2 };
         let text = draw_text(&cfg, &app);
-        assert!(text.lines().last().unwrap().starts_with("PANE"), "{text}");
-        assert!(text.contains("input> ls_"), "{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[29].starts_with("PANE"), "{text}");
+        assert!(lines[29].contains("Enter send"), "{}", lines[29]);
+        assert!(!lines[29].contains("> ls"), "input not in status bar: {}", lines[29]);
+        assert!(lines[27].contains("> ls"), "input inside pane: {}", lines[27]);
+        assert!(lines[28].contains('┴'), "pane bottom border below input: {}", lines[28]);
         // Bars off: frame fills the height, no chrome rows.
         let cfg = config::Config {
             show_tab_bar: false,
@@ -2489,16 +2894,16 @@ mod tests {
         // Sidebar clamp: floor 16, cap 60% of frame.
         assert_eq!(clamp_sidebar_width(4, 100), 16);
         assert_eq!(clamp_sidebar_width(34, 100), 34);
-        assert_eq!(clamp_sidebar_width(90, 100), 60);
-        assert_eq!(clamp_sidebar_width(90, 40), 24);
+        assert_eq!(clamp_sidebar_width(90, 100), 50);
+        assert_eq!(clamp_sidebar_width(90, 40), 20);
         assert_eq!(clamp_sidebar_width(90, 20), 16, "tiny frame keeps floor");
         // Dragging the separator moves the width live, clamped.
         let mut layout = layout;
-        apply_resize_drag(&mut layout, ResizeKind::Sidebar, &geo, frame, 39, 10);
+        apply_resize_drag(&mut layout, ResizeDrag{kind:ResizeKind::Sidebar,offset:0}, &geo, frame, 39, 10);
         assert_eq!(layout.sidebar_width, 40);
-        apply_resize_drag(&mut layout, ResizeKind::Sidebar, &geo, frame, 99, 10);
-        assert_eq!(layout.sidebar_width, 60);
-        apply_resize_drag(&mut layout, ResizeKind::Sidebar, &geo, frame, 0, 10);
+        apply_resize_drag(&mut layout, ResizeDrag{kind:ResizeKind::Sidebar,offset:0}, &geo, frame, 99, 10);
+        assert_eq!(layout.sidebar_width, 50);
+        apply_resize_drag(&mut layout, ResizeDrag{kind:ResizeKind::Sidebar,offset:0}, &geo, frame, 0, 10);
         assert_eq!(layout.sidebar_width, 16);
     }
 
@@ -2526,6 +2931,15 @@ mod tests {
                    Some((FocusPane::Pane, None)));
         assert_eq!(pane_at(&geo, &cfg, 60, geo.main.y + 2, 3),
                    Some((FocusPane::Mod, None)));
+        // #59: shared border column/row focus the main side.
+        assert_eq!(pane_at(&geo, &cfg, geo.main.x, geo.main.y + 2, 3),
+                   Some((FocusPane::Mod, None)), "sidebar/mod border -> mod");
+        assert_eq!(pane_at(&geo, &cfg, geo.main.x, out.y + 2, 3),
+                   Some((FocusPane::Pane, None)), "sidebar/output border -> pane");
+        assert_eq!(pane_at(&geo, &cfg, 60, out.y, 3),
+                   Some((FocusPane::Pane, None)), "split border -> pane");
+        assert_eq!(pane_at(&geo, &cfg, 5, out.y + 2, 3),
+                   Some((FocusPane::Sidebar, None)), "sidebar body -> sidebar");
     }
 
     #[test]
@@ -2547,20 +2961,59 @@ mod tests {
         assert_eq!(resize_hit(&geo, &cfg, 10, output.y), None, "over sidebar: not the split");
         // Drag ratio follows the pointer, clamped 20..=80.
         let mut layout = layout;
-        apply_resize_drag(&mut layout, ResizeKind::Split, &geo, frame, 60, geo.main.y + 6);
+        apply_resize_drag(&mut layout, ResizeDrag{kind:ResizeKind::Split,offset:0}, &geo, frame, 60, geo.main.y + 6);
         assert_eq!(layout.main_split, 25);
-        apply_resize_drag(&mut layout, ResizeKind::Split, &geo, frame, 60, 28);
+        apply_resize_drag(&mut layout, ResizeDrag{kind:ResizeKind::Split,offset:0}, &geo, frame, 60, 28);
         assert_eq!(layout.main_split, 80);
-        apply_resize_drag(&mut layout, ResizeKind::Split, &geo, frame, 60, geo.main.y);
+        apply_resize_drag(&mut layout, ResizeDrag{kind:ResizeKind::Split,offset:0}, &geo, frame, 60, geo.main.y);
         assert_eq!(layout.main_split, 20);
         // Keyboard stepping opens/closes.
-        assert_eq!(step_main_split(100, false), 80);
+        assert_eq!(step_main_split(100, false), 65);
         assert_eq!(step_main_split(80, false), 75);
         assert_eq!(step_main_split(22, false), 20);
         assert_eq!(step_main_split(75, true), 80);
         assert_eq!(step_main_split(80, true), 100);
         assert_eq!(clamp_main_split(5), 20);
         assert_eq!(clamp_main_split(95), 80);
+    }
+
+    #[test]
+    fn resize_drag_both_directions_no_jump() {
+        let cfg = config::Config::default();
+        let frame = ratatui::layout::Rect::new(0, 0, 100, 30);
+        // Grab sidebar at tolerance edge x=28 (sep 27): no jump,
+        // one cell left shrinks, back right grows again.
+        let mut layout = LayoutState { sidebar_width: 28, main_split: 50 };
+        let geo = pane_geometry(frame, &cfg, &layout);
+        let drag = start_resize_drag(&geo, ResizeKind::Sidebar, 28, 10);
+        apply_resize_drag(&mut layout, drag, &geo, frame, 28, 10);
+        assert_eq!(layout.sidebar_width, 28, "grab must not jump");
+        apply_resize_drag(&mut layout, drag, &geo, frame, 27, 10);
+        assert_eq!(layout.sidebar_width, 27, "drag left shrinks");
+        apply_resize_drag(&mut layout, drag, &geo, frame, 30, 10);
+        assert_eq!(layout.sidebar_width, 30, "drag right grows");
+        apply_resize_drag(&mut layout, drag, &geo, frame, 26, 10);
+        assert_eq!(layout.sidebar_width, 26, "and back left");
+        // Split: grab one row below separator, move up/down.
+        let geo = pane_geometry(frame, &cfg, &layout);
+        let sep = geo.output.unwrap().y;
+        let drag = start_resize_drag(&geo, ResizeKind::Split, 60, sep + 1);
+        let before = layout.main_split;
+        apply_resize_drag(&mut layout, drag, &geo, frame, 60, sep + 1);
+        assert_eq!(layout.main_split, before, "split grab must not jump");
+        apply_resize_drag(&mut layout, drag, &geo, frame, 60, sep - 2);
+        assert!(layout.main_split < before, "drag up shrinks mod pane");
+        apply_resize_drag(&mut layout, drag, &geo, frame, 60, sep + 4);
+        assert!(layout.main_split > before, "drag down grows mod pane");
+        // Stored width beyond this frame: keyboard both ways
+        // move from the effective width immediately.
+        assert_eq!(step_sidebar_width(60, -2, 60), 28);
+        assert_eq!(step_sidebar_width(60, 2, 60), 30);
+        assert_eq!(step_sidebar_width(16, 2, 100), 18);
+        assert_eq!(step_sidebar_width(18, -2, 100), 16);
+        let mut l = LayoutState { sidebar_width: 60, main_split: 50 };
+        l.normalize(60);
+        assert_eq!(l.sidebar_width, 30);
     }
 
 }
