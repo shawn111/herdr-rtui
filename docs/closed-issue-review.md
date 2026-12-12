@@ -1,5 +1,20 @@
 # Closed-issue review — really fixed?
 
+> **Superseded — historical snapshot, do not cite as current.**
+> This audit is the v0.2.1 state on 2026-12-12 (38 closed:
+> 24 FIXED / 14 PARTIAL). It was superseded the same day by the
+> stricter re-audit in [review-fix-plan.md](review-fix-plan.md)
+> (#73: 39 closed, 10 GOOD / 26 PARTIAL / 3 BAD), then by
+> [all-issues-review.md](all-issues-review.md) (v0.2.6, 56
+> issues) and the real-run test steps in
+> [issue-test-steps.md](issue-test-steps.md) (28 PASS /
+> 26 PARTIAL / 2 FAIL). Several verdicts below are now stale —
+> e.g. npm **is** published (#25/#37, guide/README updated),
+> tabs are real and switchable (#97, not labels), and the
+> gallery strip renders a summary (#13/#70). Read this file
+> only as the record of what was true at v0.2.1; current
+> verdicts live in the three docs above.
+
 Audit for issue #54, 2026-12-12. Local checkout v0.2.1, re-verified
 today, not copied from old how/why comments. Closed issues #1–#47
 (38 closed; #26/#27/#29/#39–#42/#46/#48/#50/#52 are PRs, #43/#49/#51

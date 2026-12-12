@@ -8,6 +8,35 @@ mouse / resize / hc / machines / mods / npm / try. v0.2.5 shipped
 during this audit (release + npm 0.2.5, PR #72); main.rs/config.rs
 not touched here.
 
+## Status update (2026-12-12, v0.2.7) — read this first
+
+The audit below is the v0.2.5 snapshot. Since then:
+
+- **3 BAD fixed:** #37/#47 npm docs now say published in guide,
+  README, and zh page; #13 one-line strip shows a summary
+  (24/24 mods non-blank in all-issues-review.md) and gallery
+  previews regenerated (25/25). User-guide mismatches found by
+  the later #88 audit (clamp, `{`/`}`, duplicated rows, stale
+  counts, missing `layouts/main.json`, ignored key examples)
+  are fixed in docs/user-guide.md.
+- **P0 partially landed:** self-review + `scripts/verify-real.sh`
+  gate exist (#92, docs/self-review.md) and AGENTS.md carries
+  the ready-to-review / human-closes rule; real tabs (#97) and
+  new panes/splits (#78) shipped, so "#21 tabs are labels" is
+  stale. Converter evidence expanded to 160 mods (#77,
+  docs/convert-recipe.md + skills/convert-mod/SKILL.md).
+- **Still open from P0:** live-hc smoke in CI (no workflow runs
+  `scripts/test-real-hc.sh` or `verify-real.sh` yet — both are
+  local/manual gates), first-run matrix in CI, truncation/
+  ellipsis sweep, and the human verify-and-close sweep of the
+  ready-to-review backlog. Cast-per-issue (#44) is still not
+  complete for older issues.
+- **Current verdicts:** docs/all-issues-review.md (v0.2.6) and
+  docs/issue-test-steps.md (real run, 28 PASS / 26 PARTIAL /
+  2 FAIL: #71 machines, #75 mod install) supersede the counts
+  below. Definition of done for #73 is unchanged and not yet
+  met: P0 items 2–5 + human verification remain.
+
 ## Evidence today
 
 - `cargo test --workspace`: **110 passed** (8+49+53), 0 failed.
