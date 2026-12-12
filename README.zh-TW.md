@@ -45,7 +45,7 @@ agent skill：`herdr-rtui --skill`
 （[skills/herdr-rtui/SKILL.md](skills/herdr-rtui/SKILL.md)）·
 `herdr-rtui --help` 可看分組旗標與範例。
 
-狀態：**v0.2.6。** 側邊欄 + mod 面板，採 Zellij 風格的連通邊框、
+狀態：**v0.2.7。** 側邊欄 + mod 面板，採 Zellij 風格的連通邊框、
 分頁列與狀態列；mods 支援 ES module imports、PTY pane、async mods、
 透過 `events.subscribe` 的即時更新、給 herdr-app 風格 mods 的
 gpui-shell 相容層、會報告 supported / approximated / not supported

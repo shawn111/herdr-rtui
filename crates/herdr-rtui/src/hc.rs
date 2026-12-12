@@ -836,10 +836,48 @@ fn launch_shell(get: &dyn Fn(&str) -> Option<String>) -> String {
 /// Command construction, pure for tests:
 /// `hc run --bg --name shell <shell>`.
 fn launch_args(shell: &str) -> Vec<String> {
-    ["run", "--bg", "--name", "shell", shell]
+    new_terminal_args("shell", shell)
+}
+
+/// `hc run --bg --name <name> <shell>` (#78 new pane).
+fn new_terminal_args(name: &str, shell: &str) -> Vec<String> {
+    ["run", "--bg", "--name", name, shell]
         .iter()
         .map(|s| s.to_string())
         .collect()
+}
+
+/// Spawn one new shell terminal on the live core (#78:
+/// prefix+c / prefix+v / prefix+-). Same bounded runner as
+/// auto-launch; session/socket overrides ride the env so the
+/// terminal lands on the core rtui is connected to. The
+/// caller re-snapshots and selects the new terminal.
+pub fn spawn_terminal(
+    hc_path: Option<&Path>,
+    socket_override: Option<&Path>,
+    session_override: Option<&str>,
+    name: &str,
+) -> Result<(), String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (hc_path, socket_override, session_override, name);
+        Err("no verified hc transport on this platform".into())
+    }
+    #[cfg(unix)]
+    {
+        let binary = find_hc_binary(hc_path).ok_or_else(|| {
+            "no hc binary found (checked hc_path, $HC_BIN, PATH) — install hc or set hc_path"
+                .to_string()
+        })?;
+        let shell = launch_shell(&|v| std::env::var(v).ok());
+        run_hc_command(
+            &binary,
+            &new_terminal_args(name, &shell),
+            socket_override,
+            session_override,
+            AUTO_LAUNCH_WAIT,
+        )
+    }
 }
 
 /// Decision, pure for tests: launch only from the TUI path
@@ -867,8 +905,18 @@ fn run_hc_launch(
     session_override: Option<&str>,
     wait: Duration,
 ) -> Result<(), String> {
+    run_hc_command(binary, &launch_args(shell), socket_override, session_override, wait)
+}
+
+fn run_hc_command(
+    binary: &Path,
+    args: &[String],
+    socket_override: Option<&Path>,
+    session_override: Option<&str>,
+    wait: Duration,
+) -> Result<(), String> {
     let mut cmd = std::process::Command::new(binary);
-    cmd.args(launch_args(shell))
+    cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

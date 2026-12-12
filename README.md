@@ -43,7 +43,7 @@ presets: Herdr / Terminals / Code / Board / Pasture / 1998) · agent skill: `her
 ([skills/herdr-rtui/SKILL.md](skills/herdr-rtui/SKILL.md)) ·
 `herdr-rtui --help` for grouped flags and examples.
 
-Status: **v0.2.6.** Sidebar + mod panel with Zellij-style connected
+Status: **v0.2.7.** Sidebar + mod panel with Zellij-style connected
 borders, tab bar, and status bar; ES module imports for mods, a PTY
 pane, async mods, live updates via `events.subscribe`, a gpui-shell
 compatibility layer for herdr-app-style mods, a `convert-mod` tool
@@ -595,10 +595,18 @@ master `src/config/model.rs`): `prefix+q` quit (detach),
 `prefix+n/p` next/previous, `prefix+1..9` select,
 `prefix+h/j/k/l` unfocus/next/prev/focus, `prefix+tab` cycle,
 `prefix+b` toggle sidebar, `prefix+?` help,
-`prefix+shift+r` reload config. Legacy bindings with no rtui
-equivalent yet (splits `prefix+v`/`prefix+minus`, close, zoom,
-new tab, pickers, resize, settings) are listed in the mod's
-panel, not registered.
+`prefix+shift+r` reload config, and new panes (#78):
+`prefix+c` new terminal, `prefix+v` split vertical (beside),
+`prefix+minus` split horizontal (below) — live mode spawns a
+shell via `hc run --bg`, selects and focuses it, splits keep
+the previous terminal visible (click either pane to select;
+two panes max, splitting again replaces the older one); demo
+mode adds a labelled demo pane. The new-pane keys are also
+built in, so they work with the default mod (a keys.json or
+mod binding for the same chord wins; `hotkeys: false` or a
+remap/disable turns them off). Legacy bindings with no rtui
+equivalent yet (close, zoom, pickers, resize, settings) are
+listed in the mod's panel, not registered.
 
 
 ## herdr-core surface: verified vs unverified

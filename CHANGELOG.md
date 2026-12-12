@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.7 — 2026-12-12
+
+### Added
+- New panes hotkeys (#78): `prefix+c` new terminal,
+  `prefix+v` split vertical (beside), `prefix+-` split
+  horizontal (below). Live mode spawns a shell via
+  `hc run --bg --name shellN`, refreshes, selects and focuses
+  the new terminal; splits keep the previous terminal visible
+  in its own sub-pane (click either to select; two panes max).
+  Demo mode adds a clearly-labelled demo pane. Built in (works
+  with the default mod; keys.json/mod bindings win,
+  `hotkeys: false` disables) and registered in legacy-hotkeys.
+- Converter (#77): tested 160 mods (converted outputs snapshot
+  144/160), fixed promise-chain orphaning after unsupported
+  `exec(...)`, agent conversion recipe in
+  `docs/convert-recipe.md` + `skills/convert-mod/SKILL.md`.
+- Real-run issue review: `docs/issue-test-steps.md` (per-issue
+  test steps, snapshot evidence, PASS/PARTIAL/FAIL).
+
 ## 0.2.6 — 2026-12-12
 
 ### Fixed
