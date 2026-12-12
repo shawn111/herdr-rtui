@@ -193,3 +193,62 @@ herdr-rtui --check --demo --no-config --mod <mod>/main.js
 herdr-rtui --snapshot --demo --no-config --mod <mod>/main.js
 herdr-rtui --check --demo --no-config --mod <mod>/converted.js
 ```
+
+## More mods — 2026-12-12 (#77)
+
+Re-ran shipped mods at herdr-app `3b155aa` and tested 136
+external mod entries (`main.js` under a `mods/` tree) from 17
+public repos cloned to `/tmp` only (gallery sources skillshare,
+herdr-t3, herdr-nvim, powertools, agenttrail, plus 12 more
+found via GitHub search: munza, cybertron288, dougcunha,
+enchang1017, Lakris2407, linziyanleo,
+herdr-forge, herdr-git-graph, herdr-agent-resume,
+herdr-usage-limits, herdr-reviewer, herdr-auto-tabs).
+Excluded: vendor examples, demo scripts, `defaults/frame/*`
+(not mods). Same method: `convert-mod --json`, original
+`--snapshot --demo --no-config`, converted snapshot.
+
+**160 mods: originals snapshot 143/160, converted 144/160.**
+Shipped 24/24 + 24/24 (288 supported / 47 converted /
+721 approximated / 258 not supported). External 119/136 +
+120/136 (2375 / 255 / 4204 / 2587).
+
+| repo | mods | orig | converted | S/C/A/U |
+|---|---|---|---|---|
+| Lakris2407/herdr-mods | 22 | 22 | 22 | 312/42/738/263 |
+| stefanoginella/herdr-powertools | 20 | 20 | 20 | 374/39/720/651 |
+| JinJieBeWater/herdr-t3 | 16 | 16 | 16 | 401/31/528/319 |
+| munza/herdr-mods | 10 | 10 | 10 | 149/17/124/65 |
+| ChmaraX/herdr-nvim | 3 | 3 | 3 | 38/5/44/30 |
+| linziyanleo/herdr-mods | 3 | 3 | 3 | 62/6/135/83 |
+| runkids/skillshare | 2 | 2 | 2 | 42/4/116/94 |
+| single-mod repos (6) | 6 | 6 | 6 | 91/11/132/94 |
+| dougcunha/herdr-mods | 27 | 21 | 22 | 476/52/946/597 |
+| enchang1017/herdr-mod | 11 | 8 | 8 | 190/18/153/130 |
+| cybertron288/herdr-mods | 8 | 7 | 7 | 118/16/316/163 |
+| greenflagged/herdr-forge | 8 | 1 | 1 | 132/15/230/102 |
+
+Failures (17 originals): unknown module `zlib` (7, forge),
+missing gpui-base exports `v_resizable`/`h_resizable` (4),
+`Avatar` (1), `ProgressTrack` (2), unknown `websocket` (1),
+2 runtime errors in mod code. These are compat-runtime gaps,
+not converter faults; converted outputs fail identically.
+
+Converter bug found + fixed: unsupported promise call with
+`.then/.catch` chain on following lines (`exec(...)` newline
+`.then(...)`) orphaned the chain after `void 0;` — 2 external
+mods loaded originally but not converted. Chain lines are now
+commented with TODOs; unit test
+`unsupported_promise_chain_fully_commented`. One mod
+(automations) fails originally but loads converted.
+
+Top unsupported (mods affected, of 160): `.rounded()` 125,
+`.hover()` 115, `run()` 114, `.cursor_pointer()` 100,
+`.tooltip()` 81, `.on_key_down()` 79, `.track_focus()` 75,
+`.on_mouse_down()` 73, `nextCommand()` 69, `openOverlay()` 64,
+`exec()` 58, `.opacity()` 54, `.on_size_change()` 53,
+`notify()` 49, `.relative()` 48, `.absolute()` 46.
+
+Agent recipe: `docs/convert-recipe.md` +
+`skills/convert-mod/SKILL.md`. Before/after screenshot:
+`assets/convert-before-after.png`.

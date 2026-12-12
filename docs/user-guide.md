@@ -53,7 +53,7 @@ archive) or a repo checkout (`cargo run -p herdr-rtui -- ...`).
 | #18 | Zellij-style borders + tight padding | [Configuration](#configuration) | `herdr-rtui --demo --border-style rounded --padding 0` |
 | #19 | Termux (Android arm64) | [Termux](#termux-android) | in Termux: `sh scripts/install-termux.sh` |
 
-Current release: **v0.2.6** (`herdr-rtui --version`). 25 mods ship in
+Current release: **v0.2.7** (`herdr-rtui --version`). 25 mods ship in
 `mods/`; each is snapshotted in CI and previewed in the gallery.
 
 ## Install
@@ -315,6 +315,8 @@ bar with `show_tab_bar` / `show_status_bar` (below).
 | Mouse drag separator | Drag the sidebar/main border to resize the sidebar (16 cells – 60% of width); drag the horizontal border of a split main area to resize the split (20–80%). One cell of grab tolerance; release saves to settings.json |
 | `[` / `]` | Narrow / widen the sidebar by 2 cells (saved) |
 | `{` / `}` | Shrink / grow the mod pane: it starts as a one-line strip over the terminal pane; `}` expands it (15%, then +5% steps, past 80% it fills the main area), `{` shrinks back to one line (saved as `main_split`; dragging the separator works too) |
+| `Ctrl+B` then `c` | New terminal pane (#78): live spawns a shell (`hc run --bg`), selects + focuses it; demo adds a labelled demo pane |
+| `Ctrl+B` then `v` / `-` | Split vertical (beside) / horizontal (below): new terminal focused, previous stays visible; click either pane to select (two panes max) |
 | `Ctrl+C` / `y` (selection) | Copy the current selection again |
 | `Esc` (selection) | Clear the selection |
 
@@ -580,10 +582,15 @@ herdr-rtui --mod mods/legacy-hotkeys/mod.js
 Prefix `ctrl+b` (change with `"prefix"` in settings), then:
 `q` quit (detach), `n`/`p` next/previous, `1`–`9` select,
 `h`/`j`/`k`/`l` unfocus/next/prev/focus, `tab` cycle,
-`b` toggle sidebar, `?` help, `shift+r` reload config.
-Legacy bindings with no rtui equivalent yet (splits, close, zoom,
-new tab, pickers, resize, settings) are listed in the mod's panel,
-not registered. Legacy `~/.config/herdr/config.toml` is not parsed;
+`b` toggle sidebar, `?` help, `shift+r` reload config,
+`c` new terminal, `v` split vertical, `-` split horizontal
+(#78; also built in without this mod — keys.json/mod bindings
+win, `hotkeys: false` disables). Live new panes spawn a shell
+via `hc run --bg` and are selected + focused; splits show the
+previous terminal beside/below (click to select, two max);
+demo mode adds a labelled demo pane instead. Legacy bindings
+with no rtui equivalent yet (close, zoom, pickers, resize,
+settings) are listed in the mod's panel, not registered. Legacy `~/.config/herdr/config.toml` is not parsed;
 remap via `prefix` / `hotkeys` in settings.json instead.
 
 ## The PTY pane
