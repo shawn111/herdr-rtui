@@ -18,3 +18,7 @@ ratatui.workspace = true
 crossterm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+# SO_PEERCRED / getpeereid peer-uid check for the hc socket (#81).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
