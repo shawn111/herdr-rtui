@@ -2049,6 +2049,11 @@ pub struct ModWatcher {
     kind: ModKind,
     /// Hotkeys the mod registered (key spec -> action name).
     pub hotkeys: Vec<(String, String)>,
+    /// Embedded fallback source (issue #62): when set, reloads
+    /// re-evaluate this source instead of reading `path` (which
+    /// is only a display label), so a bare binary with no mods/
+    /// beside it still starts instead of erroring.
+    embedded: Option<&'static str>,
     #[cfg(feature = "quickjs")]
     session: Option<ModSession>,
 }
@@ -2069,6 +2074,32 @@ impl ModWatcher {
             data,
             kind: loaded.kind,
             hotkeys: loaded.hotkeys,
+            embedded: None,
+            #[cfg(feature = "quickjs")]
+            session: loaded.session,
+        })
+    }
+
+    /// Watcher over embedded mod source (no file on disk).
+    /// `label` is shown where a path would be; nothing is
+    /// watched for hot reload, and `set_data` re-evaluates the
+    /// source like a static file mod.
+    pub fn new_embedded(
+        label: PathBuf,
+        src: &'static str,
+        data: HerdrData,
+    ) -> Result<Self, String> {
+        let loaded = load_session_tracked(src, &data, None)?;
+        Ok(ModWatcher {
+            seen: Vec::new(),
+            path: label,
+            node: loaded.node,
+            reloads: 0,
+            last_error: None,
+            data,
+            kind: loaded.kind,
+            hotkeys: loaded.hotkeys,
+            embedded: Some(src),
             #[cfg(feature = "quickjs")]
             session: loaded.session,
         })
@@ -2262,7 +2293,11 @@ impl ModWatcher {
     }
 
     fn reload(&mut self) -> bool {
-        match load_mod_tracked(&self.path, &self.data) {
+        let result = match self.embedded {
+            Some(src) => load_session_tracked(src, &self.data, None),
+            None => load_mod_tracked(&self.path, &self.data),
+        };
+        match result {
             Ok(loaded) => {
                 self.node = loaded.node;
                 self.kind = loaded.kind;
@@ -2273,7 +2308,9 @@ impl ModWatcher {
                 }
                 self.reloads += 1;
                 self.last_error = None;
-                self.seen = watch_list(&self.path, &loaded.deps);
+                if self.embedded.is_none() {
+                    self.seen = watch_list(&self.path, &loaded.deps);
+                }
                 true
             }
             Err(e) => {
