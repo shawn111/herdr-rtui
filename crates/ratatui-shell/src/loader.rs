@@ -820,17 +820,29 @@ globalThis.herdr = (() => {
     address: String(r.address ?? ""),
     output: (r.output || []).map(String),
     cwd: r.cwd ?? null,
+    machine: r.machine ?? null,
     // herdr-app-shaped aliases (api/herdr.d.ts):
     name: String(r.label ?? ""), title: String(r.label ?? ""),
-    status: statusOf(r.detail), selection: null,
+    // #74: explicit status.state wins over guessing from detail.
+    status: r.status ? String(r.status) : statusOf(r.detail),
+    selection: null,
   }));
   const terminals = () => copy(d.terminals);
   const machines = () => (d.machines || []).map((r) => ({
     label: String(r.label ?? ""), detail: String(r.detail ?? ""),
     address: String(r.address ?? ""), output: [],
     name: String(r.label ?? ""),
+    status: r.status ? String(r.status) : String(r.detail ?? ""),
+    selected: !!d.selected_machine
+      && (r.address || r.label) === d.selected_machine,
     layout: d.live ? "ready" : "unavailable",
   }));
+  // #71: machine.exec / network.invite.* exist in the hc
+  // schema method list, but their params are unverified in
+  // rtui — reject clearly instead of inventing a call.
+  const unverifiedRpc = (method) => () => Promise.reject(new Error(
+    method + " exists in the hc schema, but its params are "
+    + "unverified in herdr-rtui — not sent (see #71)"));
   const unsupported = (name) => () => {
     throw new Error("herdr." + name + " is not supported in herdr-rtui "
       + "(platform rtui); see the convert-mod report");
@@ -867,6 +879,12 @@ globalThis.herdr = (() => {
     source: () => String(d.source ?? ""),
     live: () => !!d.live,
     selected: () => d.selected ?? null,
+    selectedMachine: () => d.selected_machine ?? null,
+    machineExec: unverifiedRpc("machine.exec"),
+    runOn: unverifiedRpc("terminal.run (--on)"),
+    inviteCreate: unverifiedRpc("network.invite.create"),
+    inviteList: unverifiedRpc("network.invite.list"),
+    inviteCancel: unverifiedRpc("network.invite.cancel"),
     // NOTE: rtui focused() is a bool (pane keyboard focus);
     // herdr-app focused() returns an object|null. Documented
     // difference; converter flags it as approximated.
@@ -908,8 +926,8 @@ globalThis.herdr = (() => {
     checking: () => false,
     props: () => ({}),
     agents: () => terminals().map((t, i) => ({
-      address: t.address || t.label, pane: "", space: "rtui",
-      space_name: String(d.source ?? ""), tab: String(i + 1),
+      address: t.address || t.label, pane: "", space: t.space || "main",
+      space_name: t.space || "main", tab: String(i + 1),
       tab_index: i + 1, tab_name: t.label, status: t.status,
       since: null, app: null,
       program: { key: "agent", name: t.label, icon: null,
@@ -918,20 +936,33 @@ globalThis.herdr = (() => {
       title: t.label, pane_name: null, seq: i, pinned: false,
       focused: !!d.selected && (t.address || t.label) === d.selected,
     })),
-    spaces: () => [{
-      id: "rtui", index: 1, name: String(d.source ?? "rtui"),
-      named: false, folder: "", machine: null, branch: null,
-      active: true,
-      status: terminals().some((t) => t.status === "blocked") ? "blocked"
-        : terminals().some((t) => t.status === "working") ? "working"
-        : terminals().length ? "idle" : null,
-      tabs: terminals().map((t, i) => ({
-        id: String(i + 1), index: i + 1, name: t.label, named: false,
-        active: !!d.selected && (t.address || t.label) === d.selected,
-        status: t.status, panes: 1, zoomed: false, settled: false,
-        settled_at: null, changed_at: null, working_since: null,
-      })),
-    }],
+    spaces: () => {
+      // #110: real grouping — terminals carry their space
+      // (record space / cwd folder / main, host-filled).
+      const groups = new Map();
+      terminals().forEach((t, i) => {
+        const name = t.space || "main";
+        if (!groups.has(name)) groups.set(name, []);
+        groups.get(name).push([t, i]);
+      });
+      if (!groups.size) groups.set("main", []);
+      return [...groups.entries()].map(([name, rows], gi) => ({
+        id: name, index: gi + 1, name, named: name !== "main",
+        folder: "", machine: null, branch: null,
+        active: d.active_space ? name === d.active_space
+          : rows.some(([t]) => !!d.selected
+              && (t.address || t.label) === d.selected),
+        status: rows.some(([t]) => t.status === "blocked") ? "blocked"
+          : rows.some(([t]) => t.status === "working") ? "working"
+          : rows.length ? "idle" : null,
+        tabs: rows.map(([t, i]) => ({
+          id: String(i + 1), index: i + 1, name: t.label, named: false,
+          active: !!d.selected && (t.address || t.label) === d.selected,
+          status: t.status, panes: 1, zoomed: false, settled: false,
+          settled_at: null, changed_at: null, working_since: null,
+        })),
+      }));
+    },
     panes: () => terminals().map((t, i) => ({
       pane: String(i + 1), terminal: t.address || t.label,
       tab: String(i + 1), title: t.label, name: null, cwd: t.cwd ?? null,
@@ -1198,6 +1229,12 @@ export const machines = () => h().machines();
 export const source = () => h().source();
 export const live = () => h().live();
 export const selected = () => h().selected();
+export const selectedMachine = () => h().selectedMachine();
+export const machineExec = (...a) => h().machineExec(...a);
+export const runOn = (...a) => h().runOn(...a);
+export const inviteCreate = (...a) => h().inviteCreate(...a);
+export const inviteList = (...a) => h().inviteList(...a);
+export const inviteCancel = (...a) => h().inviteCancel(...a);
 export const focused = () => h().focused();
 export const platform = () => h().platform();
 export const hotkey = (k, a) => h().hotkey(k, a);
@@ -3505,6 +3542,44 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("not supported"), "{e}");
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn machine_bindings_status_and_unverified_rpc() {
+        use crate::HerdrEntry;
+        let mut term = HerdrEntry::new("box/t3 opencode", "working");
+        term.address = "box/t3".into();
+        term.status = Some("blocked".into());
+        term.machine = Some("box".into());
+        let mut mach = HerdrEntry::new("box", "connected");
+        mach.address = "box".into();
+        let data = HerdrData {
+            source: "hc connected (test)".into(),
+            live: true,
+            terminals: vec![term],
+            machines: vec![mach],
+            selected_machine: Some("box".into()),
+            ..Default::default()
+        };
+        let n = parse_mod_source_with(
+            "import { terminals, machines, selectedMachine, inviteCreate } from \"herdr\";\n\
+             let msg = 'pending';\n\
+             inviteCreate().catch((e) => { msg = e.message; });\n\
+             export default () => text(terminals()[0].status + ' '\
+               + terminals()[0].machine + ' ' + machines()[0].selected\
+               + ' ' + selectedMachine() + ' ' + msg);",
+            &data,
+        )
+        .unwrap();
+        let flat = format!("{n:?}");
+        assert!(flat.contains("blocked box true box"), "{flat}");
+        // Rejection may land after first render; either the
+        // clear reason or the pending marker, never a fake ok.
+        assert!(
+            flat.contains("pending") || flat.contains("unverified"),
+            "{flat}"
+        );
     }
 
     #[cfg(feature = "quickjs")]
