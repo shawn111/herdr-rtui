@@ -959,12 +959,27 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
 /// how to fix it — a status-bar hint alone read as "can't
 /// type / no shell" with no remedy. Ends with a labelled
 /// demo prompt; typing echoes, nothing is sent.
-fn no_shell_output(reason: &str, remedy: &[&str]) -> Vec<String> {
+/// Where a fresh user gets hc (#112): the remedy must name
+/// the download, not just say "install hc".
+pub const HC_DOWNLOAD_URL: &str = "https://herdr.dev/";
+pub const HC_MANIFEST_URL: &str = "https://releases.herdr.dev/core/latest.json";
+
+fn install_hc_remedy() -> Vec<String> {
+    vec![
+        format!("Fix: download hc (herdr-core) from {HC_DOWNLOAD_URL}"),
+        "     and put `hc` on PATH (or beside herdr-rtui, or in".into(),
+        "     ~/.local/bin), or set \"hc_path\" in settings.json /".into(),
+        "     $HC_BIN to the hc binary, then restart herdr-rtui".into(),
+        "     (it auto-launches hc + a shell; no --demo needed).".into(),
+    ]
+}
+
+fn no_shell_output(reason: &str, remedy: &[String]) -> Vec<String> {
     let mut lines = vec![
         "(demo — no real shell: hc is not connected)".to_string(),
         reason.to_string(),
     ];
-    lines.extend(remedy.iter().map(|s| s.to_string()));
+    lines.extend(remedy.iter().cloned());
     lines.extend([
         "Diagnose: herdr-rtui --check".to_string(),
         "".to_string(),
@@ -978,28 +993,21 @@ fn no_shell_output(reason: &str, remedy: &[&str]) -> Vec<String> {
 /// remedy ride in `source` so tab/status bars cannot show a
 /// bare, unexplained "demo", and in the terminal pane (#90).
 fn missing_hc_snapshot(diagnostic: Vec<String>, any_socket_existed: bool) -> Snapshot {
-    let (reason, remedy): (&str, &[&str]) = if any_socket_existed {
+    let (reason, remedy): (&str, Vec<String>) = if any_socket_existed {
         (
             "hc socket found but not answering — start/restart hc or set HC_SOCKET",
-            &[
-                "Fix: restart hc (hc server status), or point rtui at the",
-                "     right socket (HC_SOCKET / --socket / --session),",
-                "     then restart herdr-rtui.",
+            vec![
+                "Fix: restart hc (hc server status), or point rtui at the".into(),
+                "     right socket (HC_SOCKET / --socket / --session),".into(),
+                "     then restart herdr-rtui.".into(),
             ],
         )
     } else {
-        (
-            "hc not found — no hc socket answered",
-            &[
-                "Fix: install hc (herdr-core) so `hc` is on PATH, or set",
-                "     \"hc_path\" in settings.json / $HC_BIN to the hc binary,",
-                "     then restart herdr-rtui (it auto-launches hc + a shell).",
-            ],
-        )
+        ("hc not found — no hc socket answered", install_hc_remedy())
     };
     let mut snap = demo_snapshot(reason);
     if let Some(first) = snap.terminals.first_mut() {
-        first.output = no_shell_output(reason, remedy);
+        first.output = no_shell_output(reason, &remedy);
     }
     snap.diagnostic = diagnostic;
     snap.hc_missing = true;
@@ -1144,12 +1152,16 @@ fn resolve_binary(candidate: &Path, path_var: Option<&str>) -> Option<PathBuf> {
 /// not silently fall through to a different binary — the user
 /// named that one, so report not-found and let them fix it.
 pub fn find_hc_binary(configured: Option<&Path>) -> Option<PathBuf> {
-    find_hc_binary_from(configured, &|v| std::env::var(v).ok())
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    find_hc_binary_from(configured, &|v| std::env::var(v).ok(), exe_dir.as_deref())
 }
 
 fn find_hc_binary_from(
     configured: Option<&Path>,
     get: &dyn Fn(&str) -> Option<String>,
+    exe_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let path_var = get("PATH");
     if let Some(p) = configured {
@@ -1158,7 +1170,25 @@ fn find_hc_binary_from(
     if let Some(p) = get("HC_BIN").filter(|v| !v.is_empty()) {
         return resolve_binary(Path::new(&p), path_var.as_deref());
     }
-    resolve_binary(Path::new("hc"), path_var.as_deref())
+    if let Some(found) = resolve_binary(Path::new("hc"), path_var.as_deref()) {
+        return Some(found);
+    }
+    // #112 fresh install: hc downloaded beside herdr-rtui, or
+    // to ~/.local/bin (often not on PATH in a fresh shell),
+    // must still auto-launch instead of landing in demo.
+    // Deliberately NOT ./hc in the cwd (untrusted directory).
+    // The upstream tarball ships the binary as `herdr-core`,
+    // not `hc` (#112) — accept both names in both places.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("hc"));
+        candidates.push(dir.join("herdr-core"));
+    }
+    if let Some(home) = get("HOME").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(&home).join(".local/bin/hc"));
+        candidates.push(PathBuf::from(home).join(".local/bin/herdr-core"));
+    }
+    candidates.into_iter().find(|p| is_executable(p))
 }
 
 /// The shell for the default terminal: $SHELL when set (used
@@ -1356,14 +1386,7 @@ fn auto_launch_demo(mut diagnostic: Vec<String>, note: String, reason: String) -
     let mut snap = demo_snapshot(&reason);
     // #90: remedy in the pane the user is trying to type in.
     if let Some(first) = snap.terminals.first_mut() {
-        first.output = no_shell_output(
-            &reason,
-            &[
-                "Fix: install hc (herdr-core) so `hc` is on PATH, or set",
-                "     \"hc_path\" in settings.json / $HC_BIN to the hc binary,",
-                "     then restart herdr-rtui (it auto-launches hc + a shell).",
-            ],
-        );
+        first.output = no_shell_output(&reason, &install_hc_remedy());
     }
     snap.diagnostic = diagnostic;
     snap.hc_missing = true;
@@ -1493,7 +1516,8 @@ mod tests {
         // remedy + labelled demo prompt.
         let pane = s.terminals[0].output.join("\n");
         assert!(pane.contains("no real shell"), "{pane}");
-        assert!(pane.contains("install hc"), "{pane}");
+        assert!(pane.contains("download hc"), "{pane}");
+        assert!(pane.contains(HC_DOWNLOAD_URL), "{pane}");
         assert!(pane.contains("hc_path"), "{pane}");
         assert!(pane.contains("herdr-rtui --check"), "{pane}");
         assert!(pane.contains("only echoes (demo)"), "{pane}");
@@ -1987,9 +2011,9 @@ use std::io::{BufReader, Write};
             move |var: &str| pairs.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone())
         };
         // Configured path wins; bare name searches PATH.
-        assert_eq!(find_hc_binary_from(Some(&bin), &get(&[])), Some(bin.clone()));
+        assert_eq!(find_hc_binary_from(Some(&bin), &get(&[]), None), Some(bin.clone()));
         assert_eq!(
-            find_hc_binary_from(None, &get(&[("PATH", dir.to_str().unwrap())])),
+            find_hc_binary_from(None, &get(&[("PATH", dir.to_str().unwrap())]), None),
             Some(bin.clone())
         );
         // $HC_BIN beats PATH; explicit-but-missing does not fall through.
@@ -1997,16 +2021,30 @@ use std::io::{BufReader, Write};
             find_hc_binary_from(None, &get(&[
                 ("HC_BIN", bin.to_str().unwrap()),
                 ("PATH", "/nonexistent"),
-            ])),
+            ]), None),
             Some(bin.clone())
         );
         assert_eq!(
             find_hc_binary_from(Some(Path::new("/nonexistent/hc")), &get(&[
                 ("PATH", dir.to_str().unwrap()),
-            ])),
+            ]), Some(&dir)),
             None
         );
-        assert_eq!(find_hc_binary_from(None, &get(&[("PATH", "/nonexistent")])), None);
+        assert_eq!(find_hc_binary_from(None, &get(&[("PATH", "/nonexistent")]), None), None);
+        // #112: beside the rtui binary / ~/.local/bin, PATH or not.
+        assert_eq!(
+            find_hc_binary_from(None, &get(&[("PATH", "/nonexistent")]), Some(&dir)),
+            Some(bin.clone())
+        );
+        let home = dir.join("home");
+        let local_bin = fake_hc(&home.join(".local/bin"), "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            find_hc_binary_from(None, &get(&[
+                ("PATH", "/nonexistent"),
+                ("HOME", home.to_str().unwrap()),
+            ]), None),
+            Some(local_bin)
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
