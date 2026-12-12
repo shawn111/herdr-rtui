@@ -3,6 +3,19 @@
 ## Unreleased
 
 ### Added
+- `scripts/verify-real.sh` anti-fake gate + critic pass in
+  AGENTS.md: stub markers in production code, both test
+  suites (QuickJS and no-QuickJS), missing-`HC_SOCKET`
+  `--check` must fail nonzero (below), labelled demo
+  snapshot, and self-review — any FAIL blocks the PR.
+  Claims need evidence; anything not run is `UNVERIFIED:`.
+
+### Fixed
+- `--check` with an explicitly named hc socket (`--socket`,
+  config `socket`, or `$HC_SOCKET`) that does not answer now
+  exits nonzero (`check: failed … demo data is not a pass`)
+  instead of passing on labelled demo data. No explicit
+  socket: demo fallback unchanged, exit 0, labelled demo.
 - Real tabs (#97), like herdr-app: default `1 main` tab in
   the tab bar, click a tab to switch, `prefix+c` new tab
   (spawns a shell terminal), `prefix+n`/`p` cycle,

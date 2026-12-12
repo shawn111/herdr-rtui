@@ -14,9 +14,18 @@ Run it on every PR, before every release, and after any live bug
 report (a live bug means the loop missed something — add a check).
 
 ```sh
+sh scripts/verify-real.sh                     # anti-fake hard gate
 python3 scripts/self-review.py --build        # real run + nonsense checks
 python3 scripts/self-review.py --json         # machine-readable
 ```
+
+`verify-real.sh` gates what self-review alone didn't: stub markers
+in production code, both test suites (QuickJS and no-QuickJS),
+`HC_SOCKET=<missing> --check` failing nonzero instead of passing on
+demo data, a labelled demo snapshot, then self-review itself. After
+the gate, do the critic pass (AGENTS.md): evidence per claim, an
+explicit `UNVERIFIED:` list for anything not run, and a
+self-critique naming what could still be nonsense.
 
 1. **Real run.** The script runs the actual binary: `--version`,
    `--help`, unknown flag, `--check --demo`, `--snapshot --demo`, and

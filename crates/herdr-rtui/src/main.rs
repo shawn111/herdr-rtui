@@ -1268,18 +1268,42 @@ fn check(args: &Args) -> Result<(), String> {
     // Config errors fail --check (#36): scripts/CI must be able
     // to detect a broken config from the exit code alone. The
     // TUI itself stays lenient (falls back, never crashes).
+    // An explicitly named hc socket (--socket, config socket,
+    // $HC_SOCKET) that does not answer also fails --check:
+    // the caller asked for that real core, so demo data must
+    // never pass as success (verify-real gate). Without an
+    // explicit socket, demo fallback stays exit 0, labelled.
     let errors = &args.cfg.report.errors;
-    if errors.is_empty() {
+    let explicit_missing = if args.demo || snap.live {
+        None
+    } else {
+        args.cfg
+            .socket
+            .clone()
+            .or_else(|| {
+                std::env::var_os("HC_SOCKET")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+    };
+    if errors.is_empty() && explicit_missing.is_none() {
         let _ = writeln!(out, "check: ok");
         print_text(&out);
         Ok(())
     } else {
-        let _ = writeln!(out, "check: failed ({} config error(s))", errors.len());
+        let mut reasons = Vec::new();
+        if !errors.is_empty() {
+            reasons.push(format!("{} config error(s)", errors.len()));
+        }
+        if let Some(sock) = &explicit_missing {
+            reasons.push(format!(
+                "explicit hc socket {} not answering (demo data is not a pass)",
+                sock.display()
+            ));
+        }
+        let _ = writeln!(out, "check: failed ({})", reasons.join("; "));
         print_text(&out);
-        Err(format!(
-            "{} config error(s); see 'config error:' lines above",
-            errors.len()
-        ))
+        Err(format!("{}; see lines above", reasons.join("; ")))
     }
 }
 
@@ -3539,6 +3563,32 @@ mod tests {
         };
         let err = check(&args).unwrap_err();
         assert!(err.contains("config error"), "{err}");
+    }
+
+    #[test]
+    fn check_fails_on_explicit_missing_hc_socket() {
+        // Verify-real: naming a socket means "that real core";
+        // if it does not answer, --check must fail, not pass
+        // on labelled demo data. --demo stays an explicit,
+        // honest choice and still passes.
+        let mut cfg = config::Config::default();
+        cfg.socket = Some(PathBuf::from(
+            "/tmp/herdr-rtui-verify-real-missing.sock",
+        ));
+        let args = Args {
+            mod_path: Some(PathBuf::from("../../mods/example-json/mod.js")),
+            demo: false,
+            check: true,
+            snapshot: false,
+            report_issue: false,
+            overrides: config::Overrides { no_config: true, ..Default::default() },
+            cfg: cfg.clone(),
+        };
+        let err = check(&args).unwrap_err();
+        assert!(err.contains("explicit hc socket"), "{err}");
+        assert!(err.contains("not answering"), "{err}");
+        let demo_args = Args { demo: true, cfg, ..args };
+        check(&demo_args).unwrap();
     }
 
     #[cfg(feature = "quickjs")]

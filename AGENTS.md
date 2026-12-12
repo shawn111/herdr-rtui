@@ -18,8 +18,35 @@ Demo-good is not good. Before opening a PR and before any release, run
 the real binary and look at it like a user — see `docs/self-review.md`:
 
 ```sh
+sh scripts/verify-real.sh               # anti-fake gate (below)
 python3 scripts/self-review.py --build   # real run + nonsense checks
 ```
+
+`scripts/verify-real.sh` is the hard gate; any FAIL blocks the PR:
+no stub markers (`todo!`/`unimplemented!`/TODO/FIXME) in production
+code outside the documented intentional stubs, `cargo test
+--workspace`, `cargo test --no-default-features` (no-QuickJS path),
+`HC_SOCKET=<missing> --check` exits nonzero and never passes on demo
+data, `--snapshot --demo` renders labelled demo, and self-review.py.
+
+### Critic pass (required before claiming done)
+
+After the gate, review your own change like a hostile critic, and
+put the result in the PR / how-why comment:
+
+- **Evidence per claim.** Every claim ("fixed", "works", "live")
+  names the command/output/screenshot/cast that proves it. A claim
+  with no evidence is deleted or downgraded — never left standing.
+- **UNVERIFIED list.** Anything not actually run is labelled
+  `UNVERIFIED:` with why (no live hc here, other OS not run,
+  browser not opened). Demo/mock/fake-hc proof never upgrades a
+  live claim. Silence about a gap reads as a claim — list it.
+- **Self-critique.** Name what could still be nonsense: the frame
+  you didn't look at, the path the script doesn't exercise, the
+  doc that may now be stale. Fix it, file it, or accept it in
+  Limits with a reason.
+- If the critic pass finds a gap the gate missed, the fix adds a
+  gate/self-review check for it in the same PR.
 
 - Every `FAIL` blocks the PR. Every `WARN` is fixed, filed as its own
   issue, or explicitly accepted in the PR's Limits — never silently
