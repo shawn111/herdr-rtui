@@ -403,10 +403,12 @@ pub struct Config {
     pub palette: Palette,
     pub sidebar_width: u16,
     pub sidebar_visible: bool,
-    /// Main-area split (rtui extension): percent of the main
-    /// pane height given to the mod pane; 65 (default) =
-    /// mod over terminal-output, 100 = no split, 20..=80 split.
-    /// Drag the separator or use `{` / `}` to change it.
+    /// Main-area split (rtui extension): 0 (default, #70) =
+    /// one-line mod strip over the terminal pane (terminal
+    /// gets the rest, largest area); 15..=80 = percent of
+    /// main height for the mod pane; 100 = no split (mod
+    /// fills the main area). Drag the separator or use
+    /// `{` / `}` to expand/shrink it.
     pub main_split: u16,
     /// Where mouse/keyboard resize persists `sidebar_width` /
     /// `main_split`: the `--config` file if given, else the
@@ -455,7 +457,7 @@ impl Default for Config {
             palette: Palette::default(),
             sidebar_width: 22,
             sidebar_visible: true,
-            main_split: 35,
+            main_split: 0,
             persist_path: None,
             border_style: BorderStyle::Rounded,
             padding: 0,
@@ -560,7 +562,7 @@ fn rtui_home_from(over: &Overrides, get: &dyn Fn(&str) -> Option<String>) -> Pat
 const APPLIED_KEYS: &[&str] = &[
     "theme", "appearance", "colors", "layout", "mod", "session", "socket",
     "sidebar_width", "hotkeys", "prefix", "border_style", "padding",
-    "show_tab_bar", "show_status_bar", "main_split",
+    "show_tab_bar", "show_status_bar", "main_split", "layout_version",
     "auto_launch_hc", "hc_path",
 ];
 const RECOGNIZED_KEYS: &[&str] = &[
@@ -1018,16 +1020,32 @@ impl Config {
             self.sidebar_width = (w as u16).clamp(16, 60);
         }
         if let Some(v) = settings.get("main_split") {
+            // Migration (#70): pre-0.2.5 defaults (65, then 35)
+            // were auto-persisted on any resize, so a saved
+            // 35/65 with no layout_version is almost certainly
+            // that old default, not a choice — migrate it to
+            // the one-line strip (0). Any other saved value
+            // wins; persist_layout stamps layout_version 2, so
+            // deliberately re-choosing 35/65 afterwards sticks.
+            let layout_version = settings
+                .get("layout_version")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
             match v.as_u64() {
-                // 100 = no split; a split clamps to 20..=80.
+                Some(0) => self.main_split = 0,
                 Some(100) => self.main_split = 100,
-                Some(p) => {
-                    self.main_split = (p as u16).clamp(20, 80);
+                Some(35 | 65) if layout_version < 2 => {
+                    self.main_split = 0;
+                    self.report.applied.push(
+                        "main_split migrated to 0 (one-line mod strip, #70)".into(),
+                    );
                 }
-                None => self
-                    .report
-                    .errors
-                    .push("main_split must be a number (20-80 or 100); falling back to 100".into()),
+                Some(p) => {
+                    self.main_split = (p as u16).clamp(15, 80);
+                }
+                None => self.report.errors.push(
+                    "main_split must be a number (0, 15-80 or 100); ignoring".into(),
+                ),
             }
         }
         if let Some(p) = settings.get("prefix").and_then(|v| v.as_str()) {
@@ -1196,6 +1214,8 @@ impl Config {
         };
         map.insert("sidebar_width".into(), Value::from(sidebar_width));
         map.insert("main_split".into(), Value::from(main_split));
+        // Stamp so the #70 old-default migration runs once.
+        map.insert("layout_version".into(), Value::from(2));
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -1396,7 +1416,7 @@ mod tests {
         // Tight default: 0 padding, narrower sidebar.
         assert_eq!(Config::default().padding, 0);
         assert_eq!(Config::default().sidebar_width, 22);
-        assert_eq!(Config::default().main_split, 35);
+        assert_eq!(Config::default().main_split, 0, "one-line mod strip (#70)");
         let app = tmp("pad-app");
         let rtui = tmp("pad-rtui");
         write(&rtui.join("settings.json"), r#"{"padding":1}"#);
@@ -1575,10 +1595,17 @@ mod tests {
     fn main_split_and_persist_layout() {
         let app = tmp("split-app");
         let rtui = tmp("split-rtui");
+        // #70 migration: old auto-persisted default 65 (no
+        // layout_version) becomes the one-line strip; the
+        // same value stamped layout_version 2 wins as saved.
         write(&rtui.join("settings.json"), r#"{"theme":"moss","main_split":65}"#);
         let over = Overrides { app_home: Some(app.clone()), rtui_home: Some(rtui.clone()), ..Default::default() };
+        assert_eq!(Config::load(&over).main_split, 0, "old default migrates");
+        write(&rtui.join("settings.json"), r#"{"theme":"moss","main_split":35}"#);
+        assert_eq!(Config::load(&over).main_split, 0, "35 was the 0.2.4 default");
+        write(&rtui.join("settings.json"), r#"{"theme":"moss","main_split":65,"layout_version":2}"#);
         let cfg = Config::load(&over);
-        assert_eq!(cfg.main_split, 65);
+        assert_eq!(cfg.main_split, 65, "saved value wins after migration");
         assert!(!cfg.report.unknown.contains(&"main_split".to_string()));
         assert_eq!(cfg.persist_path, Some(rtui.join("settings.json")));
         // Persist merges, preserving other keys.
@@ -1587,6 +1614,7 @@ mod tests {
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["sidebar_width"], 34);
         assert_eq!(v["main_split"], 50);
+        assert_eq!(v["layout_version"], 2, "persist stamps migration version");
         assert_eq!(v["theme"], "moss", "other keys preserved: {text}");
         // Reload sees the persisted layout.
         let cfg = Config::load(&over);
@@ -1596,6 +1624,8 @@ mod tests {
         assert_eq!(Config::load(&over).main_split, 80);
         write(&rtui.join("settings.json"), r#"{"main_split":100}"#);
         assert_eq!(Config::load(&over).main_split, 100);
+        write(&rtui.join("settings.json"), r#"{"main_split":0}"#);
+        assert_eq!(Config::load(&over).main_split, 0, "one-line strip");
         // --no-config: session-only, persist refuses with reason.
         let over = Overrides { no_config: true, ..over };
         let cfg = Config::load(&over);
