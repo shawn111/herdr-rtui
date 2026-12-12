@@ -58,6 +58,25 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// tarball with no repo checkout. Source of truth is the file.
 const SKILL: &str = include_str!("../../../skills/herdr-rtui/SKILL.md");
 
+/// Embedded example mod (issue #62): last-resort default when no
+/// `mods/example/` is found in the cwd, next to the binary
+/// (npm/archive layout), one level up, or in a config home — a
+/// bare binary copied somewhere alone still starts. QuickJS
+/// builds embed the shipped example mod itself; compiler-free
+/// builds embed its JSON-tree equivalent (imports need QuickJS).
+#[cfg(feature = "quickjs")]
+const EMBEDDED_EXAMPLE_MOD: &str = include_str!("../../../mods/example/mod.js");
+#[cfg(not(feature = "quickjs"))]
+const EMBEDDED_EXAMPLE_MOD: &str = r#"export default {
+  "type": "v_flex",
+  "gap": 1,
+  "children": [
+    { "type": "text", "text": "herdr-rtui — character cells, no GPU (embedded example mod)" },
+    { "type": "paragraph", "text": "No mods/example/ found next to the binary or in a config home; showing the embedded fallback. Tab switch pane, Enter terminal, Esc back." },
+    { "type": "pty_pane", "weight": 5 }
+  ]
+};"#;
+
 fn usage() -> &'static str {
     r#"herdr-rtui — Ratatui client for herdr-core (hc)
 Character cells only: no GPU, works over SSH. Connects to an
@@ -72,8 +91,11 @@ USAGE:
   herdr-rtui --snapshot [OPTIONS]   one 100x30 frame as text, exit
 
 RUN:
-  --mod <path>      mod.js to render (default: config mod,
-                    else first discovered mod, else mods/example/mod.js)
+  --mod <path|name> mod.js to render, or a bundled/installed mod
+                    name (default: config mod, else first
+                    discovered mod, else mods/example/mod.js
+                    from cwd / next to the binary / config
+                    homes, else the embedded example mod)
   --demo            force demo data (ignore any hc socket,
                     never auto-launch)
   --auto-launch     auto-launch hc at TUI startup if no socket
@@ -177,12 +199,87 @@ struct Args {
     cfg: config::Config,
 }
 
+/// Where the mod to render comes from (issue #62).
+enum ModSource {
+    File(PathBuf),
+    /// No mod file found anywhere; embedded example source.
+    Embedded,
+}
+
 impl Args {
+    /// Resolve the mod to render. Explicit `--mod <path>` is used
+    /// as-is (a missing explicit path still errors, so typos are
+    /// visible); `--mod <name>` and the config/discovered default
+    /// resolve through cwd, `<exe_dir>/mods/` (npm/archive
+    /// layout), `<exe_dir>/../mods/`, then the config homes.
+    /// The plain default is the example mod through the same
+    /// search, and if nothing exists anywhere the embedded
+    /// example mod is used instead of crashing on a missing
+    /// `mods/example/mod.js` (the npm-install-from-any-cwd case).
+    fn mod_source(&self) -> ModSource {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let exe = config::exe_dir();
+        let named = |name: &str| {
+            config::resolve_named_mod(
+                name,
+                &cwd,
+                exe.as_deref(),
+                &self.cfg.rtui_home,
+                &self.cfg.app_home,
+            )
+            .map(|found| {
+                // Keep cwd hits relative (mods/example/mod.js)
+                // for the pane title / --check label.
+                found
+                    .strip_prefix(&cwd)
+                    .map(|rel| rel.to_path_buf())
+                    .unwrap_or(found)
+            })
+        };
+        if let Some(p) = &self.mod_path {
+            // Bare name (no path separator, no extension): a
+            // bundled/installed mod name, e.g. --mod report-issue.
+            let bare = p.components().count() == 1 && p.extension().is_none();
+            if bare {
+                if let Some(found) = p.to_str().and_then(named) {
+                    return ModSource::File(found);
+                }
+            }
+            return ModSource::File(p.clone());
+        }
+        if let Some(p) = &self.cfg.default_mod {
+            if p.exists() {
+                return ModSource::File(p.clone());
+            }
+            // Config named a mod that is not installed anywhere
+            // we can see: try the example search, then embedded,
+            // rather than exiting on a missing file.
+        }
+        match named("example") {
+            Some(found) => ModSource::File(found),
+            None => ModSource::Embedded,
+        }
+    }
+
+    /// Display label for the resolved mod (check/report/title).
     fn mod_path(&self) -> PathBuf {
-        self.mod_path
-            .clone()
-            .or_else(|| self.cfg.default_mod.clone())
-            .unwrap_or_else(|| PathBuf::from("mods/example/mod.js"))
+        match self.mod_source() {
+            ModSource::File(p) => p,
+            ModSource::Embedded => {
+                PathBuf::from("mods/example/mod.js (embedded)")
+            }
+        }
+    }
+
+    fn watcher(&self, data: HerdrData) -> Result<ModWatcher, String> {
+        match self.mod_source() {
+            ModSource::File(p) => ModWatcher::new_with(p, data),
+            ModSource::Embedded => ModWatcher::new_embedded(
+                PathBuf::from("mods/example/mod.js (embedded)"),
+                EMBEDDED_EXAMPLE_MOD,
+                data,
+            ),
+        }
     }
     /// Plain probe: --check / --snapshot. Never launches hc.
     fn snapshot(&self) -> hc::Snapshot {
@@ -786,7 +883,7 @@ fn check(args: &Args) -> Result<(), String> {
     let app = App::default();
     refresh_output(&mut snap, app.selected);
     let mod_path = args.mod_path();
-    let watcher = ModWatcher::new_with(mod_path.clone(), herdr_data(&snap, &app, &args))?;
+    let watcher = args.watcher(herdr_data(&snap, &app, &args))?;
     use std::fmt::Write as _;
     let mut out = String::new();
     let _ = writeln!(out, "herdr-rtui {VERSION} --check");
@@ -1378,9 +1475,22 @@ fn draw_tab_bar(f: &mut Frame, area: ratatui::layout::Rect, snap: &hc::Snapshot,
     );
 }
 
-/// The terminal input line, drawn as the last row *inside*
-/// the terminal/output pane (#58) — prompt, text, and a
-/// reversed-video cursor — never in the bottom status bar.
+/// Row for the input line inside the output pane: directly
+/// under the last output line, never separated by blank rows
+/// (#58 follow-up). When output fills the pane, the last
+/// interior row is reserved for input and output scrolls.
+fn input_row_y(inner: ratatui::layout::Rect, output_len: usize) -> Option<u16> {
+    if inner.height == 0 {
+        return None;
+    }
+    let shown = output_len.min(inner.height.saturating_sub(1) as usize);
+    Some(inner.y + shown as u16)
+}
+
+/// The terminal input line, drawn *inside* the
+/// terminal/output pane directly under the output (#58) —
+/// prompt, text/placeholder, and a reversed-video cursor —
+/// never in the bottom status bar.
 /// Long lines scroll horizontally to keep the cursor visible.
 /// Returns the cursor cell (for the real terminal cursor)
 /// when the pane is focused.
@@ -1396,7 +1506,12 @@ fn draw_input_row(
     let focused = app.focused();
     let accent = color(&cfg.palette.accent);
     let fg = color(&cfg.palette.foreground);
-    let bg = color(&cfg.palette.background);
+    // Focused: accent-tinted row so the input is unmissable.
+    let bg = if focused {
+        color(&cfg.palette.selection)
+    } else {
+        color(&cfg.palette.background)
+    };
     let prompt_style = if focused {
         Style::default().fg(accent).bg(bg).add_modifier(Modifier::BOLD)
     } else {
@@ -1409,6 +1524,23 @@ fn draw_input_row(
     let avail = (area.width as usize).saturating_sub(2).max(1);
     let start = if cursor >= avail { cursor + 1 - avail } else { 0 };
     let mut spans = vec![Span::styled("> ", prompt_style)];
+    if chars.is_empty() {
+        // Visible placeholder instead of a bare ">" (#58).
+        let hint = "type command, Enter send";
+        let take = hint.chars().take(avail).collect::<String>();
+        spans.push(Span::styled(
+            take,
+            Style::default()
+                .fg(if focused { accent } else { color(&cfg.palette.dim) })
+                .bg(bg)
+                .add_modifier(Modifier::ITALIC),
+        ));
+        f.render_widget(
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
+            area,
+        );
+        return focused.then_some((area.x + 2, area.y));
+    }
     let before: String = chars[start..cursor].iter().collect();
     if !before.is_empty() {
         spans.push(Span::styled(before, text_style));
@@ -1552,19 +1684,16 @@ fn draw(
             .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.background)));
         let inner = block.inner(output_area);
         f.render_widget(block, output_area);
-        // Last interior row is the input line (#58); output
-        // scrolls in the rows above it.
-        let (output_rows, input_row) = if inner.height >= 2 {
-            (
-                ratatui::layout::Rect { height: inner.height - 1, ..inner },
-                Some(ratatui::layout::Rect {
-                    y: inner.y + inner.height - 1,
-                    height: 1,
-                    ..inner
-                }),
-            )
-        } else {
-            (inner, None)
+        // Input sits directly under the last output line
+        // (#58 follow-up): no blank gap. Output scrolls in
+        // the rows above it, reserving one row for input.
+        let output_len = term.map(|t| t.output.len()).unwrap_or(0);
+        let (output_rows, input_row) = match input_row_y(inner, output_len) {
+            Some(y) if inner.height >= 2 => (
+                ratatui::layout::Rect { height: y - inner.y, ..inner },
+                Some(ratatui::layout::Rect { y, height: 1, ..inner }),
+            ),
+            _ => (inner, None),
         };
         let lines: Vec<Line> = term
             .map(|t| {
@@ -1690,7 +1819,7 @@ fn snapshot(args: &Args) -> Result<(), String> {
     let mut snap = args.snapshot();
     let app = App::default();
     refresh_output(&mut snap, app.selected);
-    let watcher = ModWatcher::new_with(args.mod_path(), herdr_data(&snap, &app, &args))?;
+    let watcher = args.watcher(herdr_data(&snap, &app, &args))?;
     let backend = ratatui::backend::TestBackend::new(100, 30);
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
     let mut hitboxes = Vec::new();
@@ -1750,7 +1879,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
     let mut app = App::default();
     app.clamp(snap.terminals.len());
     refresh_output(&mut snap, app.selected);
-    let mut watcher = ModWatcher::new_with(args.mod_path(), herdr_data(&snap, &app, &args))?;
+    let mut watcher = args.watcher(herdr_data(&snap, &app, &args))?;
     let mut hitboxes: Vec<Hitbox> = Vec::new();
     let mut last_action: Option<String> = None;
     // terminal.send results arrive here (sent off-thread: hc may
@@ -2585,6 +2714,22 @@ mod tests {
     }
 
     #[test]
+    fn embedded_example_mod_fallback_loads() {
+        // #62: no mods/ anywhere -> embedded source, no error,
+        // and set_data (static re-evaluate) keeps working.
+        let mut w = ModWatcher::new_embedded(
+            PathBuf::from("mods/example/mod.js (embedded)"),
+            EMBEDDED_EXAMPLE_MOD,
+            HerdrData::default(),
+        )
+        .unwrap();
+        assert!(w.node.count() > 1, "{}", w.node.kind);
+        assert!(w.watched_files().is_empty());
+        assert!(w.set_data(HerdrData::default()));
+        assert!(w.last_error.is_none(), "{:?}", w.last_error);
+    }
+
+    #[test]
     fn help_has_grouped_sections_and_examples() {
         let help = usage();
         for needle in [
@@ -2841,8 +2986,21 @@ mod tests {
         assert!(lines[29].starts_with("PANE"), "{text}");
         assert!(lines[29].contains("Enter send"), "{}", lines[29]);
         assert!(!lines[29].contains("> ls"), "input not in status bar: {}", lines[29]);
-        assert!(lines[27].contains("> ls"), "input inside pane: {}", lines[27]);
-        assert!(lines[28].contains('┴'), "pane bottom border below input: {}", lines[28]);
+        // Directly under the 4 demo output lines (rows
+        // 19-22), no blank gap to the pane bottom (#58).
+        assert!(lines[22].contains("working"), "last output: {}", lines[22]);
+        assert!(lines[23].contains("> ls"), "input under output: {}", lines[23]);
+        assert!(!lines[27].contains("> ls"), "not at pane bottom: {}", lines[27]);
+        assert!(lines[28].contains('┴'), "pane bottom border: {}", lines[28]);
+        // Empty input shows a visible placeholder in-pane.
+        let app = App { selected: 0, focus_pane: FocusPane::Pane, input: String::new(), input_cursor: 0 };
+        let text = draw_text(&cfg, &app);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[23].contains("> type command, Enter send"),
+            "placeholder under output: {}", lines[23]
+        );
+        assert!(!lines[29].contains("type command"), "not in status bar: {}", lines[29]);
         // Bars off: frame fills the height, no chrome rows.
         let cfg = config::Config {
             show_tab_bar: false,

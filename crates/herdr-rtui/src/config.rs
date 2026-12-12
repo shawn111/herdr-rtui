@@ -53,6 +53,65 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+
+/// Directory of the running binary, if resolvable. Release
+/// archives and the npm package ship `mods/` next to the binary
+/// (`vendor/<target>/mods/...` for npm), so mod resolution must
+/// look there, not only in the cwd (issue #62).
+pub fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+/// Candidate files for a bundled/installed mod by name, in
+/// order: cwd checkout (`mods/<name>/`), next to the binary
+/// (`<exe_dir>/mods/<name>/`, the npm/archive layout), one level
+/// up (`<exe_dir>/../mods/<name>/`, e.g. `bin/` + `mods/`
+/// siblings), then the config homes (rtui home wins). Both
+/// entry names are tried: shipped mods use `mod.js`, installed
+/// herdr-app-style mods use `main.js`.
+pub fn named_mod_candidates(
+    name: &str,
+    cwd: &Path,
+    exe_dir: Option<&Path>,
+    rtui_home: &Path,
+    app_home: &Path,
+) -> Vec<PathBuf> {
+    let mut roots = vec![cwd.to_path_buf()];
+    if let Some(dir) = exe_dir {
+        roots.push(dir.to_path_buf());
+        if let Some(parent) = dir.parent() {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    roots.push(rtui_home.to_path_buf());
+    roots.push(app_home.to_path_buf());
+    let mut out: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        for entry in ["mod.js", "main.js"] {
+            let cand = root.join("mods").join(name).join(entry);
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
+/// First existing candidate for a named mod, if any.
+pub fn resolve_named_mod(
+    name: &str,
+    cwd: &Path,
+    exe_dir: Option<&Path>,
+    rtui_home: &Path,
+    app_home: &Path,
+) -> Option<PathBuf> {
+    named_mod_candidates(name, cwd, exe_dir, rtui_home, app_home)
+        .into_iter()
+        .find(|c| c.exists())
+}
+
 /// Actions rtui can dispatch from a keybinding / mod hotkey.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -871,21 +930,23 @@ impl Config {
             self.default_mod = Some(if as_path.extension().is_some() {
                 as_path
             } else {
-                // Installed mod (mods/<name>/main.js in a config
-                // home) first, then a bundled checkout mod
-                // (mods/<name>/mod.js) so a named mod also works
-                // fresh from a release archive / repo checkout.
-                let candidates = [
-                    self.rtui_home.join("mods").join(m).join("main.js"),
-                    self.app_home.join("mods").join(m).join("main.js"),
-                    PathBuf::from("mods").join(m).join("mod.js"),
-                    PathBuf::from("mods").join(m).join("main.js"),
-                ];
-                candidates
-                    .iter()
-                    .find(|c| c.exists())
-                    .cloned()
-                    .unwrap_or_else(|| candidates[0].clone())
+                // Named mod: cwd checkout, mods/ next to the
+                // binary (npm/archive layout, issue #62), one
+                // level up, then config homes. If none exists,
+                // keep the config-home path as the label; the
+                // host falls back to the embedded example mod
+                // instead of crashing on a missing file.
+                let cwd = std::env::current_dir().unwrap_or_default();
+                resolve_named_mod(
+                    m,
+                    &cwd,
+                    exe_dir().as_deref(),
+                    &self.rtui_home,
+                    &self.app_home,
+                )
+                .unwrap_or_else(|| {
+                    self.rtui_home.join("mods").join(m).join("main.js")
+                })
             });
         }
         self.session = settings.get("session").and_then(|v| v.as_str()).map(str::to_string);
@@ -1578,4 +1639,53 @@ mod tests {
         assert!(cfg.report.errors.iter().any(|e| e.contains("hc_path")), "{:?}", cfg.report.errors);
     }
 
+    #[test]
+    fn named_mod_resolution_order() {
+        // #62: cwd, then mods/ next to the binary (npm vendor
+        // layout), then exe_dir/../mods, then config homes.
+        let dir = tmp("named-mod");
+        let cwd = dir.join("cwd");
+        let exe = dir.join("vendor/target");
+        let rtui = dir.join("rtui");
+        let app = dir.join("app");
+        let resolve = |name: &str| {
+            resolve_named_mod(name, &cwd, Some(&exe), &rtui, &app)
+        };
+        assert_eq!(resolve("example"), None);
+        // Config home (main.js) is the last resort.
+        write(&app.join("mods/example/main.js"), "// app");
+        assert_eq!(
+            resolve("example"),
+            Some(app.join("mods/example/main.js"))
+        );
+        write(&rtui.join("mods/example/main.js"), "// rtui");
+        assert_eq!(
+            resolve("example"),
+            Some(rtui.join("mods/example/main.js"))
+        );
+        // exe_dir/../mods beats config homes.
+        write(&dir.join("vendor/mods/example/mod.js"), "// up");
+        assert_eq!(
+            resolve("example"),
+            Some(dir.join("vendor/mods/example/mod.js"))
+        );
+        // exe_dir/mods (npm: vendor/<target>/mods) beats ../mods.
+        write(&exe.join("mods/example/mod.js"), "// exe");
+        assert_eq!(
+            resolve("example"),
+            Some(exe.join("mods/example/mod.js"))
+        );
+        // Named mods resolve the same way.
+        write(&exe.join("mods/report-issue/mod.js"), "// r");
+        assert_eq!(
+            resolve("report-issue"),
+            Some(exe.join("mods/report-issue/mod.js"))
+        );
+        // cwd checkout wins over everything.
+        write(&cwd.join("mods/example/mod.js"), "// cwd");
+        assert_eq!(
+            resolve("example"),
+            Some(cwd.join("mods/example/mod.js"))
+        );
+    }
 }
