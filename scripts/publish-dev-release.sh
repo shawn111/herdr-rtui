@@ -10,12 +10,14 @@
 #
 #   https://github.com/shawn111/herdr-rtui/releases/download/dev/herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz
 #
-# It is a prerelease (never "Latest"), musl-only, and never
+# It is a prerelease (never "Latest"), musl-only (x86_64 for
+# wget testing + aarch64 for the unkernel try page, which
+# Pages fetches from here), and never
 # touches npm or the formal multi-platform release. The `dev`
 # tag is force-moved to the built commit each time; stale assets
 # from earlier runs are deleted so nothing accumulates.
 #
-# Usage: VERSION=0.2.7-12121607 GITHUB_SHA=<sha> \
+# Usage: VERSION=0.2.8-pr111-12122229 GITHUB_SHA=<sha> \
 #          sh scripts/publish-dev-release.sh [dist-dir]
 # Needs: gh (authenticated; in CI GH_TOKEN with contents: write),
 #        the packaged musl tarball in dist-dir.
@@ -27,24 +29,27 @@ sha="${GITHUB_SHA:?GITHUB_SHA (built commit) is required}"
 repo="${GITHUB_REPOSITORY:-shawn111/herdr-rtui}"
 tag="dev"
 asset="herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz"
+asset_arm="herdr-rtui-dev-aarch64-unknown-linux-musl.tar.gz"
 url="https://github.com/${repo}/releases/download/${tag}/${asset}"
 
-# Exactly one packaged musl tarball (versioned name from the
-# build job); rename to the stable asset name so the download
-# URL never changes. The directory inside stays versioned.
-set -- "$dist"/herdr-rtui-v*-x86_64-unknown-linux-musl.tar.gz
-if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
-  echo "publish-dev-release: expected one musl tarball in $dist, got: $*" >&2
-  exit 1
-fi
-mv "$1" "$dist/$asset"
-(cd "$dist" && sha256sum "$asset" > SHA256SUMS.txt)
+# Exactly one packaged musl tarball per arch (versioned names
+# from the build job); rename to the stable asset names so the
+# download URLs never change. Directories inside stay versioned.
+for arch in x86_64 aarch64; do
+  set -- "$dist"/herdr-rtui-v*-"${arch}"-unknown-linux-musl.tar.gz
+  if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+    echo "publish-dev-release: expected one ${arch} musl tarball in $dist, got: $*" >&2
+    exit 1
+  fi
+  mv "$1" "$dist/herdr-rtui-dev-${arch}-unknown-linux-musl.tar.gz"
+done
+(cd "$dist" && sha256sum "$asset" "$asset_arm" > SHA256SUMS.txt)
 cat "$dist/SHA256SUMS.txt"
 
 notes="$(mktemp)"
 trap 'rm -f "$notes"' EXIT
 cat > "$notes" <<EOF
-Rolling **dev** build (Linux x86_64 musl only), replaced on
+Rolling **dev** build (Linux musl: x86_64 + aarch64), replaced on
 every merge to \`main\`. Not a formal release: it is a
 prerelease, never marked Latest, and npm is not published
 from it. For the stable multi-platform release see the
@@ -62,6 +67,10 @@ sha256sum -c SHA256SUMS.txt
 tar xzf ${asset}
 ./herdr-rtui-v*/herdr-rtui --version
 \`\`\`
+
+The aarch64 asset (\`${asset_arm}\`) is what the
+[unkernel try page](https://shawn111.github.io/herdr-rtui/try.html)
+runs, so the browser try tracks dev, not the formal release.
 EOF
 
 title="herdr-rtui dev ${version} (musl, rolling)"
@@ -75,12 +84,12 @@ if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
     --jq '.assets[].name' > "$assets_list"
   while IFS= read -r name; do
     case "$name" in
-      "$asset"|SHA256SUMS.txt) ;;
+      "$asset"|"$asset_arm"|SHA256SUMS.txt) ;;
       *) gh release delete-asset "$tag" "$name" --repo "$repo" --yes ;;
     esac
   done < "$assets_list"
   rm -f "$assets_list"
-  gh release upload "$tag" "$dist/$asset" "$dist/SHA256SUMS.txt" \
+  gh release upload "$tag" "$dist/$asset" "$dist/$asset_arm" "$dist/SHA256SUMS.txt" \
     --repo "$repo" --clobber
   gh release edit "$tag" --repo "$repo" \
     --title "$title" --notes-file "$notes" --prerelease
@@ -90,7 +99,7 @@ if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
   gh api -X POST "repos/${repo}/git/refs" \
     -f ref="refs/tags/${tag}" -f sha="$sha" >/dev/null
 else
-  gh release create "$tag" "$dist/$asset" "$dist/SHA256SUMS.txt" \
+  gh release create "$tag" "$dist/$asset" "$dist/$asset_arm" "$dist/SHA256SUMS.txt" \
     --repo "$repo" --prerelease --latest=false \
     --target "$sha" --title "$title" --notes-file "$notes"
 fi

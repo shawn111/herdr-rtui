@@ -114,6 +114,37 @@ def check_demo_labelled(binary, outdir):
     else:
         report("PASS", "demo/try-page", "no --demo spawn on try page")
 
+    # Try page must track the dev build, not formal latest,
+    # and show which version it bundled. (Human asked why the
+    # browser try still had the old placeholder: it fetched
+    # releases/latest while fixes were only in dev.)
+    pages_yml = read(".github/workflows/pages.yml")
+    dev_asset = "releases/download/dev/herdr-rtui-dev-aarch64" in pages_yml
+    version_shown = "try/version.txt" in pages_yml and "try-version" in try_html
+    if dev_asset and version_shown:
+        report("PASS", "demo/try-dev", "try page fetches dev aarch64 + shows version")
+    else:
+        report("FAIL", "demo/try-dev",
+               "try page not on dev build / version not shown "
+               f"(dev_asset={dev_asset} version_shown={version_shown})")
+
+    # Dev version must name its PR and be a prerelease of the
+    # NEXT patch (<next-patch>-pr<PR>-<MMDDHHMM>, e.g. last
+    # release 0.2.7 -> 0.2.8-pr111-12122229): semver sorts
+    # 0.2.7-pr... BEFORE released 0.2.7, so stamping the
+    # released base is wrong. PR derived from the merge
+    # commit, pr0 fallback, never the old bare timestamp.
+    release_yml = read(".github/workflows/release.yml")
+    if 'version="${base}-pr${pr}-${stamp}"' in release_yml \
+            and 'patch=$((10#$patch + 1))' in release_yml \
+            and "Merge pull request" in release_yml \
+            and 'pr="${pr:-0}"' in release_yml:
+        report("PASS", "dev/version-pr",
+               "dev version = next-patch prerelease, pr<PR> before timestamp")
+    else:
+        report("FAIL", "dev/version-pr",
+               "release.yml dev version lost next-patch/pr<PR> stamp")
+
     # Sidebar hide/show (Ctrl+B b / show_sidebar): the
     # --no-sidebar frame must have no spaces/machines column
     # and still show the terminal pane full width. (A human
@@ -289,17 +320,19 @@ def check_install_and_no_hc(binary, outdir):
     # no shell, install hc / set hc_path, demo typing echoes.
     rc, snap, _ = run([binary, "--snapshot"], env=env)
     (outdir / "snapshot-no-hc.txt").write_text(snap)
-    ok = (rc == 0 and "no real shell" in snap and "install hc" in snap
+    ok = (rc == 0 and "no real shell" in snap and "download hc" in snap
+          and "https://herdr.dev/" in snap
           and "hc_path" in snap and "demo$" in snap)
     report("PASS" if ok else "FAIL", "hc/no-shell-snapshot",
-           "no-hc snapshot: no shell + install hc/hc_path + demo$"
+           "no-hc snapshot: no shell + download hc URL/hc_path + demo$"
            if ok else f"snapshot rc={rc} lacks no-shell remedy")
     rc, out, _ = run([binary, "--check"], env=env)
     (outdir / "check-no-hc.txt").write_text(out)
-    ok = ("hc binary: not found" in out and "install hc" in out
+    ok = ("hc binary: not found" in out and "Download hc" in out
+          and "https://herdr.dev/" in out
           and "shell: none (demo" in out)
     report("PASS" if ok else "FAIL", "hc/no-shell-check",
-           "--check: hc binary not found + install step + shell none"
+           "--check: hc binary not found + download URL + shell none"
            if ok else f"--check rc={rc} lacks no-hc diagnosis")
 
 
@@ -309,7 +342,8 @@ def check_install_and_no_hc(binary, outdir):
 # shares squeezed tables/clocks/theme rows out. Every mod is
 # now checked expanded, marker by marker.
 MOD_MARKERS = {
-    "changelog": ["[ > Unreleased ]", "== Added =="],
+    "herdr": ["demo —", "terminal", "Ctrl+B c new"],
+    "changelog": ["[ > Unreleased ]", "== Fixed =="],
     "example": ["character cells", "[ Refresh (r) ]", "test against a real hc"],
     "example-agents": ["3 agent(s)", "t1 claude", "working", "space"],
     "example-async": ["clock:", "ticks:", "t3 shell"],
@@ -397,6 +431,21 @@ def check_docs(version, mod_count):
                 stale.append(f"{rel}: '{n} mods ship', actual {mod_count}")
     report("PASS" if not stale else "WARN", "docs/stale-claims",
            "; ".join(stale) if stale else "no stale claims found")
+
+    # #112: first-run docs must lead with real hc, not --demo.
+    demo_first = []
+    for rel in ("README.md", "README.zh-TW.md", "docs/user-guide.md",
+                "docs/index.html", "docs/index.zh-TW.html", "npm/README.md"):
+        text = read(rel)
+        if "https://herdr.dev/" not in text:
+            demo_first.append(f"{rel}: no hc download URL")
+        # The install quick-start must not present --demo as
+        # the run command right after installing.
+        if re.search(r"npm install -g herdr-rtui[^\n]*\nherdr-rtui --demo", text):
+            demo_first.append(f"{rel}: install then --demo")
+    report("PASS" if not demo_first else "FAIL", "docs/real-first",
+           "; ".join(demo_first) if demo_first
+           else "install docs lead with hc download + real run")
 
 
 def check_links():
