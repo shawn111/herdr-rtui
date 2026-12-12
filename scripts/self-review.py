@@ -33,13 +33,30 @@ def report(level, check, detail=""):
     results.append((level, check, detail))
 
 
-def run(cmd, timeout=60):
+def run(cmd, timeout=60, env=None):
     try:
         p = subprocess.run(cmd, cwd=ROOT, capture_output=True,
-                           text=True, timeout=timeout)
+                           text=True, timeout=timeout, env=env)
         return p.returncode, p.stdout, p.stderr
     except (OSError, subprocess.TimeoutExpired) as e:
         return -1, "", str(e)
+
+
+def isolated_env(home):
+    """Temp HOME/config + no hc on PATH (#75/#90 checks)."""
+    env = dict(os.environ)
+    env.update({
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_RUNTIME_DIR": str(home),
+        "HERDR_RTUI_HOME": str(home / "rtui"),
+        "HERDR_APP_HOME": str(home / "app"),
+        "PATH": "/nonexistent",
+        "SHELL": "/bin/sh",
+    })
+    for var in ("HC_BIN", "HC_SOCKET", "HC_SESSION"):
+        env.pop(var, None)
+    return env
 
 
 def read(rel):
@@ -60,7 +77,8 @@ def check_cli(binary):
                f"--version rc={rc} {out.strip()!r}, Cargo.toml says {version}")
 
     rc, out, _ = run([binary, "--help"])
-    missing = [f for f in ("--demo", "--check", "--snapshot", "--mod")
+    missing = [f for f in ("--demo", "--check", "--snapshot", "--mod",
+                           "--install-mod", "--list-mods")
                if f not in out]
     report("PASS" if rc == 0 and not missing else "FAIL", "cli/help",
            f"rc={rc}" + (f" missing {missing}" if missing else ""))
@@ -137,6 +155,17 @@ def check_frame_nonsense(snap, label):
         report("FAIL", f"frame/real-tabs[{label}]",
                f"tab bar is labels, not real tabs: {bar.strip()[:70]}")
 
+    # Agent status badge + selectable machines (#74/#71):
+    # working/blocked/idle must be visible in the sidebar
+    # (not ellipsized away), machines header must say how
+    # to select one.
+    if "[working]" in snap and "[blocked]" in snap and "machines (m/click" in snap:
+        report("PASS", f"frame/status-machines[{label}]",
+               "status badges + selectable machines header visible")
+    else:
+        report("FAIL", f"frame/status-machines[{label}]",
+               "status badge or machines header missing from frame")
+
     interior = [l for l in lines if l.startswith("│")]
     blank = [l for l in interior
              if re.fullmatch(r"[│\s┬┴├┤─╭╮╰╯]*", l)]
@@ -182,6 +211,60 @@ def check_check_output(binary, outdir):
     ok = rc != 0 and "colors.accent" in out and rc2 == 0 and snap.strip()
     report("PASS" if ok else "FAIL", "check/bad-color",
            f"--check rc={rc} reports colors.accent, --snapshot rc={rc2}")
+
+
+def check_install_and_no_hc(binary, outdir):
+    """#75 install roundtrip + #90 no-hc diagnosis, real binary
+    with a temp HOME and no hc on PATH."""
+    home = outdir / "fake-home"
+    env = isolated_env(home)
+    src = outdir / "hello-mod"
+    src.mkdir(parents=True, exist_ok=True)
+    # mod.js-only mod (the #75 silently-ignored shape), JSON
+    # tree so it loads in no-QuickJS builds too.
+    (src / "mod.js").write_text(
+        'export default {"type":"text","text":"hello installed mod"};\n')
+    rc, out, err = run([binary, "--install-mod", str(src)], env=env)
+    installed = home / "rtui" / "mods" / "hello-mod" / "mod.js"
+    ok = rc == 0 and installed.exists() and "hello-mod" in out
+    report("PASS" if ok else "FAIL", "mods/install",
+           f"--install-mod rc={rc} -> {installed.exists()} {err.strip()[:60]}")
+    rc, _, _ = run([binary, "--install-mod", str(src)], env=env)
+    report("PASS" if rc != 0 else "FAIL", "mods/install-no-overwrite",
+           f"reinstall without --force rc={rc} (must be nonzero)")
+    rc, _, _ = run([binary, "--install-mod", str(src), "--force"], env=env)
+    report("PASS" if rc == 0 else "FAIL", "mods/install-force",
+           f"reinstall with --force rc={rc}")
+    rc, out, _ = run([binary, "--list-mods"], env=env)
+    ok = rc == 0 and "hello-mod" in out and "entry=mod.js" in out
+    report("PASS" if ok else "FAIL", "mods/list",
+           "--list-mods shows hello-mod entry=mod.js" if ok
+           else f"--list-mods rc={rc}: {out.strip()[:80]}")
+    # Default run (no --mod) discovers the installed mod, and
+    # the pane title is the short name, not the full path.
+    rc, snap, _ = run([binary, "--snapshot", "--demo"], env=env)
+    (outdir / "snapshot-installed-mod.txt").write_text(snap)
+    ok = (rc == 0 and "hello installed mod" in snap
+          and "mod: hello-mod" in snap and str(home) not in snap)
+    report("PASS" if ok else "FAIL", "mods/installed-default",
+           "installed mod is the default, short title" if ok
+           else f"snapshot rc={rc}, installed mod/title not proven")
+    # #90: no hc anywhere -> snapshot pane + --check must say
+    # no shell, install hc / set hc_path, demo typing echoes.
+    rc, snap, _ = run([binary, "--snapshot"], env=env)
+    (outdir / "snapshot-no-hc.txt").write_text(snap)
+    ok = (rc == 0 and "no real shell" in snap and "install hc" in snap
+          and "hc_path" in snap and "demo$" in snap)
+    report("PASS" if ok else "FAIL", "hc/no-shell-snapshot",
+           "no-hc snapshot: no shell + install hc/hc_path + demo$"
+           if ok else f"snapshot rc={rc} lacks no-shell remedy")
+    rc, out, _ = run([binary, "--check"], env=env)
+    (outdir / "check-no-hc.txt").write_text(out)
+    ok = ("hc binary: not found" in out and "install hc" in out
+          and "shell: none (demo" in out)
+    report("PASS" if ok else "FAIL", "hc/no-shell-check",
+           "--check: hc binary not found + install step + shell none"
+           if ok else f"--check rc={rc} lacks no-hc diagnosis")
 
 
 def check_mods(binary, outdir):
@@ -307,6 +390,7 @@ def main():
         check_frame_nonsense(snap, "demo")
         check_strip(snap, "demo")
     check_check_output(binary, outdir)
+    check_install_and_no_hc(binary, outdir)
     mods = [] if args.skip_mods else check_mods(binary, outdir)
     all_mod_dirs = [p for p in (ROOT / "mods").iterdir() if p.is_dir()]
     check_docs(version, len(all_mod_dirs))
