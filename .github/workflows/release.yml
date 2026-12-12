@@ -1,73 +1,110 @@
 name: release
 
-# Build release binaries for Linux, macOS, Windows and
-# Android/Termux (arm64), and publish
-# a GitHub Release. Trigger: push a version tag (v0.1.0) or run
-# manually with a tag input. Re-running with an existing tag
-# replaces/adds assets on that release (softprops upserts files),
-# which is how new-platform assets can be added to an old release.
+# Dev vs full release (issue #94):
+# - Auto DEV build: every push to main (i.e. every merged PR)
+#   builds Linux musl only, version stamped <base>-<MMDDHHMM>,
+#   uploaded as a workflow artifact to download and test.
+#   Manual run with full=false does the same on demand.
+#   Linux musl (x86_64) only, Asia/Taipei stamp (e.g. base
+#   0.2.7 -> 0.2.7-12121607). No GitHub Release, no npm:
+#   "latest" stays the last human-approved full release.
+# - Full (manual run with full=true + tag, or pushing a v* tag):
+#   all platforms (Linux gnu+musl, macOS arm64+x86_64, Windows,
+#   Android/Termux, aarch64-musl) published as a GitHub Release.
+#   Only run this when a human says ready. npm publish is a
+#   separate manual workflow after that (npm-publish.yml).
+# Re-running full with an existing tag replaces/adds assets on
+# that release (softprops upserts files).
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
+      full:
+        description: "Full multi-platform GitHub Release (human-ready only); default = dev musl artifact"
+        required: false
+        type: boolean
+        default: false
       tag:
-        description: "Release tag (e.g. v0.1.0)"
-        required: true
+        description: "Full release tag (e.g. v0.2.8); required when full=true, ignored for dev"
+        required: false
         type: string
 
+# Dev artifact needs read only; the full-release job below
+# escalates to contents: write for publishing.
 permissions:
-  contents: write
+  contents: read
+
+# A newer merge supersedes a still-running dev build; tag /
+# manual full runs are never cancelled.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      full: ${{ steps.plan.outputs.full }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Plan dev vs full
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_FULL: ${{ inputs.full }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          if { [ "$EVENT" = "push" ] && [ "$REF_TYPE" = "tag" ]; } || [ "$INPUT_FULL" = "true" ]; then
+            full=true
+            tag="${INPUT_TAG:-$REF_NAME}"
+            if [ -z "$tag" ] || [ "$tag" = "main" ]; then
+              echo "::error::full release needs a tag input (e.g. v0.2.8)"
+              exit 1
+            fi
+            version="${tag#v}"
+          else
+            full=false
+            base="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+            stamp="$(TZ=Asia/Taipei date +%m%d%H%M)"
+            version="${base}-${stamp}"
+            tag="v${version}"
+          fi
+          if [ "$full" = "true" ]; then
+            matrix='{"include":[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","archive":"tar.gz"},{"os":"ubuntu-latest","target":"x86_64-unknown-linux-musl","archive":"tar.gz","musl":true},{"os":"macos-latest","target":"aarch64-apple-darwin","archive":"tar.gz"},{"os":"macos-latest","target":"x86_64-apple-darwin","archive":"tar.gz","cross":true},{"os":"windows-latest","target":"x86_64-pc-windows-msvc","archive":"zip"},{"os":"ubuntu-latest","target":"aarch64-unknown-linux-musl","archive":"tar.gz","musl":true,"cross":true,"zigbuild":true},{"os":"ubuntu-latest","target":"aarch64-linux-android","archive":"tar.gz","android":true}]}'
+          else
+            matrix='{"include":[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-musl","archive":"tar.gz","musl":true}]}'
+          fi
+          echo "full=$full version=$version tag=$tag"
+          {
+            echo "full=$full"
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "matrix=$matrix"
+          } >> "$GITHUB_OUTPUT"
+          echo "### release plan: full=$full version=$version" >> "$GITHUB_STEP_SUMMARY"
+
   build:
     name: build ${{ matrix.target }}
+    needs: setup
     runs-on: ${{ matrix.os }}
+    env:
+      # Stamps --version (dev: 0.2.7-12121607; full: tag version).
+      HERDR_RTUI_BUILD_VERSION: ${{ needs.setup.outputs.version }}
+      CC_x86_64_unknown_linux_musl: musl-gcc
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            archive: tar.gz
-            musl: true
-          # macOS: macos-latest is arm64. Intel x86_64 is
-          # cross-compiled on macos-latest (macos-13 Intel image
-          # is deprecated and queues indefinitely); clang
-          # -arch x86_64 handles the QuickJS C compile.
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            archive: tar.gz
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            archive: tar.gz
-            cross: true
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: zip
-          # Termux (Android arm64): cross-built with the NDK clang
-          # preinstalled on ubuntu runners. The binary links
-          # bionic libc (API 24, Termux's minimum), so it runs in
-          # Termux; it cannot run on the runner, so this leg is
-          # build-only (no test/smoke). Native in-Termux build:
-          # scripts/install-termux.sh.
-          # aarch64 musl (static): runs in Alpine / unkernel
-          # browser demo (docs/try.html). Cross via zig cc.
-          - os: ubuntu-latest
-            target: aarch64-unknown-linux-musl
-            archive: tar.gz
-            musl: true
-            cross: true
-            zigbuild: true
-          - os: ubuntu-latest
-            target: aarch64-linux-android
-            archive: tar.gz
-            android: true
+      matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -98,9 +135,9 @@ jobs:
         run: pip install cargo-zigbuild
 
       - name: Test
-        # musl test binaries would run on the same runner, but the
-        # gnu leg already covers the suite; keep musl build-only.
-        if: ${{ !matrix.musl && !matrix.android && !matrix.cross }}
+        # Full: gnu leg covers the suite, musl build-only.
+        # Dev (musl only): the musl leg runs the suite.
+        if: ${{ !matrix.android && !matrix.cross && (!matrix.musl || needs.setup.outputs.full == 'false') }}
         run: cargo test --workspace --target ${{ matrix.target }}
 
       - name: Set up NDK clang (Android/Termux)
@@ -162,7 +199,7 @@ jobs:
         if: matrix.archive == 'tar.gz'
         shell: bash
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ needs.setup.outputs.tag }}
         run: |
           set -euo pipefail
           name="herdr-rtui-${TAG}-${{ matrix.target }}"
@@ -178,7 +215,7 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ needs.setup.outputs.tag }}
         run: |
           $name = "herdr-rtui-$env:TAG-${{ matrix.target }}"
           New-Item -ItemType Directory -Force "dist/$name" | Out-Null
@@ -198,9 +235,48 @@ jobs:
             dist/*.zip
           if-no-files-found: error
 
-  release:
-    needs: build
+  # Dev: workflow artifact only. No GitHub Release (so Pages /
+  # npm "latest" keep pointing at the last full release).
+  dev-artifact:
+    if: needs.setup.outputs.full == 'false'
+    needs: [setup, build]
     runs-on: ubuntu-latest
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -lh
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          {
+            echo "### dev build ${{ needs.setup.outputs.version }} (musl only, not a release)"
+            echo "Download artifact \`herdr-rtui-${{ needs.setup.outputs.version }}-musl-dev\` from this run, unzip, verify SHA256SUMS.txt, run ./herdr-rtui --version."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload dev artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: herdr-rtui-${{ needs.setup.outputs.version }}-musl-dev
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  # Full: multi-platform GitHub Release, human-ready only.
+  release:
+    if: needs.setup.outputs.full == 'true'
+    needs: [setup, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all archives
         uses: actions/download-artifact@v4
@@ -219,8 +295,8 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: herdr-rtui ${{ inputs.tag || github.ref_name }}
+          tag_name: ${{ needs.setup.outputs.tag }}
+          name: herdr-rtui ${{ needs.setup.outputs.tag }}
           generate_release_notes: true
           files: |
             dist/*.tar.gz

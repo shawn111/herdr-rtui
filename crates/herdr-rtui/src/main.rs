@@ -52,7 +52,13 @@ use std::io::{Stdout, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Build version: dev musl builds stamp `<base>-<MMDDHHMM>`
+/// (e.g. 0.2.7-12121607, issue #94) via HERDR_RTUI_BUILD_VERSION;
+/// normal builds report the workspace version.
+const VERSION: &str = match option_env!("HERDR_RTUI_BUILD_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 /// Agent skill text, embedded so `--skill` works from a release
 /// tarball with no repo checkout. Source of truth is the file.
@@ -273,7 +279,28 @@ impl Args {
 
     fn watcher(&self, data: HerdrData) -> Result<ModWatcher, String> {
         match self.mod_source() {
-            ModSource::File(p) => ModWatcher::new_with(p, data),
+            ModSource::File(p) => match ModWatcher::new_with(p, data.clone()) {
+                Ok(w) => Ok(w),
+                // No-QuickJS build + default (not explicitly
+                // requested) import-syntax mod found on disk —
+                // e.g. running --check from a repo checkout, or
+                // the prebuilt Termux archive next to shipped
+                // mods/. The embedded JSON-tree example keeps
+                // the binary usable instead of exiting; an
+                // explicit --mod still errors clearly.
+                Err(e)
+                    if cfg!(not(feature = "quickjs"))
+                        && self.mod_path.is_none()
+                        && e.contains("import syntax needs the quickjs feature") =>
+                {
+                    ModWatcher::new_embedded(
+                        PathBuf::from("mods/example/mod.js (embedded)"),
+                        EMBEDDED_EXAMPLE_MOD,
+                        data,
+                    )
+                }
+                Err(e) => Err(e),
+            },
             ModSource::Embedded => ModWatcher::new_embedded(
                 PathBuf::from("mods/example/mod.js (embedded)"),
                 EMBEDDED_EXAMPLE_MOD,
@@ -477,8 +504,39 @@ struct SplitPane {
     second: String,
 }
 
-#[derive(Debug, Default)]
+/// One switchable tab (#97): its own selected terminal,
+/// input line, split and focus. The terminal itself lives
+/// in hc (or demo list); closing a tab never kills it.
+#[derive(Debug, Clone)]
+struct TabState {
+    name: String,
+    selected_address: Option<String>,
+    input: String,
+    input_cursor: usize,
+    split: Option<SplitPane>,
+    focus_pane: FocusPane,
+}
+
+impl TabState {
+    fn new(name: &str) -> Self {
+        TabState {
+            name: name.to_string(),
+            selected_address: None,
+            input: String::new(),
+            input_cursor: 0,
+            split: None,
+            focus_pane: FocusPane::Sidebar,
+        }
+    }
+}
+
+#[derive(Debug)]
 struct App {
+    /// Real tabs (#97), default one `main` tab. The fields
+    /// below are the active tab's live state; switching
+    /// saves/loads them through `tabs[active_tab]`.
+    tabs: Vec<TabState>,
+    active_tab: usize,
     selected: usize,
     focus_pane: FocusPane,
     split: Option<SplitPane>,
@@ -486,6 +544,20 @@ struct App {
     input: String,
     /// Cursor position in `input`, in chars (0..=char count).
     input_cursor: usize,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        App {
+            tabs: vec![TabState::new("main")],
+            active_tab: 0,
+            selected: 0,
+            focus_pane: FocusPane::Sidebar,
+            split: None,
+            input: String::new(),
+            input_cursor: 0,
+        }
+    }
 }
 
 impl App {
@@ -512,6 +584,82 @@ impl App {
             .get(self.selected)
             .map(|t| t.address.clone())
             .filter(|a| !a.is_empty())
+    }
+    fn save_tab(&mut self, snap: &hc::Snapshot) {
+        let addr = self.selected_address(snap);
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.selected_address = addr;
+            tab.input = self.input.clone();
+            tab.input_cursor = self.input_cursor;
+            tab.split = self.split.clone();
+            tab.focus_pane = self.focus_pane;
+        }
+    }
+    fn load_tab(&mut self, snap: &hc::Snapshot) {
+        let tab = self.tabs[self.active_tab].clone();
+        self.input = tab.input;
+        self.input_cursor = tab.input_cursor;
+        self.split = tab.split;
+        self.focus_pane = tab.focus_pane;
+        if let Some(addr) = &tab.selected_address {
+            if let Some(i) = snap.terminals.iter().position(|t| &t.address == addr) {
+                self.selected = i;
+            }
+        }
+        self.clamp(snap.terminals.len());
+    }
+    /// Switch to tab `idx` (click / prefix+1..9). False if
+    /// out of range or already active.
+    fn switch_tab(&mut self, idx: usize, snap: &hc::Snapshot) -> bool {
+        if idx >= self.tabs.len() || idx == self.active_tab {
+            return false;
+        }
+        self.save_tab(snap);
+        self.active_tab = idx;
+        self.load_tab(snap);
+        true
+    }
+    fn cycle_tab(&mut self, forward: bool, snap: &hc::Snapshot) -> bool {
+        if self.tabs.len() < 2 {
+            return false;
+        }
+        let n = self.tabs.len();
+        let idx = if forward {
+            (self.active_tab + 1) % n
+        } else {
+            (self.active_tab + n - 1) % n
+        };
+        self.switch_tab(idx, snap)
+    }
+    /// Open a new tab (prefix+c after its terminal spawned)
+    /// and make it active with a clean input/split.
+    fn new_tab(&mut self, name: &str, snap: &hc::Snapshot) {
+        self.save_tab(snap);
+        self.tabs.push(TabState::new(name));
+        self.active_tab = self.tabs.len() - 1;
+        self.input.clear();
+        self.input_cursor = 0;
+        self.split = None;
+        self.focus_pane = FocusPane::Pane;
+    }
+    /// Close the active tab (prefix+x with no split). The
+    /// last tab stays: returns false so the caller can say so.
+    fn close_tab(&mut self, snap: &hc::Snapshot) -> bool {
+        if self.tabs.len() < 2 {
+            return false;
+        }
+        self.tabs.remove(self.active_tab);
+        self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+        self.load_tab(snap);
+        true
+    }
+    fn tab_label(&self) -> String {
+        format!(
+            "tab {}/{} {}",
+            self.active_tab + 1,
+            self.tabs.len(),
+            self.tabs[self.active_tab].name
+        )
     }
     /// PTY pane has keyboard focus (typing goes there).
     fn focused(&self) -> bool {
@@ -855,7 +1003,7 @@ fn execute_effects(
 /// output so interaction is visible without a live hc.
 fn demo_echo(snap: &mut hc::Snapshot, selected: usize, line: &str) {
     if let Some(term) = snap.terminals.get_mut(selected) {
-        term.output.push(format!("> {line}"));
+        term.output.push(format!("{}{line}", shell_prompt(&term.output).0));
         term.output
             .push("(demo: line not sent — no live hc)".into());
     }
@@ -1051,25 +1199,30 @@ fn check(args: &Args) -> Result<(), String> {
     }
     if !snap.live {
         let _ = writeln!(out, "next steps for a real terminal (not demo):");
+        let mut step = 1;
         if args.demo {
-            let _ = writeln!(out, "  1. You passed --demo; re-run without it: herdr-rtui --check");
+            let _ = writeln!(out, "  {step}. You passed --demo; re-run without it: herdr-rtui --check");
+            step += 1;
         }
-        let _ = writeln!(out, "  1. Just run the TUI: herdr-rtui");
+        let _ = writeln!(out, "  {step}. Just run the TUI: herdr-rtui");
         if args.cfg.auto_launch_hc {
             let _ = writeln!(out, "     Auto-launch runs 'hc run --bg --name shell $SHELL' once");
             let _ = writeln!(out, "     if no socket answers, then connects to the real terminal.");
         } else {
             let _ = writeln!(out, "     Auto-launch is disabled (auto_launch_hc/--no-auto-launch);");
-            let _ = writeln!(out, "     remove that, or start hc yourself (step 2).");
+            let _ = writeln!(out, "     remove that, or start hc yourself (next step).");
         }
-        let _ = writeln!(out, "  2. Check/start the core manually:");
+        step += 1;
+        let _ = writeln!(out, "  {step}. Check/start the core manually:");
         let _ = writeln!(out, "       hc server status");
         let _ = writeln!(out, "       hc run --bg --name shell sh");
         let _ = writeln!(out, "       hc ls");
-        let _ = writeln!(out, "  3. Socket elsewhere? Point rtui at it:");
+        step += 1;
+        let _ = writeln!(out, "  {step}. Socket elsewhere? Point rtui at it:");
         let _ = writeln!(out, "       HC_SOCKET=/path/to/herdr-core/default.sock herdr-rtui --check");
         let _ = writeln!(out, "     (or --socket <path>, or --session <name> if the session differs)");
-        let _ = writeln!(out, "  4. When --check says 'hc connected', run: herdr-rtui");
+        step += 1;
+        let _ = writeln!(out, "  {step}. When --check says 'hc connected', run: herdr-rtui");
         let _ = writeln!(out, "     Tab switches pane, Enter focuses the terminal, Esc goes back.");
     }
     {
@@ -1588,44 +1741,113 @@ fn apply_resize_drag(
     }
 }
 
-/// Zellij-style top tab bar: brand, rounded active tab
-/// (`╭ main ╮`, accent-filled), dim inactive tabs, live/demo
-/// marker at the right. Tabs are chrome labels for the one
-/// surface rtui has today (sidebar + mod panel), not yet
-/// switchable workspaces — the guide says so.
-fn draw_tab_bar(f: &mut Frame, area: ratatui::layout::Rect, snap: &hc::Snapshot, cfg: &config::Config) {
+/// Tab labels (#97): `╭ 1 main ╮` active, `  2 shell4  `
+/// inactive — same width either way so click regions are
+/// stable. Names ellipsized; numbering matches prefix+1..9.
+fn tab_labels(app: &App) -> Vec<String> {
+    app.tabs
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let name = ellipsize(&t.name, 14);
+            if i == app.active_tab {
+                format!("\u{256d} {} {} \u{256e}", i + 1, name)
+            } else {
+                format!("  {} {}  ", i + 1, name)
+            }
+        })
+        .collect()
+}
+
+/// Click regions (x_start, x_end_exclusive, tab index) for
+/// the tab bar, shared by draw and mouse hit-test. Brand
+/// ` herdr-rtui  ` is 13 cells; tabs that would run into
+/// the right live/demo marker are windowed around active.
+fn tab_regions(width: u16, app: &App, right_len: usize) -> Vec<(u16, u16, usize)> {
+    let labels = tab_labels(app);
+    let avail_end = (width as usize).saturating_sub(right_len + 1);
+    let mut start = 0usize;
+    let total_from = |from: usize| -> usize {
+        13 + labels[from..].iter().map(|l| l.chars().count() + 1).sum::<usize>()
+    };
+    while start < app.active_tab && total_from(start) > avail_end {
+        start += 1;
+    }
+    let mut regions = Vec::new();
+    let mut x = 13usize;
+    for (i, label) in labels.iter().enumerate().skip(start) {
+        let w = label.chars().count();
+        if x + w > avail_end && i != app.active_tab {
+            break;
+        }
+        regions.push((x as u16, (x + w) as u16, i));
+        x += w + 1;
+    }
+    regions
+}
+
+fn tab_at(width: u16, app: &App, right_len: usize, x: u16) -> Option<usize> {
+    tab_regions(width, app, right_len)
+        .into_iter()
+        .find(|(a, b, _)| x >= *a && x < *b)
+        .map(|(_, _, i)| i)
+}
+
+/// Zellij-style top tab bar (#97 real tabs): brand, rounded
+/// accent active tab, dim inactive tabs — click a tab or
+/// prefix+n/p/1..9 to switch, prefix+c new tab, prefix+x
+/// close. Live/demo marker at the right.
+fn draw_tab_bar(
+    f: &mut Frame,
+    area: ratatui::layout::Rect,
+    snap: &hc::Snapshot,
+    cfg: &config::Config,
+    app: &App,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     let chrome = color(&cfg.palette.chrome);
     let accent = color(&cfg.palette.accent);
     let dim = Style::default().fg(color(&cfg.palette.dim)).bg(chrome);
-    let mut spans = vec![
-        Span::styled(
-            " herdr-rtui  ",
-            Style::default().fg(accent).bg(chrome).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("╭", Style::default().fg(accent).bg(chrome)),
-        Span::styled(
-            " main ",
-            Style::default()
-                .fg(color(&cfg.palette.background))
-                .bg(accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("╮", Style::default().fg(accent).bg(chrome)),
-    ];
-    for tab in ["terminals", "mods", "layouts"] {
-        spans.push(Span::styled(format!("  {tab} "), dim));
-    }
     let right = if snap.live {
-        "● hc live "
+        "\u{25cf} hc live "
     } else if snap.hc_missing {
-        "○ demo — hc not found "
+        "\u{25cb} demo \u{2014} hc not found "
     } else {
-        "○ demo "
+        "\u{25cb} demo "
     };
-    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    let labels = tab_labels(app);
+    let regions = tab_regions(area.width, app, right.chars().count());
+    let mut spans = vec![Span::styled(
+        " herdr-rtui  ",
+        Style::default().fg(accent).bg(chrome).add_modifier(Modifier::BOLD),
+    )];
+    let mut used = 13usize;
+    for (x0, _x1, i) in &regions {
+        let gap = (*x0 as usize).saturating_sub(used);
+        if gap > 0 {
+            spans.push(Span::styled(" ".repeat(gap), Style::default().bg(chrome)));
+            used += gap;
+        }
+        let label = &labels[*i];
+        if *i == app.active_tab {
+            // Rounded caps in accent, name accent-filled.
+            let inner: String = label.chars().skip(1).take(label.chars().count() - 2).collect();
+            spans.push(Span::styled("\u{256d}", Style::default().fg(accent).bg(chrome)));
+            spans.push(Span::styled(
+                inner,
+                Style::default()
+                    .fg(color(&cfg.palette.background))
+                    .bg(accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled("\u{256e}", Style::default().fg(accent).bg(chrome)));
+        } else {
+            spans.push(Span::styled(label.clone(), dim));
+        }
+        used += label.chars().count();
+    }
     let pad = (area.width as usize).saturating_sub(used + right.chars().count());
     spans.push(Span::styled(" ".repeat(pad), Style::default().bg(chrome)));
     spans.push(Span::styled(
@@ -1654,9 +1876,63 @@ fn input_row_y(inner: ratatui::layout::Rect, output_len: usize) -> Option<u16> {
     Some(inner.y + shown as u16)
 }
 
+
+/// Parse a prompt-only last output line as PS1 (#96):
+/// `$`, `#`, `~ #`, `user@host:~$`, `[user@host dir]$`,
+/// `bash-5.2$`. Returns it with one trailing space. A normal
+/// shell prompt is the input row — no placeholder text.
+fn parse_shell_prompt(line: &str) -> Option<String> {
+    let s = line.trim_end();
+    let last = s.chars().last()?;
+    if !matches!(last, '$' | '#' | '%') || s.chars().count() > 80 {
+        return None;
+    }
+    if s.len() == 1 {
+        return Some(format!("{s} "));
+    }
+    // Prompt-ish characters only; reject sentences/prices.
+    if !s.chars().all(|c| c.is_alphanumeric()
+        || matches!(c, ' ' | '_' | '-' | '.' | '/' | '~' | ':' | '@' | '[' | ']' | '(' | ')' | '$' | '#' | '%'))
+    {
+        return None;
+    }
+    let body = s[..s.len() - last.len_utf8()].trim_end();
+    if body.is_empty() || body.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    let tokens: Vec<&str> = body.split_whitespace().collect();
+    if tokens.last().is_some_and(|t| t.chars().all(|c| c.is_ascii_digit())) {
+        return None; // "total 100$" is a price, not PS1
+    }
+    let promptish = body.contains('@') || body.contains('~')
+        || body.contains('/') || body.contains(':')
+        || body.starts_with('[') || tokens.len() <= 2;
+    if !promptish || tokens.len() > 3 {
+        return None;
+    }
+    Some(format!("{s} "))
+}
+
+/// Prompt for the selected terminal plus how many output
+/// lines to display above it. When the terminal's last
+/// non-blank line is its shell prompt (real hc shell:
+/// `~ #`), that line *becomes* the input row instead of
+/// being duplicated above it. Otherwise fall back to `$ `,
+/// or `# ` when this process runs as root.
+fn shell_prompt(output: &[String]) -> (String, usize) {
+    if let Some(i) = output.iter().rposition(|l| !l.trim().is_empty()) {
+        if let Some(prompt) = parse_shell_prompt(&output[i]) {
+            return (prompt, i);
+        }
+    }
+    let root = ["USER", "LOGNAME"].iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| v == "root"));
+    (if root { "# ".into() } else { "$ ".into() }, output.len())
+}
+
 /// The terminal input line, drawn *inside* the
 /// terminal/output pane directly under the output (#58) —
-/// prompt, text/placeholder, and a reversed-video cursor —
+/// PS1 prompt ($ / # / user@host:~$), typed text, cursor —
 /// never in the bottom status bar.
 /// Long lines scroll horizontally to keep the cursor visible.
 /// Returns the cursor cell (for the real terminal cursor)
@@ -1666,6 +1942,7 @@ fn draw_input_row(
     area: ratatui::layout::Rect,
     app: &App,
     cfg: &config::Config,
+    prompt: &str,
 ) -> Option<(u16, u16)> {
     if area.width < 3 || area.height == 0 {
         return None;
@@ -1687,26 +1964,36 @@ fn draw_input_row(
     let text_style = Style::default().fg(fg).bg(bg);
     let chars: Vec<char> = app.input.chars().collect();
     let cursor = app.input_cursor.min(chars.len());
-    // Cells available for text+cursor after "> ".
-    let avail = (area.width as usize).saturating_sub(2).max(1);
+    // PS1 prompt (#96), left-truncated on narrow panes so
+    // the $/# and typing room survive: …@host:~$
+    let max_prompt = ((area.width as usize) / 2).max(2);
+    let prompt_chars: Vec<char> = prompt.chars().collect();
+    let shown_prompt: String = if prompt_chars.len() > max_prompt {
+        let keep = max_prompt.saturating_sub(1);
+        std::iter::once('\u{2026}')
+            .chain(prompt_chars[prompt_chars.len() - keep..].iter().copied())
+            .collect()
+    } else {
+        prompt.to_string()
+    };
+    let prompt_width = shown_prompt.chars().count();
+    // Cells available for text+cursor after the prompt.
+    let avail = (area.width as usize).saturating_sub(prompt_width).max(1);
     let start = if cursor >= avail { cursor + 1 - avail } else { 0 };
-    let mut spans = vec![Span::styled("> ", prompt_style)];
+    let mut spans = vec![Span::styled(shown_prompt, prompt_style)];
     if chars.is_empty() {
-        // Visible placeholder instead of a bare ">" (#58).
-        let hint = "type command, Enter send";
-        let take = hint.chars().take(avail).collect::<String>();
-        spans.push(Span::styled(
-            take,
-            Style::default()
-                .fg(if focused { accent } else { color(&cfg.palette.dim) })
-                .bg(bg)
-                .add_modifier(Modifier::ITALIC),
-        ));
+        // Normal shell: prompt + cursor, no placeholder (#96).
+        if focused {
+            spans.push(Span::styled(
+                " ",
+                text_style.add_modifier(Modifier::REVERSED),
+            ));
+        }
         f.render_widget(
             Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
             area,
         );
-        return focused.then_some((area.x + 2, area.y));
+        return focused.then_some((area.x + prompt_width as u16, area.y));
     }
     let before: String = chars[start..cursor].iter().collect();
     if !before.is_empty() {
@@ -1730,7 +2017,7 @@ fn draw_input_row(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
         area,
     );
-    focused.then_some((area.x + 2 + (cursor - start) as u16, area.y))
+    focused.then_some((area.x + prompt_width as u16 + (cursor - start) as u16, area.y))
 }
 
 /// First meaningful text in a mod tree (DFS): text/title,
@@ -1775,6 +2062,18 @@ fn strip_summary(watcher: &ModWatcher, width: usize) -> String {
     line + hint
 }
 
+/// Truncate to `width` cells with a trailing ellipsis, so text
+/// never jams mid-word against a border (self-review nonsense).
+fn ellipsize(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    text.chars().take(width - 1).collect::<String>() + "\u{2026}"
+}
+
 fn draw(
     f: &mut Frame,
     snap: &hc::Snapshot,
@@ -1795,13 +2094,15 @@ fn draw(
     // mouse-resize hit-test.
     let geo = pane_geometry(f.area(), cfg, layout);
     if cfg.show_tab_bar {
-        draw_tab_bar(f, geo.tab_bar, snap, cfg);
+        draw_tab_bar(f, geo.tab_bar, snap, cfg, app);
     }
     let pane_area = geo.pane_area;
     let cols = [geo.sidebar, geo.main];
     let bordered = cfg.border_style.border_type().is_some();
     let mod_area = geo.main;
 
+    let sidebar_text_width = (cols[0].width as usize)
+        .saturating_sub(if bordered { 2 } else { 0 } + 2 * cfg.padding.min(2) as usize);
     let mut items: Vec<Line> = snap
         .terminals
         .iter()
@@ -1816,7 +2117,7 @@ fn draw(
             } else {
                 Style::default().fg(color(&cfg.palette.foreground))
             };
-            Line::from(Span::styled(format!("{marker}{} {}", t.label, t.detail), style))
+            Line::from(Span::styled(ellipsize(&format!("{marker}{} {}", t.label, t.detail), sidebar_text_width), style))
         })
         .collect();
     if !snap.machines.is_empty() {
@@ -1824,7 +2125,7 @@ fn draw(
         items.extend(
             snap.machines
                 .iter()
-                .map(|m| Line::from(format!(" {} {}", m.label, m.detail))),
+                .map(|m| Line::from(ellipsize(&format!(" {} {}", m.label, m.detail), sidebar_text_width))),
         );
     }
     // Zellij-style panes: title embedded in the top border,
@@ -1930,8 +2231,14 @@ fn draw(
             let inner = block.inner(area);
             f.render_widget(block, area);
             // Input sits directly under the last output line
-            // (#58 follow-up), selected pane only.
-            let output_len = term.map(|t| t.output.len()).unwrap_or(0);
+            // (#58 follow-up), selected pane only. A trailing
+            // shell prompt in the output becomes the input
+            // row's PS1 (#96), not a duplicated line above it.
+            let (prompt, output_len) = match term {
+                Some(t) if is_selected => shell_prompt(&t.output),
+                Some(t) => (String::new(), t.output.len()),
+                None => (shell_prompt(&[]).0, 0),
+            };
             let (output_rows, input_row) = if is_selected {
                 match input_row_y(inner, output_len) {
                     Some(y) if inner.height >= 2 => (
@@ -1946,13 +2253,13 @@ fn draw(
             let lines: Vec<Line> = term
                 .map(|t| {
                     let keep = output_rows.height as usize;
-                    let start = t.output.len().saturating_sub(keep);
-                    t.output[start..].iter().map(|l| Line::from(l.clone())).collect()
+                    let start = output_len.saturating_sub(keep);
+                    t.output[start..output_len].iter().map(|l| Line::from(l.clone())).collect()
                 })
                 .unwrap_or_default();
             f.render_widget(Paragraph::new(lines), output_rows);
             if let Some(row) = input_row {
-                if let Some((cx, cy)) = draw_input_row(f, row, app, cfg) {
+                if let Some((cx, cy)) = draw_input_row(f, row, app, cfg, &prompt) {
                     f.set_cursor_position((cx, cy));
                 }
             }
@@ -1967,7 +2274,10 @@ fn draw(
                 height: 1,
                 ..inner
             };
-            if let Some((cx, cy)) = draw_input_row(f, row, app, cfg) {
+            let prompt = snap.terminals.get(app.selected)
+                .map(|t| shell_prompt(&t.output).0)
+                .unwrap_or_else(|| shell_prompt(&[]).0);
+            if let Some((cx, cy)) = draw_input_row(f, row, app, cfg, &prompt) {
                 f.set_cursor_position((cx, cy));
             }
         }
@@ -2474,7 +2784,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         keys.sort();
                                         keys.dedup();
                                         last_action = Some(format!(
-                                            "keys: Tab/Shift-Tab switch pane, q quit, r refresh, j/k select, Enter terminal, Esc back, [ ] sidebar, {{ }} split, prefix+c new terminal, prefix+v split vertical, prefix+- split horizontal{}",
+                                            "keys: Tab/Shift-Tab switch pane, q quit, r refresh, j/k select, Enter terminal, Esc back, [ ] sidebar, {{ }} split, prefix+c new tab, prefix+n/p tabs, prefix+x close, prefix+v split vertical, prefix+- split horizontal{}",
                                             if keys.is_empty() {
                                                 String::new()
                                             } else {
@@ -2500,7 +2810,57 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                             ratatui_shell::HostEffect::OpenUrl(url),
                                         ]);
                                     }
+                                    config::Action::TabNext
+                                    | config::Action::TabPrev
+                                    | config::Action::TabSelect(_) => {
+                                        let switched = match action {
+                                            config::Action::TabNext => {
+                                                app.cycle_tab(true, &snap)
+                                            }
+                                            config::Action::TabPrev => {
+                                                app.cycle_tab(false, &snap)
+                                            }
+                                            config::Action::TabSelect(i) => {
+                                                app.switch_tab(i, &snap)
+                                            }
+                                            _ => unreachable!(),
+                                        };
+                                        if switched {
+                                            refresh_output(&mut snap, app.selected);
+                                            refresh_split_output(&mut snap, &app);
+                                            last_action = Some(app.tab_label());
+                                        } else {
+                                            last_action = Some(format!(
+                                                "{} (prefix+c new tab)",
+                                                app.tab_label()
+                                            ));
+                                        }
+                                        watcher.set_data(herdr_data(&snap, &app, &args));
+                                    }
+                                    config::Action::CloseTab => {
+                                        // prefix+x: close split pane
+                                        // first, else the tab. The
+                                        // terminal keeps running.
+                                        if app.split.take().is_some() {
+                                            last_action = Some(
+                                                "pane closed (terminal still running)".into(),
+                                            );
+                                        } else if app.close_tab(&snap) {
+                                            refresh_output(&mut snap, app.selected);
+                                            refresh_split_output(&mut snap, &app);
+                                            last_action = Some(format!(
+                                                "tab closed \u{2014} {}",
+                                                app.tab_label()
+                                            ));
+                                        } else {
+                                            last_action = Some(
+                                                "last tab \u{2014} prefix+c opens another".into(),
+                                            );
+                                        }
+                                        watcher.set_data(herdr_data(&snap, &app, &args));
+                                    }
                                     config::Action::NewTerminal
+                                    | config::Action::NewTab
                                     | config::Action::SplitVertical
                                     | config::Action::SplitHorizontal => {
                                         // #78 new panes: spawn a shell
@@ -2523,11 +2883,23 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         if layout.main_split >= 100 {
                                             layout.main_split = 0;
                                         }
+                                        let is_new_tab =
+                                            action == config::Action::NewTab;
                                         let finish = |app: &mut App,
                                                           snap: &hc::Snapshot,
                                                           idx: usize,
                                                           what: &str|
                                          -> String {
+                                            if is_new_tab {
+                                                let label = &snap.terminals[idx].label;
+                                                let name = label
+                                                    .split_whitespace()
+                                                    .find(|w| w.starts_with("shell"))
+                                                    .or_else(|| label.split_whitespace().next())
+                                                    .unwrap_or("shell")
+                                                    .to_string();
+                                                app.new_tab(&name, snap);
+                                            }
                                             app.selected = idx;
                                             app.focus_pane = FocusPane::Pane;
                                             app.split = match (dir, &prev_address) {
@@ -2593,7 +2965,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                                                 &mut app,
                                                                 &snap,
                                                                 idx,
-                                                                "new terminal",
+                                                                if is_new_tab { "new tab" } else { "new terminal" },
                                                             ));
                                                             refresh_output(
                                                                 &mut snap,
@@ -2622,7 +2994,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                                 &mut app,
                                                 &snap,
                                                 idx,
-                                                "new demo terminal",
+                                                if is_new_tab { "new demo tab" } else { "new demo terminal" },
                                             ));
                                         }
                                         watcher.set_data(herdr_data(
@@ -2812,7 +3184,24 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                     // pane (#68): it looks like
                                     // the terminal, so typing
                                     // must go to the terminal.
-                                    if ratatui_shell::action_at(&hitboxes, mouse.column, mouse.row)
+                                    if args.cfg.show_tab_bar
+                                        && mouse.row == geo.tab_bar.y
+                                        && tab_at(
+                                            frame.width,
+                                            &app,
+                                            if snap.live { 10 } else if snap.hc_missing { 22 } else { 7 },
+                                            mouse.column,
+                                        )
+                                        .is_some_and(|i| app.switch_tab(i, &snap))
+                                    {
+                                        // Click a tab (#97): switch,
+                                        // keeping each tab's own
+                                        // terminal/input/split.
+                                        refresh_output(&mut snap, app.selected);
+                                        refresh_split_output(&mut snap, &app);
+                                        last_action = Some(app.tab_label());
+                                        watcher.set_data(herdr_data(&snap, &app, &args));
+                                    } else if ratatui_shell::action_at(&hitboxes, mouse.column, mouse.row)
                                         == Some(ratatui_shell::PTY_PANE_ACTION)
                                         && !snap.terminals.is_empty()
                                     {
@@ -3059,7 +3448,7 @@ mod tests {
         assert!(app.input.is_empty());
         demo_echo(&mut snap, app.selected, &line);
         let output = &snap.terminals[0].output;
-        assert!(output.iter().any(|l| l == "> echo hi"), "{output:?}");
+        assert!(output.iter().any(|l| l.ends_with("$ echo hi") || l.ends_with("# echo hi")), "{output:?}");
         assert!(output.iter().any(|l| l.contains("demo")), "{output:?}");
         // Other terminals untouched.
         assert!(!snap.terminals[1].output.iter().any(|l| l.contains("echo hi")));
@@ -3183,6 +3572,50 @@ mod tests {
         assert!(w.watched_files().is_empty());
         assert!(w.set_data(HerdrData::default()));
         assert!(w.last_error.is_none(), "{:?}", w.last_error);
+    }
+
+    #[cfg(not(feature = "quickjs"))]
+    #[test]
+    fn no_quickjs_default_import_mod_falls_back_embedded() {
+        // CI smoke regression: --check --demo from a checkout
+        // finds mods/example/mod.js (import syntax) on disk;
+        // the no-QuickJS build must fall back to the embedded
+        // JSON-tree example, not exit 1. Explicit --mod errors.
+        let example = PathBuf::from("../../mods/example/mod.js");
+        assert!(example.exists(), "{example:?}");
+        let mut cfg = config::Config::default();
+        cfg.default_mod = Some(example.clone());
+        let args = Args {
+            mod_path: None,
+            demo: true,
+            check: true,
+            snapshot: false,
+            report_issue: false,
+            overrides: config::Overrides { no_config: true, ..Default::default() },
+            cfg,
+        };
+        let w = args.watcher(HerdrData::default()).unwrap();
+        assert!(w.node.count() > 1, "{}", w.node.kind);
+        assert!(w.watched_files().is_empty(), "embedded fallback");
+        check(&args).unwrap();
+
+        let explicit = Args {
+            mod_path: Some(example),
+            ..Args {
+                mod_path: None,
+                demo: true,
+                check: true,
+                snapshot: false,
+                report_issue: false,
+                overrides: config::Overrides {
+                    no_config: true,
+                    ..Default::default()
+                },
+                cfg: config::Config::default(),
+            }
+        };
+        let err = explicit.watcher(HerdrData::default()).err().unwrap();
+        assert!(err.contains("import syntax needs the quickjs"), "{err}");
     }
 
     #[test]
@@ -3424,8 +3857,8 @@ mod tests {
         let cfg = config::Config::default();
         let text = draw_text(&cfg, &App::default());
         let lines: Vec<&str> = text.lines().collect();
-        assert!(lines[0].contains("╭ main ╮"), "tab bar: {}", lines[0]);
-        assert!(lines[0].contains("terminals") && lines[0].contains("mods"), "{}", lines[0]);
+        assert!(lines[0].contains("╭ 1 main ╮"), "tab bar: {}", lines[0]);
+        assert!(!lines[0].contains("terminals"), "no label tabs: {}", lines[0]);
         assert!(lines[1].contains('┬'), "sidebar/mod top junction: {}", lines[1]);
         assert!(lines[28].contains('┴'), "bottom junction: {}", lines[28]);
         assert!(text.contains('├') && text.contains('┤'), "inner pane tees:\n{text}");
@@ -3436,32 +3869,33 @@ mod tests {
         // Focused: mode pill flips to PANE with hints only;
         // the input line itself is the last row inside the
         // output pane (#58), not in the status bar.
-        let app = App { selected: 0, focus_pane: FocusPane::Pane, input: "ls".into(), input_cursor: 2, split: None };
+        let app = App { selected: 0, focus_pane: FocusPane::Pane, input: "ls".into(), input_cursor: 2, split: None, ..Default::default() };
         let text = draw_text(&cfg, &app);
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[29].starts_with("PANE"), "{text}");
         assert!(lines[29].contains("Enter send"), "{}", lines[29]);
-        assert!(!lines[29].contains("> ls"), "input not in status bar: {}", lines[29]);
+        assert!(!lines[29].contains("$ ls"), "input not in status bar: {}", lines[29]);
         // One-line mod strip by default (#70): mod interior
         // is row 2 only, terminal title on the shared border
         // row 3, terminal pane gets the rest. Input directly
-        // under the 4 demo output lines, no blank gap (#58).
+        // under the demo output lines, no blank gap (#58).
         assert!(!lines[2].contains("terminal:"), "mod strip is one interior line: {}", lines[2]);
         assert!(lines[2].contains("expand)"), "strip not blank, has hint: {}", lines[2]);
         assert!(lines[3].contains("terminal: t1"), "terminal title: {}", lines[3]);
-        assert!(lines[7].contains("working"), "last output: {}", lines[7]);
-        assert!(lines[8].contains("> ls"), "input under output: {}", lines[8]);
-        assert!(!lines[27].contains("> ls"), "not at pane bottom: {}", lines[27]);
+        assert!(lines[21].contains("not sent anywhere"), "last output: {}", lines[21]);
+        assert!(lines[22].contains("$ ls") || lines[22].contains("# ls"), "PS1 input under output: {}", lines[22]);
+        assert!(!lines[27].contains("$ ls"), "not at pane bottom: {}", lines[27]);
         assert!(lines[28].contains('┴'), "pane bottom border: {}", lines[28]);
-        // Empty input shows a visible placeholder in-pane.
-        let app = App { selected: 0, focus_pane: FocusPane::Pane, input: String::new(), input_cursor: 0, split: None };
+        // Empty input: normal shell PS1 + cursor, no
+        // placeholder text (#96).
+        let app = App { selected: 0, focus_pane: FocusPane::Pane, input: String::new(), input_cursor: 0, split: None, ..Default::default() };
         let text = draw_text(&cfg, &app);
         let lines: Vec<&str> = text.lines().collect();
         assert!(
-            lines[8].contains("> type command, Enter send"),
-            "placeholder under output: {}", lines[8]
+            lines[22].contains("$ ") || lines[22].contains("# "),
+            "PS1 under output: {}", lines[22]
         );
-        assert!(!lines[29].contains("type command"), "not in status bar: {}", lines[29]);
+        assert!(!text.contains("type command"), "no placeholder:\n{text}");
         // Bars off: frame fills the height, no chrome rows.
         let cfg = config::Config {
             show_tab_bar: false,
@@ -3652,6 +4086,30 @@ mod tests {
     }
 
     #[test]
+    fn shell_prompt_ps1_from_output() {
+        // #96: normal PS1, extracted from the terminal's own
+        // last prompt line; that line is not duplicated.
+        assert_eq!(parse_shell_prompt("$").as_deref(), Some("$ "));
+        assert_eq!(parse_shell_prompt("~ #").as_deref(), Some("~ # "));
+        assert_eq!(
+            parse_shell_prompt("user@host:~$").as_deref(),
+            Some("user@host:~$ ")
+        );
+        assert_eq!(
+            parse_shell_prompt("[root@host /work]#").as_deref(),
+            Some("[root@host /work]# ")
+        );
+        assert_eq!(parse_shell_prompt("hello from t1"), None);
+        assert_eq!(parse_shell_prompt("total 100$"), None);
+        assert_eq!(parse_shell_prompt("$ echo hi"), None, "history, not current prompt");
+        let out = vec!["echo REAL".into(), "REAL".into(), "~ # ".into(), "".into()];
+        assert_eq!(shell_prompt(&out), ("~ # ".into(), 2));
+        let (fallback, len) = shell_prompt(&["working".into()]);
+        assert!(fallback == "$ " || fallback == "# ", "{fallback:?}");
+        assert_eq!(len, 1);
+    }
+
+    #[test]
     fn new_pane_demo_split_draw_and_click() {
         // #78: demo new pane is labelled, unique, split shows
         // both terminals with input in the selected (new) one.
@@ -3684,7 +4142,7 @@ mod tests {
             split_click_index(&geo, &cfg, &app, &snap, first.x + 2, first.y + 2),
             Some(0)
         );
-        // Draw: both pane titles visible, input placeholder once.
+        // Draw: both pane titles visible, PS1 input, no placeholder.
         let mod_path = std::env::temp_dir().join(format!(
             "herdr-rtui-split-test-{}.js", std::process::id()));
         std::fs::write(&mod_path, r#"export default {"type":"text","text":"hi"};"#).unwrap();
@@ -3700,7 +4158,7 @@ mod tests {
         assert!(text.contains("t1 claude"), "first pane:\n{text}");
         assert!(text.contains("click to select"), "other pane hint:\n{text}");
         assert!(text.contains("typing here"), "new pane focused:\n{text}");
-        assert_eq!(text.matches("type command, Enter send").count(), 1);
+        assert!(!text.contains("type command"), "no placeholder:\n{text}");
     }
 }
 
@@ -3727,4 +4185,50 @@ fn main() {
         std::process::exit(1);
     }
 
+    #[test]
+    fn real_tabs_keep_own_terminal_input_split() {
+        // #97: default main tab; new tab, switch by index /
+        // cycle / click region, per-tab input+split, close.
+        let mut snap = hc::demo_snapshot("test");
+        let mut app = App::default();
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].name, "main");
+        app.selected = 0;
+        app.focus_pane = FocusPane::Pane;
+        app.input = "echo main".into();
+        app.input_cursor = 9;
+        // prefix+c: demo terminal in a new tab.
+        let idx = demo_new_terminal(&mut snap);
+        app.new_tab("shell4", &snap);
+        app.selected = idx;
+        app.input = "ls".into();
+        app.input_cursor = 2;
+        app.split = Some(SplitPane {
+            dir: SplitDir::Vertical,
+            first: snap.terminals[0].address.clone(),
+            second: snap.terminals[idx].address.clone(),
+        });
+        assert_eq!(app.tab_label(), "tab 2/2 shell4");
+        // prefix+p back: main input restored, no split.
+        assert!(app.cycle_tab(false, &snap));
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.input, "echo main");
+        assert!(app.split.is_none());
+        // prefix+2 / click region for tab 2.
+        assert_eq!(tab_at(100, &app, 7, 24), Some(1));
+        assert!(app.switch_tab(1, &snap));
+        assert_eq!(app.selected, idx);
+        assert_eq!(app.input, "ls");
+        assert!(app.split.is_some());
+        // prefix+n wraps to main; prefix+x closes tab 2,
+        // terminal itself stays in the list.
+        assert!(app.cycle_tab(true, &snap));
+        assert!(app.switch_tab(1, &snap));
+        app.split = None;
+        assert!(app.close_tab(&snap));
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(snap.terminals.len(), 4);
+        assert!(!app.close_tab(&snap), "last tab stays");
+        assert!(!app.cycle_tab(true, &snap));
+    }
 }

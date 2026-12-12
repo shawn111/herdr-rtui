@@ -1,4 +1,20 @@
-# Release checklist — v0.1.0
+# Release checklist
+
+## Dev vs full (issue #94)
+
+- Dev: push/PR CI is Linux musl only. Every push to `main`
+  (merged PR) auto-builds a musl-only dev artifact stamped
+  `<base>-<MMDDHHMM>` (e.g. `0.2.7-12121607`): Actions →
+  `release` run → artifact `herdr-rtui-<version>-musl-dev`,
+  unzip, verify `SHA256SUMS.txt`, run it. Manual `release`
+  run (default `full=false`) rebuilds one on demand. No
+  GitHub Release, no npm, never all platforms for dev.
+- Full, only when a human says ready: manual `test` run
+  `full=true` (all platforms), manual `release` run
+  `full=true` + tag, verify assets, then manual
+  `npm-publish` run. npm never auto-publishes on release.
+
+## Original v0.1.0 gate (historical)
 
 **Gate:** tag `v0.1.0` only after herdr-rtui runs against a real,
 running herdr-core (`hc`) — issue #3. The release workflow

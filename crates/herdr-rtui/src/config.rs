@@ -128,9 +128,20 @@ pub enum Action {
     ReloadConfig,
     /// Copy prefilled report-issue URL + open it in browser.
     ReportIssue,
-    /// New terminal pane (legacy `prefix+c` new tab): spawn a
-    /// shell terminal, select + focus it (full terminal pane).
+    /// New terminal pane: spawn a shell terminal, select +
+    /// focus it in the current tab (full terminal pane).
     NewTerminal,
+    /// New tab (legacy `prefix+c`, #97): spawn a shell
+    /// terminal in a new switchable tab and focus it.
+    NewTab,
+    /// Cycle tabs (legacy `prefix+n` / `prefix+p`, #97).
+    TabNext,
+    TabPrev,
+    /// Select tab by 0-based index (legacy `prefix+1..9`).
+    TabSelect(usize),
+    /// Close split pane, else tab (legacy `prefix+x`, #97).
+    /// The terminal itself keeps running in hc.
+    CloseTab,
     /// Split vertical (legacy `prefix+v`): new terminal beside
     /// the current one, both visible, new one focused.
     SplitVertical,
@@ -160,6 +171,11 @@ impl Action {
             Action::ReloadConfig => "reload_config".into(),
             Action::ReportIssue => "report_issue".into(),
             Action::NewTerminal => "new_terminal".into(),
+            Action::NewTab => "new_tab".into(),
+            Action::TabNext => "tab_next".into(),
+            Action::TabPrev => "tab_prev".into(),
+            Action::TabSelect(i) => format!("tab_select:{}", i + 1),
+            Action::CloseTab => "close_tab".into(),
             Action::SplitVertical => "split_vertical".into(),
             Action::SplitHorizontal => "split_horizontal".into(),
             Action::Mod(s) => s.clone(),
@@ -187,9 +203,16 @@ pub fn action_for_command(cmd: &str) -> Action {
         "help" => Action::Help,
         "reload_config" | "reload" => Action::ReloadConfig,
         "report_issue" | "report.issue" => Action::ReportIssue,
-        "new_terminal" | "new_tab" | "tab.new" | "pane.new" | "terminal.new" => {
-            Action::NewTerminal
-        }
+        "new_terminal" | "pane.new" | "terminal.new" => Action::NewTerminal,
+        "new_tab" | "tab.new" => Action::NewTab,
+        "tab_next" | "tab.next" => Action::TabNext,
+        "tab_prev" | "tab.prev" => Action::TabPrev,
+        "tab_select" | "tab.select" => arg
+            .and_then(|a| a.parse::<usize>().ok())
+            .filter(|i| *i >= 1)
+            .map(|i| Action::TabSelect(i - 1))
+            .unwrap_or_else(|| Action::Unsupported(cmd.into())),
+        "close_tab" | "tab.close" | "close_pane" | "pane.close" => Action::CloseTab,
         "split_vertical" | "split.vertical" | "pane.split_vertical" | "pane.split" => {
             Action::SplitVertical
         }
@@ -198,9 +221,9 @@ pub fn action_for_command(cmd: &str) -> Action {
         }
         // herdr-app commands with an rtui equivalent
         "window.close" | "app.quit" => Action::Quit,
-        "agent.next" | "tab.next" | "space.next" => Action::SelectNext,
-        "agent.prev" | "tab.prev" | "space.prev" => Action::SelectPrev,
-        "select_index" | "agent.select" | "tab.select" | "space.select" => arg
+        "agent.next" | "space.next" => Action::SelectNext,
+        "agent.prev" | "space.prev" => Action::SelectPrev,
+        "select_index" | "agent.select" | "space.select" => arg
             .and_then(|a| a.parse::<usize>().ok())
             .filter(|i| *i >= 1)
             .map(|i| Action::SelectIndex(i - 1))
@@ -217,7 +240,7 @@ pub fn action_for_command(cmd: &str) -> Action {
     }
 }
 
-/// Built-in new-pane prefix bindings (#78), used only when
+/// Built-in tab/new-pane prefix bindings (#78/#97), used only when
 /// neither keys.json nor the loaded mod binds the chord — so
 /// `prefix+c`/`v`/`-` work with the default mod, while a mod
 /// binding (e.g. changelog's `prefix+c`) still wins. Returns
@@ -241,9 +264,15 @@ pub fn builtin_prefix_action(
         };
     }
     match chord.key.as_str() {
-        "c" if !chord.shift => Some(Action::NewTerminal),
+        "c" if !chord.shift => Some(Action::NewTab),
+        "n" if !chord.shift => Some(Action::TabNext),
+        "p" if !chord.shift => Some(Action::TabPrev),
+        "x" => Some(Action::CloseTab),
         "v" if !chord.shift => Some(Action::SplitVertical),
         "-" => Some(Action::SplitHorizontal),
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() && k != "0" => {
+            Some(Action::TabSelect(k.parse::<usize>().unwrap() - 1))
+        }
         _ => None,
     }
 }
@@ -1775,12 +1804,19 @@ mod tests {
     fn new_pane_actions_and_builtin_prefix() {
         // #78: action names + built-in prefix fallback.
         assert_eq!(action_for_command("new_terminal"), Action::NewTerminal);
-        assert_eq!(action_for_command("tab.new"), Action::NewTerminal);
+        assert_eq!(action_for_command("tab.new"), Action::NewTab);
+        assert_eq!(action_for_command("tab.next"), Action::TabNext);
+        assert_eq!(action_for_command("tab_select:2"), Action::TabSelect(1));
+        assert_eq!(action_for_command("pane.close"), Action::CloseTab);
         assert_eq!(action_for_command("split_vertical"), Action::SplitVertical);
         assert_eq!(action_for_command("pane.split_horizontal"), Action::SplitHorizontal);
         let none = std::collections::BTreeMap::new();
         for (spec, want) in [
-            ("prefix+c", Action::NewTerminal),
+            ("prefix+c", Action::NewTab),
+            ("prefix+n", Action::TabNext),
+            ("prefix+p", Action::TabPrev),
+            ("prefix+2", Action::TabSelect(1)),
+            ("prefix+x", Action::CloseTab),
             ("prefix+v", Action::SplitVertical),
             ("prefix+minus", Action::SplitHorizontal),
             ("prefix+-", Action::SplitHorizontal),

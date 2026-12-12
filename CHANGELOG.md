@@ -2,7 +2,55 @@
 
 ## Unreleased
 
+### Added
+- Real tabs (#97), like herdr-app: default `1 main` tab in
+  the tab bar, click a tab to switch, `prefix+c` new tab
+  (spawns a shell terminal), `prefix+n`/`p` cycle,
+  `prefix+1`..`9` select, `prefix+x` closes the split pane
+  else the tab (terminal keeps running). Each tab keeps its
+  own selected terminal, input, split and focus. The fake
+  `terminals`/`mods`/`layouts` label tabs are gone;
+  self-review now fails if the bar is labels again.
+
+### Changed
+- Dev builds are Linux musl only (#94): push/PR CI tests the
+  musl target, every push to `main` (merged PR) auto-builds
+  a musl-only dev artifact stamped `<base>-<MMDDHHMM>`
+  (e.g. `0.2.7-12121607`), and the full multi-platform
+  matrix/release plus npm publish run only manually when a
+  human says ready. npm no longer auto-publishes on release.
+
 ### Fixed
+- No-QuickJS build no longer exits when the default mod on
+  disk uses import syntax (e.g. `--check --demo` from a repo
+  checkout, which broke dev CI smoke): it falls back to the
+  embedded JSON-tree example mod. An explicit `--mod` still
+  errors clearly. Dev CI now smokes the QuickJS binary
+  before the no-QuickJS build overwrites it, then smokes
+  the no-QuickJS binary's embedded fallback too.
+- Terminal input row is a normal shell PS1 (#96): `$ `,
+  `# ` for root, or the terminal's own last prompt
+  (`user@host:~$`, `~ #` from real hc) reused as the input
+  row instead of duplicated above it. The
+  `> type command, Enter send` placeholder is gone; typing
+  goes after the prompt. Self-review gained a
+  `frame/ps1-prompt` nonsense check.
+- QuickJS mod runtime resource caps (#82): 64 MiB heap and
+  1 MiB stack limits, mod source/import size budgets, UI tree
+  node/depth/string caps validated iteratively at entry,
+  iterative tree count/drop and render depth guard, one
+  absolute deadline per host entry (native file/git calls
+  refuse to start after it), and session poisoning on
+  interrupt/OOM/stack-overflow. Hostile-mod tests cover
+  memory bombs, recursion, deep/wide trees and oversize
+  source/imports.
+- Self-review nonsense: sidebar terminal/machine rows now
+  truncate with an ellipsis instead of jamming mid-word
+  against the border; the demo terminal shows a simulated
+  session plus real-function help instead of a mostly blank
+  pane; `--check` next-steps numbering is sequential
+  (was 1,1,2,3,4 with --demo); README history updated to
+  v0.2.7. `scripts/self-review.py`: 18 pass, 0 warn.
 - Mod `gitStatus()` / `gitDiff()` can no longer execute
   commands from a malicious repo's config/attributes (#80):
   fsmonitor, hooks, pager, ssh/askpass, credential helper and

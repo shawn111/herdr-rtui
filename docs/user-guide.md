@@ -286,10 +286,13 @@ terminal sidebar (left) and mod panel (right) sharing a border
 line, bordered mod panes sharing lines with each other and with
 the frame (`├┤┬┴┼` junctions, rounded outer corners, title in the
 top border, focused pane accent+bold, unfocused dim) — and a
-status/help bar (bottom). The tab bar's rounded active tab
-(`╭ main ╮`) and the dim `terminals` / `mods` / `layouts` labels
-are chrome for the one surface rtui has today, not yet switchable
-workspaces; the right end shows `● hc live`, `○ demo`, or
+status/help bar (bottom). The tab bar shows real switchable
+tabs (`╭ 1 main ╮` active, dim inactive): click a tab, or
+`prefix+c` new tab (spawns a shell terminal), `prefix+n`/`p`
+cycle, `prefix+1`..`9` select, `prefix+x` closes the split
+pane else the tab (the terminal keeps running in hc). Each
+tab keeps its own selected terminal, input line, split and
+focus. The right end shows `● hc live`, `○ demo`, or
 `○ demo — hc not found` when no core answered (the status bar then
 also says `demo: hc not found — start hc / set HC_SOCKET`). The
 status bar leads with the mode pill (`NORMAL` sidebar / `MOD` / `PANE`),
@@ -580,16 +583,18 @@ herdr-rtui --mod mods/legacy-hotkeys/mod.js
 ```
 
 Prefix `ctrl+b` (change with `"prefix"` in settings), then:
-`q` quit (detach), `n`/`p` next/previous, `1`–`9` select,
+`q` quit (detach), `n`/`p` next/previous **tab**, `1`–`9`
+select **tab**, `c` new **tab**, `x` close split pane else
+tab (#97 real tabs; also built in without this mod),
 `h`/`j`/`k`/`l` unfocus/next/prev/focus, `tab` cycle,
 `b` toggle sidebar, `?` help, `shift+r` reload config,
-`c` new terminal, `v` split vertical, `-` split horizontal
-(#78; also built in without this mod — keys.json/mod bindings
-win, `hotkeys: false` disables). Live new panes spawn a shell
+`v` split vertical, `-` split horizontal
+(#78; keys.json/mod bindings win, `hotkeys: false` disables).
+Live new tabs/panes spawn a shell
 via `hc run --bg` and are selected + focused; splits show the
 previous terminal beside/below (click to select, two max);
 demo mode adds a labelled demo pane instead. Legacy bindings
-with no rtui equivalent yet (close, zoom, pickers, resize,
+with no rtui equivalent yet (zoom, pickers, resize,
 settings) are listed in the mod's panel, not registered. Legacy `~/.config/herdr/config.toml` is not parsed;
 remap via `prefix` / `hotkeys` in settings.json instead.
 
