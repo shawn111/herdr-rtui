@@ -33,7 +33,7 @@ jobs:
       - name: Assemble site
         run: |
           mkdir -p _site/assets/gallery
-          cp docs/index.html docs/gallery.html _site/
+          cp docs/index.html docs/index.zh-TW.html docs/gallery.html _site/
           cp assets/logo.png assets/logo-icon.png assets/preview.gif assets/preview.png _site/assets/
           cp assets/gallery/*.png _site/assets/gallery/
 
