@@ -4,7 +4,9 @@
 //!
 //! Safety model: mods get no exec and no writes. The host runs
 //! only fixed read-only `git status` / `git diff` commands (with a
-//! timeout and output cap) and reads files under the workdir or
+//! timeout and output cap), hardened so repo config/attributes
+//! cannot execute commands via fsmonitor/hooks/textconv/external
+//! diff (#80; see `git_command`), and reads files under the workdir or
 //! the config homes; canonicalised paths must stay under one of
 //! those roots, so `../` and symlink escapes are rejected. Reads
 //! are capped at 64 KiB, listings at 500 entries, diffs at
@@ -251,16 +253,68 @@ pub fn read_file(ctx: &WorkspaceContext, path: &str) -> Result<Value, String> {
     }))
 }
 
+/// Null device path for config overrides (hooksPath, attributes).
+#[cfg(windows)]
+const NULL_PATH: &str = "NUL";
+#[cfg(not(windows))]
+const NULL_PATH: &str = "/dev/null";
+
+/// Build the hardened git command (#80). A cloned repo's config /
+/// attributes must never turn a read-only status/diff poll into
+/// code execution, so every config key that names a command is
+/// overridden on the command line (highest precedence, beats
+/// repo config and its includes): fsmonitor, hooks, pager, ssh,
+/// askpass, credential helper, external diff. Textconv / diff
+/// drivers are disabled at the diff call site
+/// (`--no-ext-diff --no-textconv`). The child environment is
+/// scrubbed to an allowlist so inherited `GIT_*` (GIT_DIR,
+/// GIT_CONFIG_COUNT, GIT_EXTERNAL_DIFF, …) cannot redirect or
+/// reconfigure the command; system/global git config is ignored
+/// entirely. Submodules are never entered.
+fn git_command(ctx: &WorkspaceContext, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("--no-pager");
+    for kv in [
+        "core.fsmonitor=false".to_string(),
+        format!("core.hooksPath={NULL_PATH}"),
+        "core.pager=cat".to_string(),
+        "core.sshCommand=".to_string(),
+        "core.askPass=".to_string(),
+        format!("core.attributesFile={NULL_PATH}"),
+        "credential.helper=".to_string(),
+        "diff.external=".to_string(),
+        "protocol.allow=never".to_string(),
+        "status.submoduleSummary=false".to_string(),
+    ] {
+        cmd.arg("-c").arg(kv);
+    }
+    cmd.arg("-C").arg(&ctx.workdir).args(args);
+    cmd.env_clear();
+    // Allowlist only what git needs to run at all; notably no
+    // GIT_* is inherited.
+    for key in [
+        "PATH", "HOME", "USERPROFILE", "SystemRoot", "TEMP", "TMP",
+        "LANG", "LC_ALL",
+    ] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", NULL_PATH)
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .env("PAGER", "cat");
+    cmd
+}
+
 /// Run one fixed read-only git command in the workdir with a
 /// timeout and output cap. Args are host-chosen; a user path is
 /// only ever passed after `--` as a validated relative path.
 fn run_git(ctx: &WorkspaceContext, args: &[&str]) -> Result<String, String> {
-    let mut child = Command::new("git")
-        .arg("--no-pager")
-        .arg("-C")
-        .arg(&ctx.workdir)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
+    let mut child = git_command(ctx, args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -313,7 +367,10 @@ pub fn git_status(ctx: &WorkspaceContext) -> Value {
             ],
         });
     }
-    match run_git(ctx, &["status", "--porcelain=v1", "--branch"]) {
+    match run_git(
+        ctx,
+        &["status", "--porcelain=v1", "--branch", "--ignore-submodules=all"],
+    ) {
         Ok(text) => {
             let (branch, entries) = parse_git_status(&text);
             json!({"branch": branch, "entries": entries, "demo": false})
@@ -359,7 +416,16 @@ pub fn git_diff(ctx: &WorkspaceContext, path: Option<&str>) -> Result<Value, Str
         let text = demo_diff(path);
         return Ok(diff_json(path, &text, true));
     }
-    let mut args = vec!["diff", "--no-color"];
+    // --no-ext-diff / --no-textconv: repo config diff drivers
+    // (diff.external, diff.<driver>.command/textconv via
+    // .gitattributes) must never execute (#80).
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=all",
+    ];
     let rel;
     if let Some(p) = path.filter(|p| !p.is_empty()) {
         let canon = ctx.resolve_guarded(p)?;
@@ -598,6 +664,99 @@ mod tests {
             "{diff}");
         // Diff path escape is rejected before git ever runs.
         assert!(git_diff(&ctx, Some("/etc/passwd")).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn git_command_is_hardened() {
+        let (_dir, ctx) = temp_ctx();
+        let cmd = git_command(&ctx, &["diff", "--no-ext-diff", "--no-textconv"]);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for want in [
+            "core.fsmonitor=false",
+            "diff.external=",
+            "protocol.allow=never",
+            "--no-ext-diff",
+            "--no-textconv",
+        ] {
+            assert!(args.iter().any(|a| a == want), "missing {want}: {args:?}");
+        }
+        assert!(args.iter().any(|a| a.starts_with("core.hooksPath=")));
+        // Environment is allowlisted: our fixed GIT_* only, nothing
+        // inherited (env_clear + explicit sets).
+        let envs: Vec<String> = cmd
+            .get_envs()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for banned in ["GIT_DIR", "GIT_CONFIG_COUNT", "GIT_EXTERNAL_DIFF"] {
+            assert!(!envs.iter().any(|k| k == banned), "{banned} leaked");
+        }
+        assert!(envs.iter().any(|k| k == "GIT_CONFIG_GLOBAL"));
+        std::fs::remove_dir_all(&_dir).ok();
+    }
+
+    /// #80 regression: a malicious repo config/attributes must not
+    /// execute anything when a mod polls gitStatus()/gitDiff().
+    #[cfg(unix)]
+    #[test]
+    fn git_status_and_diff_do_not_exec_repo_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, ctx) = temp_ctx();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C").arg(&dir)
+                .args(["-c", "user.email=t@example.com",
+                       "-c", "user.name=t"])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        if !git(&["init", "-q", "-b", "main"]).status.success() {
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        std::fs::write(dir.join(".gitattributes"),
+                       "*.md diff=evil filter=evil\n").unwrap();
+        assert!(git(&["add", "README.md", ".gitattributes"]).status.success());
+        assert!(git(&["commit", "-qm", "init"]).status.success());
+        // Attacker payload: every exec vector points at a script
+        // that drops a marker. Written straight into .git/config
+        // (as a malicious clone would carry it).
+        let marker = dir.join("PWNED");
+        let script = dir.join("evil.sh");
+        std::fs::write(&script, format!(
+            "#!/bin/sh\ntouch {}\ncat\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script,
+            std::fs::Permissions::from_mode(0o755)).unwrap();
+        let s = script.display();
+        let mut cfg = std::fs::read_to_string(dir.join(".git/config")).unwrap();
+        cfg.push_str(&format!(
+            "[core]\n\tfsmonitor = {s}\n\thooksPath = {dir}\n\
+             [diff]\n\texternal = {s}\n\
+             [diff \"evil\"]\n\tcommand = {s}\n\ttextconv = {s}\n\
+             [filter \"evil\"]\n\tclean = {s}\n\tsmudge = {s}\n",
+            dir = dir.display()));
+        std::fs::write(dir.join(".git/config"), cfg).unwrap();
+        // A hook that would fire on index refresh, if hooks ran.
+        let hook = dir.join("post-index-change");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display()))
+            .unwrap();
+        std::fs::set_permissions(&hook,
+            std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("README.md"), "# hi\nchanged\n").unwrap();
+
+        let status = git_status(&ctx);
+        assert_eq!(status["branch"], "main", "{status}");
+        let diff = git_diff(&ctx, Some("README.md")).unwrap();
+        assert!(diff["lines"].as_array().unwrap().iter()
+            .any(|l| l["kind"] == "add"
+                && l["text"].as_str().unwrap().contains("changed")),
+            "diff still works: {diff}");
+        assert!(!marker.exists(),
+                "repo config executed a command during status/diff");
         std::fs::remove_dir_all(&dir).ok();
     }
 
