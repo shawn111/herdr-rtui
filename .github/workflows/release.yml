@@ -1,10 +1,12 @@
 name: release
 
 # Dev vs full release (issue #94):
-# - Default (manual run, full=false): DEV build — Linux musl
-#   (x86_64) only, version stamped <base>-<MMDDHHMM> in
-#   Asia/Taipei time (e.g. base 0.2.7 -> 0.2.7-12121607),
-#   uploaded as a workflow artifact. No GitHub Release, no npm:
+# - Auto DEV build: every push to main (i.e. every merged PR)
+#   builds Linux musl only, version stamped <base>-<MMDDHHMM>,
+#   uploaded as a workflow artifact to download and test.
+#   Manual run with full=false does the same on demand.
+#   Linux musl (x86_64) only, Asia/Taipei stamp (e.g. base
+#   0.2.7 -> 0.2.7-12121607). No GitHub Release, no npm:
 #   "latest" stays the last human-approved full release.
 # - Full (manual run with full=true + tag, or pushing a v* tag):
 #   all platforms (Linux gnu+musl, macOS arm64+x86_64, Windows,
@@ -16,6 +18,8 @@ name: release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -30,8 +34,16 @@ on:
         required: false
         type: string
 
+# Dev artifact needs read only; the full-release job below
+# escalates to contents: write for publishing.
 permissions:
-  contents: write
+  contents: read
+
+# A newer merge supersedes a still-running dev build; tag /
+# manual full runs are never cancelled.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 jobs:
   setup:
@@ -50,9 +62,10 @@ jobs:
           INPUT_FULL: ${{ inputs.full }}
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = "push" ] || [ "$INPUT_FULL" = "true" ]; then
+          if { [ "$EVENT" = "push" ] && [ "$REF_TYPE" = "tag" ]; } || [ "$INPUT_FULL" = "true" ]; then
             full=true
             tag="${INPUT_TAG:-$REF_NAME}"
             if [ -z "$tag" ] || [ "$tag" = "main" ]; then
@@ -242,7 +255,10 @@ jobs:
           ls -lh
           sha256sum *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          echo "### dev build ${{ needs.setup.outputs.version }} (musl only, not a release)" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### dev build ${{ needs.setup.outputs.version }} (musl only, not a release)"
+            echo "Download artifact \`herdr-rtui-${{ needs.setup.outputs.version }}-musl-dev\` from this run, unzip, verify SHA256SUMS.txt, run ./herdr-rtui --version."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload dev artifact
         uses: actions/upload-artifact@v4
@@ -259,6 +275,8 @@ jobs:
     if: needs.setup.outputs.full == 'true'
     needs: [setup, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all archives
         uses: actions/download-artifact@v4
