@@ -3,6 +3,23 @@
 ## Unreleased
 
 ### Added
+- Hide/show the left spaces/machines sidebar: `Ctrl+B b`
+  (`prefix+b`, built-in so it works with the default mod,
+  not only legacy-hotkeys) toggles it at runtime, the
+  terminal pane takes the full width, and focus/Tab/Esc
+  never land on the hidden sidebar. Start hidden with
+  `"show_sidebar": false` in settings.json (rtui
+  extension) or `--no-sidebar`; `--show-sidebar` wins
+  over settings. The runtime toggle is session-only.
+- Spaces + machines in the left sidebar, like herdr-app
+  (#110): spaces on top (status symbol + terminal count,
+  click or `s` / `space.next` switches space) with each
+  space's terminals nested under it — no separate
+  terminals section — and machines below (section shown
+  even when hc reports none).
+  hc has no spaces RPC, so spaces group terminals by record
+  space, else cwd folder, else `main`; `--check` lists
+  spaces, and mod `spaces()` now returns the real grouping.
 - The how-this-was-built story got its best chapter: my wife
   asking "Who are you chatting with?" — Gemini (ideas), Muse
   (building), 麻糬, another Muse on my wife's phone (麻糬檢查
@@ -31,6 +48,20 @@
   Claims need evidence; anything not run is `UNVERIFIED:`.
 
 ### Fixed
+- Example mods now look like their descriptions (reviewed one
+  by one, snapshot vs description): explicit `--mod` starts
+  with the mod pane expanded (65%) instead of a one-line
+  strip (saved `main_split` still wins); vertical flex uses
+  intrinsic content heights (weighted/bordered panes grow,
+  authored gap drops when content overflows, chunks clamp
+  to their area) instead of equal blank bands that squeezed
+  the clock time, agent/help tables and theme tokens out —
+  and overflow could panic the host. Changelog version
+  buttons window around the selection instead of truncating,
+  example-help tables sit side by side, example-agents shows
+  space (not a duplicated tab name), gallery previews
+  regenerated expanded, and self-review checks every mod's
+  description markers.
 - Remaining open-issue sweep (except #86, left for later):
   #75 mod install (`--install-mod`, `--list-mods`, `mod.js`
   discovery), #90 no-shell demo is labelled `demo$` with
