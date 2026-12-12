@@ -85,6 +85,12 @@ pub struct Entry {
     /// Last `terminal.read` failure for this terminal, while
     /// `output` still shows the last good screen (#74).
     pub read_error: Option<String>,
+    /// Space/workspace this terminal belongs to (#110), when
+    /// the record carries one (`space` / `space_name` /
+    /// `workspace`). hc has no spaces RPC — spaces are a
+    /// herdr-app grouping — so absence is normal and the UI
+    /// groups by cwd folder, then `main`.
+    pub space: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -307,7 +313,11 @@ fn entry_from(v: &Value) -> Entry {
                 .filter(|m| !m.is_empty())
         })
         .map(|m| truncate_chars(&m, 128));
+    let space = get(&["space_name", "space", "workspace"])
+        .map(|s| truncate_chars(s.trim(), 128))
+        .filter(|s| !s.is_empty());
     Entry {
+        space,
         label: truncate_chars(&label, 256),
         detail: truncate_chars(&detail, 256),
         address: truncate_chars(&address, 256),
@@ -886,6 +896,7 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
                     "  Ctrl+B c / v / -      new terminal / split panes".into(),
                     "  Tab, Enter            focus this pane and type".into(),
                     "  j / k                 select a terminal on the left".into(),
+                    "  Ctrl+B b              hide/show the left sidebar".into(),
                     "  }                     expand the one-line mod strip".into(),
                     "  Ctrl+B i              report an issue with diagnostics".into(),
                     "".into(),
@@ -894,6 +905,7 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
                 cwd: None,
                 status: Some("working".into()),
                 machine: None,
+                space: Some("herdr-rtui".into()),
                 read_error: None,
             },
             Entry {
@@ -907,6 +919,7 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
                 cwd: None,
                 status: Some("blocked".into()),
                 machine: None,
+                space: Some("herdr-rtui".into()),
                 read_error: None,
             },
             Entry {
@@ -920,6 +933,7 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
                 cwd: None,
                 status: Some("idle".into()),
                 machine: None,
+                space: Some("scratch".into()),
                 read_error: None,
             },
         ],
@@ -931,7 +945,8 @@ pub fn demo_snapshot(reason: &str) -> Snapshot {
             cwd: None,
             status: None,
             machine: None,
-            read_error: None,
+            space: None,
+                read_error: None,
         }],
         socket: None,
         diagnostic: vec![reason.to_string()],

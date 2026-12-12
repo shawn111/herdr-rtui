@@ -45,7 +45,8 @@
 //! The rtui home uses the same file names/format, plus rtui-only
 //! settings keys (`mod`, `layout`, `session`, `socket`,
 //! `sidebar_width`, `border_style`, `padding`, `show_tab_bar`,
-//! `show_status_bar`, `auto_launch_hc`, `hc_path`, `hotkeys`
+//! `show_status_bar`, `show_sidebar`, `auto_launch_hc`,
+//! `hc_path`, `hotkeys`
 //! enable/disable/remap). Unknown keys
 //! are ignored and reported, never fatal; malformed files are
 //! reported and that layer falls back to defaults.
@@ -163,6 +164,12 @@ pub enum Action {
     /// Split horizontal (legacy `prefix+minus`): new terminal
     /// below the current one, both visible, new one focused.
     SplitHorizontal,
+    /// Cycle spaces in the left sidebar (#110): switch the
+    /// active space, terminals filter to it.
+    SpaceNext,
+    SpacePrev,
+    /// Select space by 0-based index (`space.select:<n>`).
+    SpaceSelect(usize),
     /// Mod-registered named action (`herdr.action(name, fn)`),
     /// dispatched to the mod like a button click. Only mod
     /// hotkeys produce this; an unhandled name is reported.
@@ -193,6 +200,9 @@ impl Action {
             Action::CloseTab => "close_tab".into(),
             Action::SplitVertical => "split_vertical".into(),
             Action::SplitHorizontal => "split_horizontal".into(),
+            Action::SpaceNext => "space_next".into(),
+            Action::SpacePrev => "space_prev".into(),
+            Action::SpaceSelect(i) => format!("space_select:{}", i + 1),
             Action::Mod(s) => s.clone(),
             Action::Unsupported(s) => format!("unsupported:{s}"),
         }
@@ -214,7 +224,7 @@ pub fn action_for_command(cmd: &str) -> Action {
         "select_prev" | "previous" | "prev" => Action::SelectPrev,
         "focus" => Action::Focus,
         "unfocus" => Action::Unfocus,
-        "toggle_sidebar" => Action::ToggleSidebar,
+        "toggle_sidebar" | "sidebar.toggle" => Action::ToggleSidebar,
         "help" => Action::Help,
         "reload_config" | "reload" => Action::ReloadConfig,
         "report_issue" | "report.issue" => Action::ReportIssue,
@@ -236,9 +246,16 @@ pub fn action_for_command(cmd: &str) -> Action {
         }
         // herdr-app commands with an rtui equivalent
         "window.close" | "app.quit" => Action::Quit,
-        "agent.next" | "space.next" => Action::SelectNext,
-        "agent.prev" | "space.prev" => Action::SelectPrev,
-        "select_index" | "agent.select" | "space.select" => arg
+        "agent.next" => Action::SelectNext,
+        "agent.prev" => Action::SelectPrev,
+        "space_next" | "space.next" => Action::SpaceNext,
+        "space_prev" | "space.prev" => Action::SpacePrev,
+        "space_select" | "space.select" => arg
+            .and_then(|a| a.parse::<usize>().ok())
+            .filter(|i| *i >= 1)
+            .map(|i| Action::SpaceSelect(i - 1))
+            .unwrap_or_else(|| Action::Unsupported(cmd.into())),
+        "select_index" | "agent.select" => arg
             .and_then(|a| a.parse::<usize>().ok())
             .filter(|i| *i >= 1)
             .map(|i| Action::SelectIndex(i - 1))
@@ -280,6 +297,10 @@ pub fn builtin_prefix_action(
     }
     match chord.key.as_str() {
         "c" if !chord.shift => Some(Action::NewTab),
+        // Hide/show the left sidebar (spaces/machines) with
+        // the default mod too, not only legacy-hotkeys:
+        // Ctrl+B b (prefix is ctrl+b by default).
+        "b" if !chord.shift => Some(Action::ToggleSidebar),
         "n" if !chord.shift => Some(Action::TabNext),
         "p" if !chord.shift => Some(Action::TabPrev),
         "x" => Some(Action::CloseTab),
@@ -601,6 +622,9 @@ pub struct Config {
     pub rtui_home: PathBuf,
     pub palette: Palette,
     pub sidebar_width: u16,
+    /// Left spaces/machines sidebar visible (`show_sidebar`
+    /// in settings.json, rtui extension). Default true;
+    /// `prefix+b` (Ctrl+B b) toggles it at runtime.
     pub sidebar_visible: bool,
     /// Main-area split (rtui extension): 0 (default, #70) =
     /// one-line mod strip over the terminal pane (terminal
@@ -609,6 +633,11 @@ pub struct Config {
     /// fills the main area). Drag the separator or use
     /// `{` / `}` to expand/shrink it.
     pub main_split: u16,
+    /// True when a settings layer actually set `main_split`
+    /// (vs the one-line-strip default). An explicit `--mod`
+    /// expands the mod pane only when this is false, so a
+    /// saved layout choice always wins.
+    pub main_split_explicit: bool,
     /// Where mouse/keyboard resize persists `sidebar_width` /
     /// `main_split`: the `--config` file if given, else the
     /// rtui-home settings.json. None under `--no-config`
@@ -657,6 +686,7 @@ impl Default for Config {
             sidebar_width: 22,
             sidebar_visible: true,
             main_split: 0,
+            main_split_explicit: false,
             persist_path: None,
             border_style: BorderStyle::Rounded,
             padding: 0,
@@ -688,6 +718,7 @@ pub struct Overrides {
     pub padding: Option<String>,
     pub show_tab_bar: Option<bool>,
     pub show_status_bar: Option<bool>,
+    pub show_sidebar: Option<bool>,
     pub auto_launch_hc: Option<bool>,
     pub hc_path: Option<PathBuf>,
     pub session: Option<String>,
@@ -761,7 +792,8 @@ fn rtui_home_from(over: &Overrides, get: &dyn Fn(&str) -> Option<String>) -> Pat
 const APPLIED_KEYS: &[&str] = &[
     "theme", "appearance", "colors", "layout", "mod", "session", "socket",
     "sidebar_width", "hotkeys", "prefix", "border_style", "padding",
-    "show_tab_bar", "show_status_bar", "main_split", "layout_version",
+    "show_tab_bar", "show_status_bar", "show_sidebar", "main_split",
+    "layout_version",
     "auto_launch_hc", "hc_path",
 ];
 const RECOGNIZED_KEYS: &[&str] = &[
@@ -1152,6 +1184,9 @@ impl Config {
         if let Some(b) = over.show_status_bar {
             self.set_show_bar("show_status_bar", b, "cli");
         }
+        if let Some(b) = over.show_sidebar {
+            self.set_show_bar("show_sidebar", b, "cli");
+        }
         if let Some(b) = over.auto_launch_hc {
             self.auto_launch_hc = b;
             self.report.applied.push(format!("auto_launch_hc={b} (cli)"));
@@ -1209,12 +1244,14 @@ impl Config {
         }
     }
 
-    /// `show_tab_bar` / `show_status_bar`: Zellij-style chrome
-    /// toggles, default true. Non-boolean values are reported
-    /// in apply_settings and fall back to true, never fatal.
+    /// `show_tab_bar` / `show_status_bar` / `show_sidebar`:
+    /// Zellij-style chrome toggles, default true. Non-boolean
+    /// values are reported in apply_settings and fall back to
+    /// true, never fatal.
     fn set_show_bar(&mut self, key: &str, value: bool, source: &str) {
         match key {
             "show_tab_bar" => self.show_tab_bar = value,
+            "show_sidebar" => self.sidebar_visible = value,
             _ => self.show_status_bar = value,
         }
         self.report.applied.push(format!("{key}={value} ({source})"));
@@ -1440,7 +1477,7 @@ impl Config {
                 }
             }
         }
-        for key in ["show_tab_bar", "show_status_bar"] {
+        for key in ["show_tab_bar", "show_status_bar", "show_sidebar"] {
             if let Some(v) = settings.get(key) {
                 match v.as_bool() {
                     Some(b) => self.set_show_bar(key, b, "settings"),
@@ -1487,6 +1524,7 @@ impl Config {
             self.sidebar_width = (w as u16).clamp(16, 60);
         }
         if let Some(v) = settings.get("main_split") {
+            self.main_split_explicit = true;
             // Migration (#70): pre-0.2.5 defaults (65, then 35)
             // were auto-persisted on any resize, so a saved
             // 35/65 with no layout_version is almost certainly
@@ -1711,11 +1749,12 @@ impl Config {
         );
         let _ = writeln!(out, "config: prefix {}", self.prefix.describe());
         let _ = writeln!(out, 
-            "config: border_style {} padding {} show_tab_bar {} show_status_bar {} sidebar_width {} main_split {} auto_launch_hc {} hc_path {} border {} focus {}",
+            "config: border_style {} padding {} show_tab_bar {} show_status_bar {} show_sidebar {} sidebar_width {} main_split {} auto_launch_hc {} hc_path {} border {} focus {}",
             self.border_style.name(),
             self.padding,
             self.show_tab_bar,
             self.show_status_bar,
+            self.sidebar_visible,
             self.sidebar_width,
             self.main_split,
             self.auto_launch_hc,
@@ -2004,23 +2043,26 @@ mod tests {
         // Zellij-style chrome on by default.
         assert!(Config::default().show_tab_bar);
         assert!(Config::default().show_status_bar);
+        assert!(Config::default().sidebar_visible);
         let app = tmp("bars-app");
         let rtui = tmp("bars-rtui");
         write(
             &rtui.join("settings.json"),
-            r#"{"show_tab_bar":false,"show_status_bar":false}"#,
+            r#"{"show_tab_bar":false,"show_status_bar":false,"show_sidebar":false}"#,
         );
         let over = Overrides { app_home: Some(app.clone()), rtui_home: Some(rtui.clone()), ..Default::default() };
         let cfg = Config::load(&over);
-        assert!(!cfg.show_tab_bar && !cfg.show_status_bar);
+        assert!(!cfg.show_tab_bar && !cfg.show_status_bar && !cfg.sidebar_visible);
         assert!(cfg.report.applied.iter().any(|a| a.contains("show_tab_bar=false")), "{:?}", cfg.report.applied);
         assert!(cfg.report.applied.iter().any(|a| a.contains("show_status_bar=false")));
+        assert!(cfg.report.applied.iter().any(|a| a.contains("show_sidebar=false")));
         assert!(!cfg.report.unknown.contains(&"show_tab_bar".to_string()));
         assert!(!cfg.report.unknown.contains(&"show_status_bar".to_string()));
+        assert!(!cfg.report.unknown.contains(&"show_sidebar".to_string()));
         // CLI wins over settings.
-        let over = Overrides { show_tab_bar: Some(true), ..over };
+        let over = Overrides { show_tab_bar: Some(true), show_sidebar: Some(true), ..over };
         let cfg = Config::load(&over);
-        assert!(cfg.show_tab_bar && !cfg.show_status_bar);
+        assert!(cfg.show_tab_bar && !cfg.show_status_bar && cfg.sidebar_visible);
         // Non-boolean: reported, falls back to true.
         write(&rtui.join("settings.json"), r#"{"show_tab_bar":"yes"}"#);
         let cfg = Config::load(&Overrides {
@@ -2375,6 +2417,7 @@ mod tests {
             ("prefix+minus", Action::SplitHorizontal),
             ("prefix+-", Action::SplitHorizontal),
             ("prefix+i", Action::ReportIssue),
+            ("prefix+b", Action::ToggleSidebar),
         ] {
             assert_eq!(
                 builtin_prefix_action(&parse_chord(spec).unwrap(), true, &none),
