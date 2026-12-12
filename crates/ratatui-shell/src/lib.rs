@@ -151,6 +151,10 @@ pub struct HerdrEntry {
     /// Owning machine name for a terminal, when known (#71).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// Space/workspace grouping for the left sidebar (#110):
+    /// record space, else cwd folder, else `main` (host-filled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
 }
 
 impl HerdrEntry {
@@ -163,6 +167,7 @@ impl HerdrEntry {
             cwd: None,
             status: None,
             machine: None,
+            space: None,
         }
     }
 }
@@ -191,6 +196,10 @@ pub struct HerdrData {
     /// (#71; `herdr.selectedMachine()`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_machine: Option<String>,
+    /// Active space name in the left sidebar (#110); None =
+    /// all spaces' terminals shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_space: Option<String>,
     /// Whether the selected terminal's pane has keyboard focus.
     #[serde(default, skip_serializing_if = "is_false")]
     pub focused: bool,

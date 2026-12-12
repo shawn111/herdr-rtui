@@ -16,8 +16,8 @@ export default function render() {
       `${rows.length} agent(s) — ${count("working")} working, ` +
       `${count("blocked")} blocked, ${count("done")} done, ${count("idle")} idle`),
     div([table([
-      ["", "agent", "status", "tab"],
-      ...rows.map((a) => ["*", a.title, a.status, a.tab_name || a.tab]),
+      ["", "agent", "status", "space"],
+      ...rows.map((a) => ["*", a.title, a.status, a.space_name || a.space]),
     ])], { title: " agents() ", padding: 0, weight: 5 }),
     ...rows.map((a) =>
       text(`* ${a.title} — ${a.status}${a.focused ? " (selected)" : ""}`,

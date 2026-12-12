@@ -113,6 +113,29 @@ def check_demo_labelled(binary, outdir):
                "try.html real-binary path still runs --demo data")
     else:
         report("PASS", "demo/try-page", "no --demo spawn on try page")
+
+    # Sidebar hide/show (Ctrl+B b / show_sidebar): the
+    # --no-sidebar frame must have no spaces/machines column
+    # and still show the terminal pane full width. (A human
+    # asked how to hide it; the toggle only existed in the
+    # legacy-hotkeys mod, so the default mod could not.)
+    rc, hidden, _ = run([binary, "--snapshot", "--demo",
+                         "--no-config", "--no-sidebar"])
+    (outdir / "snapshot-no-sidebar.txt").write_text(hidden)
+    if rc == 0 and "spaces (" not in hidden and "machines" not in hidden \
+            and "terminal:" in hidden:
+        report("PASS", "frame/sidebar-hidden",
+               "--no-sidebar frame has no sidebar, terminal full width")
+    else:
+        report("FAIL", "frame/sidebar-hidden",
+               f"--no-sidebar rc={rc}, sidebar still drawn or terminal missing")
+    rc, out, _ = run([binary, "--help"])
+    if "Ctrl+B b" in out and "--no-sidebar" in out:
+        report("PASS", "cli/sidebar-toggle-help",
+               "help documents Ctrl+B b + --no-sidebar")
+    else:
+        report("FAIL", "cli/sidebar-toggle-help",
+               "help does not document the sidebar toggle")
     return snap
 
 
@@ -165,6 +188,19 @@ def check_frame_nonsense(snap, label):
     else:
         report("FAIL", f"frame/status-machines[{label}]",
                "status badge or machines header missing from frame")
+
+    # herdr-app left sidebar (#110): spaces with terminals
+    # nested under each (no separate terminals section),
+    # machines below.
+    order = [snap.find(x) for x in
+             ("spaces (s/click)", "machines (m/click")]
+    if (all(i >= 0 for i in order) and order == sorted(order)
+            and "— terminals" not in snap):
+        report("PASS", f"frame/spaces-machines[{label}]",
+               "spaces (terminals nested) > machines, no terminals section")
+    else:
+        report("FAIL", f"frame/spaces-machines[{label}]",
+               "left sidebar order wrong or terminals section back")
 
     interior = [l for l in lines if l.startswith("│")]
     blank = [l for l in interior
@@ -267,6 +303,39 @@ def check_install_and_no_hc(binary, outdir):
            if ok else f"--check rc={rc} lacks no-hc diagnosis")
 
 
+# What each mod's description promises, as snapshot markers.
+# Human found example mods "not looking like description":
+# explicit --mod rendered as a 1-line strip and equal flex
+# shares squeezed tables/clocks/theme rows out. Every mod is
+# now checked expanded, marker by marker.
+MOD_MARKERS = {
+    "changelog": ["[ > Unreleased ]", "== Added =="],
+    "example": ["character cells", "[ Refresh (r) ]", "test against a real hc"],
+    "example-agents": ["3 agent(s)", "t1 claude", "working", "space"],
+    "example-async": ["clock:", "ticks:", "t3 shell"],
+    "example-clock": ["local time", "uptime", "ticks"],
+    "example-compat": ["herdr-app style", "3 agent(s)", "[ Count (click me) ]"],
+    "example-counter": ["counter", "0 click(s)", "[ reset ]"],
+    "example-flowchart": ["[ Prompt", "Blocked?", "release pipeline"],
+    "example-help": ["built-in", "legacy-hotkeys", "toggle sidebar"],
+    "example-imports": ["helper.js", "t3 shell"],
+    "example-json": ["JSON mod", "t1 working", "t2 blocked"],
+    "example-layout": ["left (w1)", "middle (w3)", "right (w1)"],
+    "example-monitor": ["monitor", "selected: t1", "pty: t1"],
+    "example-theme": ["theme tokens", "background", "accent", "idle"],
+    "files-diff": ["demo-workspace", "diff --git", "[diff] preview"],
+    "layout-1998": ["1998", "my agents", "[ Start ]"],
+    "layout-board": ["working (1)", "blocked (1)", "done (0)"],
+    "layout-code": ["EXPLORER", "recent output", "pty: t1"],
+    "layout-herdr": ["agents + selected", "pty: t1"],
+    "layout-pasture": ["count your sheep", "(o o)", "fence"],
+    "layout-report-issue": ["[ Report issue ]", "[ Copy diagnostics ]"],
+    "layout-terminals": ["all of them", "selected terminal"],
+    "legacy-hotkeys": ["prefix+q", "prefix+n", "no rtui equivalent"],
+    "report-issue": ["[ Report issue ]", "prefix+i"],
+}
+
+
 def check_mods(binary, outdir):
     mods = sorted(p for p in (ROOT / "mods").iterdir()
                   if p.is_dir() and (p / "mod.js").exists())
@@ -278,13 +347,16 @@ def check_mods(binary, outdir):
         if rc != 0 or not snap.strip():
             bad.append(f"{mod.name} rc={rc} {err.strip()[:60]}")
             continue
-        lines = snap.splitlines()
-        strip = lines[2] if len(lines) > 2 else ""
-        right = strip.split("│", 1)[-1] if "│" in strip else ""
-        if not re.sub(r"[│\s]", "", right):
-            bad.append(f"{mod.name} blank strip")
+        if "(} expand)" in snap:
+            bad.append(f"{mod.name} explicit --mod still 1-line strip")
+        for marker in MOD_MARKERS.get(mod.name, []):
+            if marker not in snap:
+                bad.append(f"{mod.name} missing {marker!r}")
+        if mod.name == "example-clock" and not re.search(
+                r"\b\d{2}:\d{2}:\d{2}\b", snap):
+            bad.append("example-clock no HH:MM:SS visible")
     report("PASS" if not bad else "FAIL", "mods/snapshot",
-           f"{len(mods) - len(bad)}/{len(mods)} mods snapshot + strip ok"
+           f"{len(mods)} mods snapshot expanded, description markers ok"
            + (f"; bad: {bad}" if bad else ""))
     return mods
 

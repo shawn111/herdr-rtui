@@ -70,12 +70,19 @@ export default function render() {
   const label = (e, i) =>
     (i === selected ? "> " : "") + e.version +
     (e.current ? " (current)" : "");
+  // Window of version buttons around the selection: every
+  // entry at once overflowed the pane and truncated each
+  // label to "[ 0.2". prefix+]/[ (or next/prev) walks the rest.
+  const WIN = 3;
+  const start = Math.max(0, Math.min(selected - 2, entries.length - WIN));
+  const shown = entries.slice(start, start + WIN);
   return v_flex([
     text("changelog", { bold: true, fg: t.accent }),
     h_flex([
       // Weight by label length so "(current)" is not truncated.
-      ...entries.map((e, i) => button(label(e, i), "changelog_select:" + i,
-        { weight: label(e, i).length + 4 })),
+      ...shown.map((e, k) => button(label(e, start + k),
+        "changelog_select:" + (start + k),
+        { weight: label(e, start + k).length + 4 })),
       button("next ]", "changelog_next", { weight: 10 }),
       button("prev [", "changelog_prev", { weight: 10 }),
     ], { gap: 1 }),

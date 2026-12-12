@@ -154,6 +154,10 @@ CONFIG:
                     (or "show_tab_bar": false in settings.json)
   --no-status-bar   hide the bottom mode/help status bar
                     (or "show_status_bar": false in settings.json)
+  --no-sidebar      hide the left spaces/machines sidebar
+                    (or "show_sidebar": false in settings.json;
+                    Ctrl+B b toggles it at runtime)
+  --show-sidebar    show the left sidebar (wins over settings)
   --no-config       ignore config files
 
 DIAGNOSTICS:
@@ -175,6 +179,8 @@ DIAGNOSTICS:
 KEYS: Tab/Shift-Tab switch pane (sidebar/mod/PTY), j/k or
 Up/Down select, Enter focus PTY pane, typing + Enter submits
 a line, Esc back to sidebar, r refresh, q/Esc quit in sidebar.
+Ctrl+B b hide/show the left sidebar; Ctrl+B c new tab,
+Ctrl+B n/p switch tab.
 Mouse click focuses a pane / selects a terminal / clicks mod
 buttons; left-drag selects text
 and copies on release (OSC 52), Ctrl+C/y re-copy a selection,
@@ -438,6 +444,8 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
             "--no-tab-bar" => a.overrides.show_tab_bar = Some(false),
             "--no-status-bar" => a.overrides.show_status_bar = Some(false),
+            "--no-sidebar" => a.overrides.show_sidebar = Some(false),
+            "--show-sidebar" => a.overrides.show_sidebar = Some(true),
             "--no-config" => a.overrides.no_config = true,
             other => return Err(format!("unknown argument: {other}\n\n{}", usage())),
         }
@@ -457,6 +465,7 @@ fn herdr_data(snap: &hc::Snapshot, app: &App, args: &Args) -> HerdrData {
                 entry.cwd = e.cwd.clone();
                 entry.status = e.status.clone();
                 entry.machine = e.machine.clone();
+                entry.space = Some(terminal_space(e));
                 entry
             })
             .collect()
@@ -489,6 +498,7 @@ fn herdr_data(snap: &hc::Snapshot, app: &App, args: &Args) -> HerdrData {
         machines: entries(&snap.machines),
         selected: app.selected_address(snap),
         selected_machine: app.selected_machine_key(snap),
+        active_space: app.active_space.clone(),
         focused: app.focused(),
         workdir,
         workdir_source,
@@ -584,6 +594,10 @@ struct App {
     /// Filter the sidebar terminal list to the selected
     /// machine (`f`, #71).
     machine_filter: bool,
+    /// Active space (#110): terminals filter to it. None =
+    /// all spaces shown (default frame); clicking a space
+    /// row or `s` / `space.next` switches space.
+    active_space: Option<String>,
     focus_pane: FocusPane,
     split: Option<SplitPane>,
     /// Line being typed while the PTY pane is focused.
@@ -600,6 +614,7 @@ impl Default for App {
             selected: 0,
             selected_machine: None,
             machine_filter: false,
+            active_space: None,
             focus_pane: FocusPane::Sidebar,
             split: None,
             input: String::new(),
@@ -672,28 +687,83 @@ impl App {
             });
         }
     }
-    /// Terminal indices shown in the sidebar: all, or only
-    /// the selected machine's when the filter is on (#71).
-    /// A terminal belongs to a machine by its `machine`
-    /// field or its `machine/` address prefix.
+    /// Spaces in first-seen order with terminal counts and
+    /// aggregate status (#110, herdr-app left sidebar).
+    fn spaces(&self, snap: &hc::Snapshot) -> Vec<SpaceInfo> {
+        spaces_of(&snap)
+    }
+    /// Space shown active: the filter if set, else the
+    /// selected terminal's space.
+    fn shown_space(&self, snap: &hc::Snapshot) -> Option<String> {
+        self.active_space.clone().or_else(|| {
+            snap.terminals.get(self.selected).map(terminal_space)
+        })
+    }
+    /// Switch to a space: select its first terminal (the
+    /// nested list keeps every space visible). Returns
+    /// the space name.
+    fn select_space(&mut self, snap: &hc::Snapshot, name: &str) -> Option<String> {
+        if !self.spaces(snap).iter().any(|sp| sp.name == name) {
+            return None;
+        }
+        self.active_space = Some(name.to_string());
+        if let Some(i) = snap
+            .terminals
+            .iter()
+            .position(|t| terminal_space(t) == name)
+        {
+            self.selected = i;
+        }
+        Some(name.to_string())
+    }
+    /// `s` / space.next|prev: cycle spaces (wraps).
+    fn cycle_space(&mut self, snap: &hc::Snapshot, forward: bool) -> Option<String> {
+        let spaces = self.spaces(snap);
+        if spaces.is_empty() {
+            return None;
+        }
+        let cur = self
+            .shown_space(snap)
+            .and_then(|n| spaces.iter().position(|sp| sp.name == n));
+        let idx = match (cur, forward) {
+            (Some(i), true) => (i + 1) % spaces.len(),
+            (Some(i), false) => (i + spaces.len() - 1) % spaces.len(),
+            (None, _) => 0,
+        };
+        let name = spaces[idx].name.clone();
+        self.select_space(snap, &name)
+    }
+    /// Terminal indices shown in the sidebar, in nested
+    /// order (each space's terminals under it, #110): all,
+    /// or only the selected machine's when the filter is on
+    /// (#71). The active space no longer hides the others —
+    /// spaces nest their terminals, so there is no separate
+    /// terminals section to filter. A terminal belongs to a
+    /// machine by its `machine` field or `machine/` prefix.
     fn visible_terminals(&self, snap: &hc::Snapshot) -> Vec<usize> {
         let key = if self.machine_filter {
             self.selected_machine_key(snap)
         } else {
             None
         };
-        snap.terminals
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| match &key {
-                None => true,
-                Some(k) => {
-                    t.machine.as_deref() == Some(k.as_str())
-                        || t.address.starts_with(&format!("{k}/"))
-                }
-            })
-            .map(|(i, _)| i)
-            .collect()
+        let on_machine = |t: &hc::Entry| match &key {
+            None => true,
+            Some(k) => {
+                t.machine.as_deref() == Some(k.as_str())
+                    || t.address.starts_with(&format!("{k}/"))
+            }
+        };
+        let mut out = Vec::new();
+        for sp in self.spaces(snap) {
+            out.extend(
+                snap.terminals
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| on_machine(t) && terminal_space(t) == sp.name)
+                    .map(|(i, _)| i),
+            );
+        }
+        out
     }
     /// j/k over the visible (filtered) terminal list.
     fn select_visible(&mut self, snap: &hc::Snapshot, forward: bool) {
@@ -820,16 +890,58 @@ impl App {
         self.focus_pane = FocusPane::Pane;
         true
     }
-    /// Esc: back to the sidebar. True if focus changed.
+    /// Esc: back to the sidebar (or the mod pane when the
+    /// sidebar is hidden - focus must never sit on an
+    /// invisible pane). True if focus changed.
+    #[cfg(test)]
     fn unfocus(&mut self) -> bool {
-        let was = self.focus_pane != FocusPane::Sidebar;
-        self.focus_pane = FocusPane::Sidebar;
+        self.unfocus_to(true)
+    }
+    /// Starting with the sidebar hidden (show_sidebar false /
+    /// --no-sidebar): focus the terminal pane (else mod),
+    /// never the invisible sidebar.
+    fn ensure_visible_focus(&mut self, sidebar_visible: bool, count: usize) {
+        if !sidebar_visible && self.focus_pane == FocusPane::Sidebar {
+            if !self.focus(count) {
+                self.focus_pane = FocusPane::Mod;
+            }
+        }
+    }
+    fn unfocus_to(&mut self, sidebar_visible: bool) -> bool {
+        let target = if sidebar_visible {
+            FocusPane::Sidebar
+        } else {
+            FocusPane::Mod
+        };
+        let was = self.focus_pane != target;
+        self.focus_pane = target;
         was
     }
     /// Tab / Shift-Tab: cycle sidebar -> mod -> PTY pane.
-    /// With no terminals the PTY pane is skipped.
+    /// With no terminals the PTY pane is skipped; with the
+    /// sidebar hidden (Ctrl+B b) it is skipped too.
+    #[cfg(test)]
     fn cycle_focus(&mut self, forward: bool, count: usize) {
+        self.cycle_focus_sidebar(forward, count, true)
+    }
+    fn cycle_focus_sidebar(
+        &mut self,
+        forward: bool,
+        count: usize,
+        sidebar_visible: bool,
+    ) {
         use FocusPane::*;
+        if !sidebar_visible {
+            self.focus_pane = match (self.focus_pane, forward) {
+                (Mod, true) if count > 0 => Pane,
+                (Pane, false) => Mod,
+                (Sidebar, true) => Mod,
+                (Sidebar, false) if count > 0 => Pane,
+                (Sidebar, false) => Mod,
+                (cur, _) => cur,
+            };
+            return;
+        }
         self.focus_pane = match (self.focus_pane, forward) {
             (Sidebar, true) => Mod,
             (Mod, true) if count > 0 => Pane,
@@ -1222,6 +1334,7 @@ fn demo_new_terminal(snap: &mut hc::Snapshot) -> usize {
         cwd: None,
         status: Some("idle".into()),
         machine: None,
+        space: None,
         read_error: None,
     });
     snap.terminals.len() - 1
@@ -1541,6 +1654,20 @@ fn check(args: &Args) -> Result<(), String> {
             "demo (no subscription; TUI subscribes when live)"
         }
     );
+    let spaces = spaces_of(&snap);
+    let _ = writeln!(out, "spaces ({}):", spaces.len());
+    for sp in &spaces {
+        let _ = writeln!(
+            out,
+            "  {} — {} terminal(s){}",
+            sp.name,
+            sp.terminals,
+            sp.status
+                .as_deref()
+                .map(|st| format!(" [{st}]"))
+                .unwrap_or_default()
+        );
+    }
     let _ = writeln!(out, "terminals ({}):", snap.terminals.len());
     for t in &snap.terminals {
         let _ = writeln!(out, "  {} — {} ({} output lines)", t.label, t.detail, t.output.len());
@@ -1668,12 +1795,13 @@ fn report_markdown(args: &Args, snap: &hc::Snapshot, home: Option<&str>) -> Stri
         md.push_str(&format!("  - {}\n", redact_home(d, home)));
     }
     md.push_str(&format!(
-        "- config: theme {} border_style {} padding {} tab_bar {} status_bar {} sidebar_width {} main_split {}\n",
+        "- config: theme {} border_style {} padding {} tab_bar {} status_bar {} sidebar {} sidebar_width {} main_split {}\n",
         cfg.palette.name,
         cfg.border_style.name(),
         cfg.padding,
         cfg.show_tab_bar,
         cfg.show_status_bar,
+        cfg.sidebar_visible,
         cfg.sidebar_width,
         cfg.main_split
     ));
@@ -1758,12 +1886,22 @@ struct LayoutState {
 
 impl LayoutState {
     fn from_cfg(cfg: &config::Config) -> Self {
+        Self::from_cfg_mod(cfg, false)
+    }
+
+    /// Seed layout; an explicit `--mod <path|name>` means the
+    /// user asked to see that mod, so expand its pane (65%)
+    /// instead of the one-line strip — unless settings saved
+    /// a `main_split` choice, which always wins. Without
+    /// this every example mod looked like a 1-line label.
+    fn from_cfg_mod(cfg: &config::Config, explicit_mod: bool) -> Self {
         // Normalize stored values into the live ranges so a
         // size saved on a wider/taller terminal cannot leave
         // resize stuck in one direction on this frame.
         LayoutState {
             sidebar_width: cfg.sidebar_width.clamp(16, 60),
             main_split: match cfg.main_split {
+                0 if explicit_mod && !cfg.main_split_explicit => 65,
                 0 => 0,
                 100.. => 100,
                 p => clamp_main_split(p),
@@ -1956,33 +2094,120 @@ fn resize_hit(geo: &Geometry, cfg: &config::Config, x: u16, y: u16) -> Option<Re
     None
 }
 
-/// One sidebar row (#71): terminals (filtered), then the
+/// Space a terminal belongs to (#110): its record space,
+/// else its cwd folder name, else `main`. hc has no spaces
+/// RPC (spaces are a herdr-app grouping), so this grouping
+/// is derived honestly from what the record carries.
+fn terminal_space(t: &hc::Entry) -> String {
+    if let Some(sp) = &t.space {
+        if !sp.trim().is_empty() {
+            return sp.clone();
+        }
+    }
+    if let Some(cwd) = &t.cwd {
+        if let Some(base) = std::path::Path::new(cwd)
+            .file_name()
+            .map(|b| b.to_string_lossy().into_owned())
+            .filter(|b| !b.is_empty())
+        {
+            return base;
+        }
+    }
+    "main".to_string()
+}
+
+/// One space row in the left sidebar (#110).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpaceInfo {
+    name: String,
+    terminals: usize,
+    /// Aggregate: blocked > working > idle (None if empty).
+    status: Option<String>,
+}
+
+fn spaces_of(snap: &hc::Snapshot) -> Vec<SpaceInfo> {
+    let mut out: Vec<SpaceInfo> = Vec::new();
+    for t in &snap.terminals {
+        let name = terminal_space(t);
+        let pos = match out.iter().position(|sp| sp.name == name) {
+            Some(i) => i,
+            None => {
+                out.push(SpaceInfo {
+                    name,
+                    terminals: 0,
+                    status: None,
+                });
+                out.len() - 1
+            }
+        };
+        out[pos].terminals += 1;
+        let rank = |st: Option<&str>| match st {
+            Some("blocked") => 3,
+            Some("working") => 2,
+            Some(_) => 1,
+            None => 0,
+        };
+        if rank(t.status.as_deref()) > rank(out[pos].status.as_deref()) {
+            out[pos].status = t.status.clone();
+        }
+    }
+    if out.is_empty() {
+        out.push(SpaceInfo {
+            name: "main".into(),
+            terminals: 0,
+            status: None,
+        });
+    }
+    out
+}
+
+/// One sidebar row (#110/#71): each space with its
+/// terminals nested under it (no separate terminals
+/// section — Shawn: spaces already hold them), then the
 /// machines header, selectable machine rows, and the
 /// selected machine's detail/action hints. Draw and click
 /// hit-testing share this list so rows never drift apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarRow {
+    SpaceHeader,
+    Space(usize),
     FilterHeader,
     Terminal(usize),
     EmptyFilter,
     MachineHeader,
     Machine(usize),
+    MachineEmpty,
     MachineDetail,
     MachineActions,
 }
 
 fn sidebar_rows(snap: &hc::Snapshot, app: &App) -> Vec<SidebarRow> {
     let mut rows = Vec::new();
+    // herdr-app left sidebar (#110): spaces with their
+    // terminals nested under each, machines below.
+    rows.push(SidebarRow::SpaceHeader);
     if app.machine_filter && app.selected_machine.is_some() {
         rows.push(SidebarRow::FilterHeader);
     }
     let visible = app.visible_terminals(snap);
-    if visible.is_empty() && app.machine_filter {
-        rows.push(SidebarRow::EmptyFilter);
+    for (i, sp) in app.spaces(snap).iter().enumerate() {
+        rows.push(SidebarRow::Space(i));
+        let nested: Vec<usize> = visible
+            .iter()
+            .copied()
+            .filter(|&t| terminal_space(&snap.terminals[t]) == sp.name)
+            .collect();
+        if nested.is_empty() {
+            rows.push(SidebarRow::EmptyFilter);
+        }
+        rows.extend(nested.into_iter().map(SidebarRow::Terminal));
     }
-    rows.extend(visible.into_iter().map(SidebarRow::Terminal));
-    if !snap.machines.is_empty() {
-        rows.push(SidebarRow::MachineHeader);
+    rows.push(SidebarRow::MachineHeader);
+    if snap.machines.is_empty() {
+        // hc reported none (common locally): say so instead
+        // of hiding the section Shawn expects on the left.
+        rows.push(SidebarRow::MachineEmpty);
+    } else {
         rows.extend((0..snap.machines.len()).map(SidebarRow::Machine));
         if app.selected_machine.is_some() {
             rows.push(SidebarRow::MachineDetail);
@@ -1995,6 +2220,7 @@ fn sidebar_rows(snap: &hc::Snapshot, app: &App) -> Vec<SidebarRow> {
 /// What a sidebar click selected (#71).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarHit {
+    Space(usize),
     Terminal(usize),
     Machine(usize),
 }
@@ -2034,6 +2260,9 @@ fn pane_at(
         // Clicking a machine row selects the machine (#71).
         // Clicking elsewhere keeps sidebar focus.
         return Some(match rows.get(row) {
+            Some(SidebarRow::Space(i)) => {
+                (FocusPane::Sidebar, Some(SidebarHit::Space(*i)))
+            }
             Some(SidebarRow::Terminal(i)) => {
                 (FocusPane::Pane, Some(SidebarHit::Terminal(*i)))
             }
@@ -2506,6 +2735,37 @@ fn draw(
     let items: Vec<Line> = sidebar_rows(snap, app)
         .into_iter()
         .map(|row| match row {
+            SidebarRow::SpaceHeader => Line::from(Span::styled(
+                ellipsize("— spaces (s/click) —", sidebar_text_width),
+                dim_style,
+            )),
+            SidebarRow::Space(i) => {
+                let spaces = app.spaces(snap);
+                let sp = &spaces[i];
+                let active = app.shown_space(snap).as_deref() == Some(sp.name.as_str());
+                let marker = if active { ">" } else { " " };
+                // Compact status symbol so name + count fit
+                // the 22-cell sidebar: ! blocked, ● working,
+                // ○ idle/other.
+                let badge = match sp.status.as_deref() {
+                    Some("blocked") => "! ",
+                    Some("working") => "\u{25cf} ",
+                    Some(_) => "\u{25cb} ",
+                    None => "",
+                };
+                let style = if active {
+                    sel_style
+                } else {
+                    Style::default().fg(color(&cfg.palette.foreground))
+                };
+                Line::from(Span::styled(
+                    ellipsize(
+                        &format!("{marker}{badge}{} ({})", sp.name, sp.terminals),
+                        sidebar_text_width,
+                    ),
+                    style,
+                ))
+            }
             SidebarRow::FilterHeader => Line::from(Span::styled(
                 ellipsize(
                     &format!(
@@ -2517,7 +2777,7 @@ fn draw(
                 dim_style,
             )),
             SidebarRow::EmptyFilter => Line::from(Span::styled(
-                ellipsize("(no terminals on this machine)", sidebar_text_width),
+                ellipsize("    (no terminals here)", sidebar_text_width),
                 dim_style,
             )),
             SidebarRow::Terminal(i) => {
@@ -2542,7 +2802,7 @@ fn draw(
                 };
                 Line::from(Span::styled(
                     ellipsize(
-                        &format!("{marker}{badge}{}{detail}", t.label),
+                        &format!("  {marker}{badge}{}{detail}", t.label),
                         sidebar_text_width,
                     ),
                     style,
@@ -2550,6 +2810,10 @@ fn draw(
             }
             SidebarRow::MachineHeader => Line::from(Span::styled(
                 ellipsize("— machines (m/click) —", sidebar_text_width),
+                dim_style,
+            )),
+            SidebarRow::MachineEmpty => Line::from(Span::styled(
+                ellipsize("  (none reported by hc)", sidebar_text_width),
                 dim_style,
             )),
             SidebarRow::Machine(i) => {
@@ -2597,20 +2861,25 @@ fn draw(
     let sidebar_block = pane
         .block(
             match (snap.live, app.focus_pane) {
-                (true, FocusPane::Pane) => "terminals (hc) [pane focused]",
-                (true, _) => "terminals (hc)",
-                (false, FocusPane::Pane) => "terminals (DEMO) [pane focused]",
-                (false, _) if snap.hc_missing => "terminals (DEMO: no hc)",
-                (false, _) => "terminals (DEMO)",
+                (true, FocusPane::Pane) => "spaces (hc) [pane focused]",
+                (true, _) => "spaces (hc)",
+                (false, FocusPane::Pane) => "spaces (DEMO) [pane focused]",
+                (false, _) if snap.hc_missing => "spaces (DEMO: no hc)",
+                (false, _) => "spaces (DEMO)",
             },
             app.focus_pane == FocusPane::Sidebar,
         )
         .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.chrome)));
-    let sidebar_inner = pane.inner_area(&sidebar_block, cols[0]);
-    f.render_widget(sidebar_block, cols[0]);
-    let sidebar = List::new(items)
-        .style(Style::default().fg(color(&cfg.palette.foreground)).bg(color(&cfg.palette.chrome)));
-    f.render_widget(sidebar, sidebar_inner);
+    if cfg.sidebar_visible && cols[0].width > 0 {
+        let sidebar_inner = pane.inner_area(&sidebar_block, cols[0]);
+        f.render_widget(sidebar_block, cols[0]);
+        let sidebar = List::new(items).style(
+            Style::default()
+                .fg(color(&cfg.palette.foreground))
+                .bg(color(&cfg.palette.chrome)),
+        );
+        f.render_widget(sidebar, sidebar_inner);
+    }
 
     // The mod pane is a full frame sharing the sidebar border;
     // bordered mod panes flush to its edges share its lines too
@@ -2793,7 +3062,13 @@ fn draw(
         } else if app.focus_pane == FocusPane::Mod {
             (
                 "MOD ",
-                " Tab terminal pane · Shift-Tab sidebar · click buttons ".to_string(),
+                if cfg.sidebar_visible {
+                    " Tab terminal · Shift-Tab sidebar · Ctrl+B b hide "
+                        .to_string()
+                } else {
+                    " Tab terminal pane · Ctrl+B b show sidebar · click buttons "
+                        .to_string()
+                },
             )
         } else {
             (
@@ -2801,7 +3076,7 @@ fn draw(
                 if app.selected_machine.is_some() {
                     " j/k machine · Enter new · y copy · f filter · m next ".to_string()
                 } else {
-                    " Tab switch pane · j/k select · m machine · Enter terminal · q quit ".to_string()
+                    " Tab pane · j/k select · s space · m machine · Enter · Ctrl+B b · q quit ".to_string()
                 },
             )
         };
@@ -2872,14 +3147,15 @@ fn draw(
 /// and to attach a readable snapshot artifact to the workflow run.
 fn snapshot(args: &Args) -> Result<(), String> {
     let mut snap = args.snapshot();
-    let app = App::default();
+    let mut app = App::default();
+    app.ensure_visible_focus(args.cfg.sidebar_visible, snap.terminals.len());
     refresh_output(&mut snap, app.selected);
     let watcher = args.watcher(herdr_data(&snap, &app, &args))?;
     let backend = ratatui::backend::TestBackend::new(100, 30);
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
     let mut hitboxes = Vec::new();
     terminal
-        .draw(|f| draw(f, &snap, &watcher, &mut hitboxes, None, &app, events_label(&snap, None), &args.cfg, None, &LayoutState::from_cfg(&args.cfg)))
+        .draw(|f| draw(f, &snap, &watcher, &mut hitboxes, None, &app, events_label(&snap, None), &args.cfg, None, &LayoutState::from_cfg_mod(&args.cfg, args.mod_path.is_some())))
         .map_err(|e| e.to_string())?;
     let buffer = terminal.backend().buffer().clone();
     let mut out = String::new();
@@ -3067,6 +3343,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
     let mut snap = args.snapshot_auto(&mut auto_launch_attempted);
     let mut app = App::default();
     app.clamp(snap.terminals.len());
+    app.ensure_visible_focus(args.cfg.sidebar_visible, snap.terminals.len());
     refresh_output(&mut snap, app.selected);
     let mut watcher = args.watcher(herdr_data(&snap, &app, &args))?;
     let mut hitboxes: Vec<Hitbox> = Vec::new();
@@ -3099,7 +3376,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
     let mut selection: Option<Selection> = None;
     // Mouse/keyboard pane resize (issue #22): live layout,
     // seeded from config, persisted on release / keypress.
-    let mut layout = LayoutState::from_cfg(&args.cfg);
+    let mut layout = LayoutState::from_cfg_mod(&args.cfg, args.mod_path.is_some());
     let mut resize_drag: Option<ResizeDrag> = None;
     // Last rendered frame, captured in the draw closure, for
     // selection text extraction (see copy_selection).
@@ -3475,18 +3752,64 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         watcher.set_data(herdr_data(&snap, &app, &args));
                                     }
                                 }
+                                config::Action::SpaceNext
+                                | config::Action::SpacePrev
+                                | config::Action::SpaceSelect(_) => {
+                                    let switched = match action {
+                                        config::Action::SpaceNext => {
+                                            app.cycle_space(&snap, true)
+                                        }
+                                        config::Action::SpacePrev => {
+                                            app.cycle_space(&snap, false)
+                                        }
+                                        config::Action::SpaceSelect(i) => app
+                                            .spaces(&snap)
+                                            .get(i)
+                                            .map(|sp| sp.name.clone())
+                                            .and_then(|n| app.select_space(&snap, &n)),
+                                        _ => unreachable!(),
+                                    };
+                                    if let Some(name) = switched {
+                                        refresh_output(&mut snap, app.selected);
+                                        last_action = Some(format!("space {name}"));
+                                    }
+                                    watcher.set_data(herdr_data(&snap, &app, &args));
+                                }
                                 config::Action::Focus => {
                                     if app.focus(snap.terminals.len()) {
                                         watcher.set_data(herdr_data(&snap, &app, &args));
                                     }
                                 }
                                 config::Action::Unfocus => {
-                                    app.unfocus();
+                                    app.unfocus_to(args.cfg.sidebar_visible);
                                     watcher.set_data(herdr_data(&snap, &app, &args));
                                 }
                                 config::Action::ToggleSidebar => {
                                     args.cfg.sidebar_visible =
                                         !args.cfg.sidebar_visible;
+                                    if !args.cfg.sidebar_visible
+                                        && app.focus_pane
+                                            == FocusPane::Sidebar
+                                    {
+                                        // Never leave focus on the
+                                        // now-invisible sidebar.
+                                        if !app.focus(snap.terminals.len()) {
+                                            app.focus_pane = FocusPane::Mod;
+                                        }
+                                        watcher.set_data(herdr_data(
+                                            &snap, &app, &args,
+                                        ));
+                                    }
+                                    last_action = Some(if args
+                                        .cfg
+                                        .sidebar_visible
+                                    {
+                                        "sidebar shown (Ctrl+B b hides)"
+                                            .to_string()
+                                    } else {
+                                        "sidebar hidden (Ctrl+B b shows)"
+                                            .to_string()
+                                    });
                                 }
                                 config::Action::Help => {
                                     let mut keys: Vec<String> = args
@@ -3501,7 +3824,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                     keys.sort();
                                     keys.dedup();
                                     last_action = Some(format!(
-                                        "keys: Tab/Shift-Tab switch pane, q quit, r refresh, j/k select, Enter terminal, Esc back, [ ] sidebar, {{ }} split, prefix+c new tab, prefix+n/p tabs, prefix+x close, prefix+v split vertical, prefix+- split horizontal{}",
+                                        "keys: Tab/Shift-Tab switch pane, q quit, r refresh, j/k select, s space, m machine, Enter terminal, Esc back, [ ] sidebar width, prefix+b hide/show sidebar, {{ }} split, prefix+c new tab, prefix+n/p tabs, prefix+x close, prefix+v split vertical, prefix+- split horizontal{}",
                                         if keys.is_empty() {
                                             String::new()
                                         } else {
@@ -3746,14 +4069,15 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                         } else if app.focused() {
                             match key.code {
                                 KeyCode::Tab | KeyCode::BackTab => {
-                                    app.cycle_focus(
+                                    app.cycle_focus_sidebar(
                                         key.code == KeyCode::Tab,
                                         snap.terminals.len(),
+                                        args.cfg.sidebar_visible,
                                     );
                                     watcher.set_data(herdr_data(&snap, &app, &args));
                                 }
                                 KeyCode::Esc => {
-                                    app.unfocus();
+                                    app.unfocus_to(args.cfg.sidebar_visible);
                                     watcher.set_data(herdr_data(&snap, &app, &args));
                                 }
                                 KeyCode::Enter => {
@@ -3818,16 +4142,17 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                         } else {
                             match key.code {
                                 KeyCode::Tab | KeyCode::BackTab => {
-                                    app.cycle_focus(
+                                    app.cycle_focus_sidebar(
                                         key.code == KeyCode::Tab,
                                         snap.terminals.len(),
+                                        args.cfg.sidebar_visible,
                                     );
                                     watcher.set_data(herdr_data(&snap, &app, &args));
                                 }
                                 KeyCode::Esc
                                     if app.focus_pane == FocusPane::Mod =>
                                 {
-                                    app.unfocus();
+                                    app.unfocus_to(args.cfg.sidebar_visible);
                                     watcher.set_data(herdr_data(&snap, &app, &args));
                                 }
                                 KeyCode::Char('q') | KeyCode::Esc => break,
@@ -3838,6 +4163,18 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                 // selected, f filters terminals
                                 // to it, y copies its address,
                                 // i explains invite honestly.
+                                KeyCode::Char('s') => {
+                                    // #110: cycle spaces; terminals
+                                    // filter to the active space.
+                                    if let Some(name) = app.cycle_space(&snap, true) {
+                                        refresh_output(&mut snap, app.selected);
+                                        last_action = Some(format!(
+                                            "space {name} — {} terminal(s) shown",
+                                            app.visible_terminals(&snap).len()
+                                        ));
+                                    }
+                                    watcher.set_data(herdr_data(&snap, &app, &args));
+                                }
                                 KeyCode::Char('m') => {
                                     app.cycle_machine(snap.machines.len());
                                     last_action = Some(match app.machine_detail(&snap) {
@@ -4071,6 +4408,20 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                     ) {
                                         app.focus_pane = pane;
                                         match hit {
+                                            Some(SidebarHit::Space(i)) => {
+                                                if let Some(sp) =
+                                                    app.spaces(&snap).get(i).cloned()
+                                                {
+                                                    app.select_space(&snap, &sp.name);
+                                                    refresh_output(&mut snap, app.selected);
+                                                    last_action = Some(format!(
+                                                        "space {} ({} terminal{})",
+                                                        sp.name,
+                                                        sp.terminals,
+                                                        if sp.terminals == 1 { "" } else { "s" }
+                                                    ));
+                                                }
+                                            }
                                             Some(SidebarHit::Terminal(i)) => {
                                                 app.selected = i;
                                                 refresh_output(&mut snap, app.selected);
@@ -4174,6 +4525,20 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                     ) {
                                         app.focus_pane = pane;
                                         match hit {
+                                            Some(SidebarHit::Space(i)) => {
+                                                if let Some(sp) =
+                                                    app.spaces(&snap).get(i).cloned()
+                                                {
+                                                    app.select_space(&snap, &sp.name);
+                                                    refresh_output(&mut snap, app.selected);
+                                                    last_action = Some(format!(
+                                                        "space {} ({} terminal{})",
+                                                        sp.name,
+                                                        sp.terminals,
+                                                        if sp.terminals == 1 { "" } else { "s" }
+                                                    ));
+                                                }
+                                            }
                                             Some(SidebarHit::Terminal(i)) => {
                                                 app.selected = i;
                                                 refresh_output(&mut snap, app.selected);
@@ -4420,7 +4785,8 @@ mod tests {
             cwd: None,
             status: None,
             machine: None,
-            read_error: None,
+            space: None,
+        read_error: None,
         }
     }
 
@@ -4493,7 +4859,8 @@ mod tests {
         app.select_visible(&snap, true);
         assert_eq!(app.selected, 1, "clamps inside filter");
         let rows = sidebar_rows(&snap, &app);
-        assert_eq!(rows[0], SidebarRow::FilterHeader);
+        assert_eq!(rows[0], SidebarRow::SpaceHeader);
+        assert!(rows.contains(&SidebarRow::FilterHeader));
         assert!(rows.contains(&SidebarRow::Terminal(1)));
         assert!(!rows.contains(&SidebarRow::Terminal(0)));
         assert!(rows.contains(&SidebarRow::Machine(0)));
@@ -4505,6 +4872,59 @@ mod tests {
         assert_eq!(app.selected_machine, None);
         assert!(!app.machine_filter);
         assert_eq!(app.visible_terminals(&snap), vec![0, 1]);
+    }
+
+    #[test]
+    fn spaces_sidebar_group_switch_filter_110() {
+        // #110: herdr-app left sidebar — spaces with
+        // terminals nested under each, machines below
+        // (section shown even when hc reports none).
+        let snap = hc::demo_snapshot("demo");
+        let mut app = App::default();
+        let spaces = app.spaces(&snap);
+        assert_eq!(spaces.len(), 2);
+        assert_eq!(spaces[0].name, "herdr-rtui");
+        assert_eq!(spaces[0].terminals, 2);
+        assert_eq!(spaces[0].status.as_deref(), Some("blocked"));
+        assert_eq!(spaces[1].name, "scratch");
+        // Default: all terminals, active marker = selected's space.
+        assert_eq!(app.visible_terminals(&snap), vec![0, 1, 2]);
+        assert_eq!(app.shown_space(&snap).as_deref(), Some("herdr-rtui"));
+        let rows = sidebar_rows(&snap, &app);
+        assert_eq!(rows[0], SidebarRow::SpaceHeader);
+        assert_eq!(rows[1], SidebarRow::Space(0));
+        assert_eq!(
+            rows[..6],
+            [
+                SidebarRow::SpaceHeader,
+                SidebarRow::Space(0),
+                SidebarRow::Terminal(0),
+                SidebarRow::Terminal(1),
+                SidebarRow::Space(1),
+                SidebarRow::Terminal(2),
+            ],
+            "terminals nested under their space, no terminals section"
+        );
+        assert!(rows.contains(&SidebarRow::MachineHeader));
+        assert!(rows.contains(&SidebarRow::Machine(0)));
+        // Switch space: select its first terminal; the
+        // nested list still shows every space's terminals.
+        assert_eq!(app.cycle_space(&snap, true).as_deref(), Some("scratch"));
+        assert_eq!(app.visible_terminals(&snap), vec![0, 1, 2]);
+        assert_eq!(app.selected, 2);
+        assert_eq!(app.cycle_space(&snap, true).as_deref(), Some("herdr-rtui"));
+        assert_eq!(app.visible_terminals(&snap), vec![0, 1, 2]);
+        assert_eq!(app.selected, 0);
+        // cwd folder grouping when the record has no space.
+        let mut t = entry("t9 shell", "t9");
+        t.cwd = Some("/home/u/projects/api".into());
+        assert_eq!(terminal_space(&t), "api");
+        t.cwd = None;
+        assert_eq!(terminal_space(&t), "main");
+        // Machines section stays visible with none reported.
+        let mut bare = snap.clone();
+        bare.machines.clear();
+        assert!(sidebar_rows(&bare, &app).contains(&SidebarRow::MachineEmpty));
     }
 
     #[test]
@@ -4540,6 +4960,21 @@ mod tests {
         app.cycle_focus(true, 0);
         assert_eq!(app.focus_pane, FocusPane::Sidebar);
         assert!(!app.focus(0));
+        // Hidden sidebar (Ctrl+B b): Tab skips it, Esc lands
+        // on the mod pane, never on the invisible sidebar.
+        let mut app = App::default();
+        app.cycle_focus_sidebar(true, 3, false);
+        assert_eq!(app.focus_pane, FocusPane::Mod);
+        app.cycle_focus_sidebar(true, 3, false);
+        assert_eq!(app.focus_pane, FocusPane::Pane);
+        app.cycle_focus_sidebar(true, 3, false);
+        assert_eq!(app.focus_pane, FocusPane::Pane);
+        app.cycle_focus_sidebar(false, 3, false);
+        assert_eq!(app.focus_pane, FocusPane::Mod);
+        assert!(app.unfocus_to(false) == false);
+        app.focus(3);
+        assert!(app.unfocus_to(false));
+        assert_eq!(app.focus_pane, FocusPane::Mod);
         // Selection clamps, pane focus drops with no terminals.
         let mut app = App { selected: 5, focus_pane: FocusPane::Pane, ..App::default() };
         app.clamp(0);
@@ -4873,7 +5308,8 @@ mod tests {
                 cwd: None,
                 status: None,
                 machine: None,
-                read_error: None,
+                space: None,
+        read_error: None,
             }],
             machines: vec![],
             socket: None,
@@ -5079,8 +5515,8 @@ mod tests {
         assert!(lines[3].contains("terminal: t1"), "terminal title: {}", lines[3]);
         // #90: demo title + prompt are labelled no-shell/echo.
         assert!(lines[3].contains("demo, no shell"), "demo title: {}", lines[3]);
-        assert!(lines[21].contains("not sent anywhere"), "last output: {}", lines[21]);
-        assert!(lines[22].contains("demo$ ls"), "labelled demo prompt under output: {}", lines[22]);
+        assert!(lines[22].contains("not sent anywhere"), "last output: {}", lines[22]);
+        assert!(lines[23].contains("demo$ ls"), "labelled demo prompt under output: {}", lines[23]);
         assert!(!lines[27].contains("$ ls"), "not at pane bottom: {}", lines[27]);
         assert!(lines[28].contains('┴'), "pane bottom border: {}", lines[28]);
         // Empty input: normal shell PS1 + cursor, no
@@ -5089,8 +5525,8 @@ mod tests {
         let text = draw_text(&cfg, &app);
         let lines: Vec<&str> = text.lines().collect();
         assert!(
-            lines[22].contains("$ ") || lines[22].contains("# "),
-            "PS1 under output: {}", lines[22]
+            lines[23].contains("$ ") || lines[23].contains("# "),
+            "PS1 under output: {}", lines[23]
         );
         assert!(!text.contains("type command"), "no placeholder:\n{text}");
         // Bars off: frame fills the height, no chrome rows.
@@ -5108,8 +5544,25 @@ mod tests {
             ..config::Config::default()
         };
         let text = draw_text(&cfg, &App::default());
-        assert!(text.contains("NORMAL") && text.contains("terminals (DEMO)"), "{text}");
+        assert!(text.contains("NORMAL") && text.contains("spaces (DEMO)"), "{text}");
         assert!(!text.contains('┬') && !text.contains('├'), "{text}");
+        // Sidebar hidden (show_sidebar false / Ctrl+B b):
+        // no spaces/machines column, main pane takes the
+        // full width from column 0, status hints say how to
+        // bring it back.
+        let cfg = config::Config {
+            sidebar_visible: false,
+            ..config::Config::default()
+        };
+        let text = draw_text(&cfg, &App::default());
+        assert!(!text.contains("spaces (DEMO)"), "sidebar hidden:\n{text}");
+        assert!(!text.contains("machines"), "sidebar hidden:\n{text}");
+        assert!(
+            text.lines().nth(1).unwrap().starts_with('╭'),
+            "main pane full width: {}",
+            text.lines().nth(1).unwrap()
+        );
+        assert!(text.contains("terminal: t1"), "{text}");
     }
 
     #[test]
@@ -5141,6 +5594,14 @@ mod tests {
         assert_eq!(resize_hit(&geo, &cfg, 60, 10), None);
         assert_eq!(resize_hit(&geo, &cfg, 27, 0), None, "tab bar row is not a separator");
         assert_eq!(resize_hit(&geo, &cfg, 27, 29), None, "status bar row neither");
+        // Hidden sidebar: no separator to grab, main is full width.
+        let cfg = config::Config { sidebar_visible: false, ..config::Config::default() };
+        let geo = pane_geometry(frame, &cfg, &layout);
+        assert_eq!(geo.sidebar.width, 0);
+        assert_eq!(geo.main.x, 0);
+        assert_eq!(geo.main.width, 100);
+        assert_eq!(resize_hit(&geo, &cfg, 0, 10), None);
+        assert_eq!(resize_hit(&geo, &cfg, 27, 10), None);
         // Sidebar clamp: floor 16, cap 60% of frame.
         assert_eq!(clamp_sidebar_width(4, 100), 16);
         assert_eq!(clamp_sidebar_width(34, 100), 34);

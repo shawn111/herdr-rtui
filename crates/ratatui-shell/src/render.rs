@@ -629,6 +629,140 @@ fn render_node(
     }
 }
 
+/// Wrapped line count for `text` at `width` cells (chars, not
+/// bytes; wide glyphs approximate to 1 — sizing only).
+fn wrapped_lines(text: &str, width: u16) -> u16 {
+    let w = (width.max(1)) as usize;
+    text.split('\n')
+        .map(|line| {
+            let n = line.chars().count();
+            ((n + w - 1) / w).max(1)
+        })
+        .sum::<usize>()
+        .min(u16::MAX as usize) as u16
+}
+
+/// Intrinsic height a node wants at `width`: leaves ask for
+/// their content (a 1-line text asks 1 row, not an equal share
+/// of the pane), containers sum/max their children. Flex
+/// allocation starts here so example mods look like their
+/// description instead of equal blank bands with the actual
+/// table/clock/theme rows squeezed out.
+fn desired_height(node: &UiNode, width: u16, depth: usize) -> u16 {
+    if depth > crate::MAX_TREE_DEPTH {
+        return 1;
+    }
+    let border = if node.title.is_some() || node.padding > 0 { 2 } else { 0 };
+    match node.kind.as_str() {
+        "text" | "paragraph" => wrapped_lines(node.text.as_deref().unwrap_or_default(), width),
+        "button" => 1,
+        "list" => {
+            let n = if node.items.is_empty() { node.children.len() } else { node.items.len() };
+            (n as u16).saturating_add(if node.title.is_some() { 2 } else { 0 }).max(1)
+        }
+        "table" => (node.rows.len() as u16)
+            .saturating_add(if node.title.is_some() { 2 } else { 0 })
+            .max(1),
+        "pty_pane" => 6,
+        "h_flex" => {
+            // Each child gets roughly its weight share of width.
+            let total_w: u32 = node.children.iter().map(|c| c.weight.max(1) as u32).sum::<u32>().max(1);
+            node.children
+                .iter()
+                .map(|c| {
+                    let cw = ((width as u32 * c.weight.max(1) as u32) / total_w).max(4) as u16;
+                    desired_height(c, cw, depth + 1)
+                })
+                .max()
+                .unwrap_or(1)
+        }
+        // div / v_flex / unknown containers stack children.
+        _ => {
+            if node.children.is_empty() {
+                return node
+                    .text
+                    .as_deref()
+                    .map(|t| wrapped_lines(t, width))
+                    .unwrap_or(1)
+                    .saturating_add(border);
+            }
+            let inner_w = width.saturating_sub(border + node.padding.saturating_mul(2)).max(1);
+            let sum: u32 = node
+                .children
+                .iter()
+                .map(|c| desired_height(c, inner_w, depth + 1) as u32)
+                .sum();
+            let gaps = node.gap as u32 * node.children.len().saturating_sub(1) as u32;
+            (sum + gaps).min(u16::MAX as u32) as u16 + border
+        }
+    }
+    .max(1)
+}
+
+/// Vertical flex sizes: start from intrinsic heights, give
+/// leftover rows to children the author weighted (`weight > 1`
+/// = "this grows"), shrink proportionally on overflow. With
+/// no weighted child the leftover stays blank at the bottom
+/// instead of inflating every 1-line row into a blank band.
+fn vertical_sizes(node: &UiNode, area: Rect, gap: u16) -> Vec<u16> {
+    let n = node.children.len();
+    let gaps = gap.saturating_mul(n.saturating_sub(1) as u16);
+    let avail = area.height.saturating_sub(gaps);
+    let mut sizes: Vec<u16> = node
+        .children
+        .iter()
+        .map(|c| desired_height(c, area.width, 0).min(avail.max(1)))
+        .collect();
+    let total: u32 = sizes.iter().map(|s| *s as u32).sum();
+    if total < avail as u32 {
+        let extra = avail as u32 - total;
+        // Grow: author-weighted children, plus bordered panes
+        // (a titled box should fill its slot, not end early).
+        let grow: Vec<usize> = (0..n)
+            .filter(|&i| {
+                let c = &node.children[i];
+                c.weight > 1
+                    || ((c.title.is_some() || c.padding > 0)
+                        && matches!(c.kind.as_str(), "div" | "list" | "table" | "pty_pane"))
+            })
+            .collect();
+        let grow_w: u32 = grow.iter().map(|&i| node.children[i].weight.max(1) as u32).sum();
+        if grow_w > 0 {
+            let mut given = 0u32;
+            for (k, &i) in grow.iter().enumerate() {
+                let share = if k + 1 == grow.len() {
+                    extra - given
+                } else {
+                    extra * node.children[i].weight as u32 / grow_w
+                };
+                given += share;
+                sizes[i] = sizes[i].saturating_add(share as u16);
+            }
+        }
+    } else if total > avail as u32 && avail > 0 {
+        // Overflow: shrink proportionally to intrinsic size,
+        // every child keeps at least 1 row while rows allow.
+        let mut shrunk: Vec<u16> = sizes
+            .iter()
+            .map(|s| ((*s as u32 * avail as u32) / total).max(1) as u16)
+            .collect();
+        let mut sum: u32 = shrunk.iter().map(|s| *s as u32).sum();
+        // Trim/give back rounding drift on the largest child.
+        while sum > avail as u32 {
+            let Some(i) = (0..n).filter(|&i| shrunk[i] > 0).max_by_key(|&i| shrunk[i]) else { break };
+            shrunk[i] -= 1;
+            sum -= 1;
+        }
+        while sum < avail as u32 {
+            let i = (0..n).max_by_key(|&i| sizes[i]).unwrap_or(0);
+            shrunk[i] += 1;
+            sum += 1;
+        }
+        sizes = shrunk;
+    }
+    sizes
+}
+
 fn flex(
     frame: &mut Frame,
     area: Rect,
@@ -651,16 +785,54 @@ fn flex(
         }
         return;
     }
-    let constraints: Vec<Constraint> = node
-        .children
-        .iter()
-        .map(|c| Constraint::Fill(c.weight.max(1)))
-        .collect();
-    let chunks = Layout::default()
-        .direction(dir)
-        .constraints(constraints)
-        .spacing(node.gap)
-        .split(area);
+    // Authored gap shrinks when it would eat the pane
+    // (16 theme rows + gap 1 in 17 rows must fit, not panic).
+    let mut gap_eff = if node.children.len() > 1 {
+        let span = match dir {
+            Direction::Vertical => area.height,
+            Direction::Horizontal => area.width,
+        };
+        node.gap.min(span / (2 * (node.children.len() - 1) as u16).max(1))
+    } else {
+        node.gap
+    };
+    // Dense mods: authored gap is air, content wins — drop
+    // the gap entirely when content + gaps overflow the pane.
+    if dir == Direction::Vertical && gap_eff > 0 {
+        let want: u32 = node
+            .children
+            .iter()
+            .map(|c| desired_height(c, area.width, 0) as u32)
+            .sum::<u32>()
+            + gap_eff as u32 * (node.children.len() - 1) as u32;
+        if want > area.height as u32 {
+            gap_eff = 0;
+        }
+    }
+    let chunks: Vec<Rect> = if dir == Direction::Vertical {
+        let sizes = vertical_sizes(node, area, gap_eff);
+        let mut y = area.y;
+        sizes
+            .iter()
+            .map(|h| {
+                let r = Rect { x: area.x, y, width: area.width, height: *h };
+                y = y.saturating_add(*h).saturating_add(gap_eff);
+                r
+            })
+            .collect()
+    } else {
+        let constraints: Vec<Constraint> = node
+            .children
+            .iter()
+            .map(|c| Constraint::Fill(c.weight.max(1)))
+            .collect();
+        Layout::default()
+            .direction(dir)
+            .constraints(constraints)
+            .spacing(gap_eff)
+            .split(area)
+            .to_vec()
+    };
     let last = node.children.len() - 1;
     for (i, (child, chunk)) in node.children.iter().zip(chunks.iter()).enumerate() {
         let mut chunk = *chunk;
@@ -669,7 +841,7 @@ fn flex(
         // two panes share that line (junctions merged after the
         // frame) instead of stacking two border rows/columns.
         // `gap > 0` is authored spacing: separate boxes, as before.
-        if node.gap == 0
+        if gap_eff == 0
             && i > 0
             && is_bordered(child, pane)
             && is_bordered(&node.children[i - 1], pane)
@@ -703,6 +875,13 @@ fn flex(
                 right: flush.right && i == last,
             },
         };
+        // Defensive clamp: a chunk must never escape its flex
+        // area (overflow used to panic the host buffer).
+        if chunk.x >= area.x + area.width || chunk.y >= area.y + area.height {
+            continue;
+        }
+        chunk.width = chunk.width.min(area.x + area.width - chunk.x);
+        chunk.height = chunk.height.min(area.y + area.height - chunk.y);
         render_node(frame, chunk, child, hitboxes, pane, child_flush, limit, depth + 1);
     }
 }
@@ -756,10 +935,12 @@ mod tests {
                 action_at(&hitboxes, h.rect.x + h.rect.width - 1, h.rect.y),
                 Some(h.action.as_str())
             );
-            // ...but clicking right of / below the label does not.
+            // ...but clicking right of the label does not.
+            // (Rows are intrinsic-height now: the row below a
+            // button is the next button, not blank band.)
             assert_eq!(action_at(&hitboxes, h.rect.x + h.rect.width, h.rect.y), None);
-            assert_eq!(action_at(&hitboxes, h.rect.x, h.rect.y + 1), None);
         }
+        assert_eq!(hitboxes[1].rect.y, hitboxes[0].rect.y + 1, "compact rows");
         assert_eq!(action_at(&hitboxes, 0, 0), None);
         assert_eq!(action_at(&[], 0, 0), None);
     }
@@ -773,6 +954,31 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn intrinsic_heights_keep_content_visible() {
+        // Regression: equal Fill shares gave every 1-line row a
+        // blank band and squeezed tables/clocks out of example
+        // mods. Leaves now ask for their content height.
+        let tree = v_flex(vec![
+            text("clock"),
+            div(vec![text("21:52:25")]).title(" local time "),
+            text("uptime 0m"),
+            table(vec![
+                vec!["agent".into(), "status".into()],
+                vec!["t1".into(), "working".into()],
+                vec!["t2".into(), "blocked".into()],
+            ]),
+            button("Refresh"),
+        ])
+        .gap(1);
+        let mut term = Terminal::new(TestBackend::new(40, 14)).unwrap();
+        term.draw(|f| render(f, f.area(), &tree)).unwrap();
+        let buf = buffer_text(&term);
+        for want in ["clock", "21:52:25", "uptime", "t1", "working", "t2", "blocked", "Refresh"] {
+            assert!(buf.contains(want), "missing {want}:\n{buf}");
+        }
     }
 
     #[test]
