@@ -1141,8 +1141,8 @@ fn color(hex: &str) -> Color {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LayoutState {
     sidebar_width: u16,
-    /// Percent of main height for the mod pane; 100 = no
-    /// split, 20..=80 = mod over terminal-output pane.
+    /// Mod pane size: 0 = one-line strip (#70, default),
+    /// 15..=80 = percent of main height, 100 = no split.
     main_split: u16,
 }
 
@@ -1153,7 +1153,11 @@ impl LayoutState {
         // resize stuck in one direction on this frame.
         LayoutState {
             sidebar_width: cfg.sidebar_width.clamp(16, 60),
-            main_split: if cfg.main_split >= 100 { 100 } else { clamp_main_split(cfg.main_split) },
+            main_split: match cfg.main_split {
+                0 => 0,
+                100.. => 100,
+                p => clamp_main_split(p),
+            },
         }
     }
     /// Bring the stored size in line with what is actually
@@ -1183,22 +1187,36 @@ fn step_sidebar_width(current: u16, delta: i32, frame_width: u16) -> u16 {
     clamp_sidebar_width((effective + delta).max(0) as u16, frame_width)
 }
 
-/// Split drag clamp: the mod pane keeps 20..=80% of the main
-/// height while a split exists (100 = closed, keyboard only).
+/// Split percent clamp while expanded: 15..=80% of the main
+/// height (0 = one-line strip, 100 = closed; both handled
+/// outside this clamp).
 fn clamp_main_split(pct: u16) -> u16 {
-    pct.clamp(20, 80)
+    pct.clamp(15, 80)
 }
 
-/// `{` / `}` step: 5% at a time; `{` from closed opens at
-/// the default 35% (mod small, terminal largest), `}` past
-/// 80% closes.
+/// `{` / `}` step (#70): `}` expands the one-line strip to
+/// 15%, then +5% at a time, past 80% closes the split (mod
+/// fills main); `{` shrinks back down to the strip, and
+/// from closed reopens as the strip.
 fn step_main_split(current: u16, grow: bool) -> u16 {
-    if grow {
-        if current >= 80 { 100 } else { clamp_main_split(current + 5) }
-    } else if current >= 100 {
-        35
-    } else {
-        clamp_main_split(current.saturating_sub(5))
+    match (current, grow) {
+        (0, true) => 15,
+        (0, false) => 0,
+        (100.., true) => 100,
+        (100.., false) => 0,
+        (p, true) if p >= 80 => 100,
+        (p, true) => clamp_main_split(p + 5),
+        (p, false) if p <= 15 => 0,
+        (p, false) => clamp_main_split(p - 5),
+    }
+}
+
+/// Status-bar label for the split size.
+fn split_label(main_split: u16) -> String {
+    match main_split {
+        0 => "mod 1 line".to_string(),
+        100.. => "split closed".to_string(),
+        p => format!("split {p}%"),
     }
 }
 
@@ -1275,9 +1293,16 @@ fn pane_geometry(
         cols[1]
     };
     let (main, output) = if layout.main_split < 100 && main_full.height >= 6 {
-        let top_h = ((main_full.height as u32 * clamp_main_split(layout.main_split) as u32)
-            / 100) as u16;
-        let top_h = top_h.clamp(3, main_full.height - 3);
+        // #70: main_split 0 = one interior line for the mod
+        // (3 rows incl. borders, sharing the bottom border
+        // with the terminal pane); terminal gets the rest.
+        let top_h = if layout.main_split == 0 {
+            if bordered { 3 } else { 1 }
+        } else {
+            let pct = clamp_main_split(layout.main_split) as u32;
+            (((main_full.height as u32 * pct) + 50) / 100) as u16
+        };
+        let top_h = top_h.clamp(if bordered { 3 } else { 1 }, main_full.height - 3);
         let main = ratatui::layout::Rect { height: top_h, ..main_full };
         // Output pane overlaps the mod pane's bottom border by
         // one row when bordered, so they share that line too.
@@ -1421,8 +1446,13 @@ fn apply_resize_drag(
             let total = geo.main.height + geo.output.map(|o| o.height).unwrap_or(0);
             let total = total.saturating_sub(1).max(1); // shared border row
             let top = ey.saturating_sub(geo.main.y) + 1;
-            layout.main_split =
-                clamp_main_split(((top as u32 * 100) / total as u32) as u16);
+            // Dragging up to the strip height (3 rows incl.
+            // borders) collapses back to the one-line mod.
+            layout.main_split = if top <= 3 {
+                0
+            } else {
+                clamp_main_split((((top as u32 * 100) + total as u32 / 2) / total as u32) as u16)
+            };
         }
     }
 }
@@ -2362,11 +2392,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         layout.main_split,
                                         key.code == KeyCode::Char('}'),
                                     );
-                                    persist_layout!(if layout.main_split >= 100 {
-                                        "split closed".to_string()
-                                    } else {
-                                        format!("split {}%", layout.main_split)
-                                    });
+                                    persist_layout!(split_label(layout.main_split));
                                 }
                                 _ => {}
                             }
@@ -2448,7 +2474,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         format!("sidebar {} — release to save", layout.sidebar_width)
                                     }
                                     ResizeKind::Split => {
-                                        format!("split {}% — release to save", layout.main_split)
+                                        format!("{} — release to save", split_label(layout.main_split))
                                     }
                                 });
                             } else if let Some(sel) = &mut selection {
@@ -2465,7 +2491,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         format!("sidebar {}", layout.sidebar_width)
                                     }
                                     ResizeKind::Split => {
-                                        format!("split {}%", layout.main_split)
+                                        split_label(layout.main_split)
                                     }
                                 });
                             } else if let Some(mut sel) = selection {
@@ -3014,12 +3040,14 @@ mod tests {
         assert!(lines[29].starts_with("PANE"), "{text}");
         assert!(lines[29].contains("Enter send"), "{}", lines[29]);
         assert!(!lines[29].contains("> ls"), "input not in status bar: {}", lines[29]);
-        // Directly under the 4 demo output lines (terminal
-        // pane is the largest area by default, #68), no blank
-        // gap to the pane bottom (#58).
-        assert!(lines[9].contains("terminal: t1"), "terminal title: {}", lines[9]);
-        assert!(lines[13].contains("working"), "last output: {}", lines[13]);
-        assert!(lines[14].contains("> ls"), "input under output: {}", lines[14]);
+        // One-line mod strip by default (#70): mod interior
+        // is row 2 only, terminal title on the shared border
+        // row 3, terminal pane gets the rest. Input directly
+        // under the 4 demo output lines, no blank gap (#58).
+        assert!(!lines[2].contains("terminal:"), "mod strip is one interior line: {}", lines[2]);
+        assert!(lines[3].contains("terminal: t1"), "terminal title: {}", lines[3]);
+        assert!(lines[7].contains("working"), "last output: {}", lines[7]);
+        assert!(lines[8].contains("> ls"), "input under output: {}", lines[8]);
         assert!(!lines[27].contains("> ls"), "not at pane bottom: {}", lines[27]);
         assert!(lines[28].contains('┴'), "pane bottom border: {}", lines[28]);
         // Empty input shows a visible placeholder in-pane.
@@ -3027,8 +3055,8 @@ mod tests {
         let text = draw_text(&cfg, &app);
         let lines: Vec<&str> = text.lines().collect();
         assert!(
-            lines[14].contains("> type command, Enter send"),
-            "placeholder under output: {}", lines[14]
+            lines[8].contains("> type command, Enter send"),
+            "placeholder under output: {}", lines[8]
         );
         assert!(!lines[29].contains("type command"), "not in status bar: {}", lines[29]);
         // Bars off: frame fills the height, no chrome rows.
@@ -3155,14 +3183,29 @@ mod tests {
         apply_resize_drag(&mut layout, ResizeDrag{kind:ResizeKind::Split,offset:0}, &geo, frame, 60, 28);
         assert_eq!(layout.main_split, 80);
         apply_resize_drag(&mut layout, ResizeDrag{kind:ResizeKind::Split,offset:0}, &geo, frame, 60, geo.main.y);
-        assert_eq!(layout.main_split, 20);
-        // Keyboard stepping opens/closes.
-        assert_eq!(step_main_split(100, false), 35);
+        assert_eq!(layout.main_split, 0, "drag to top = one-line strip");
+        // #70 default: one-line mod strip, terminal largest.
+        let layout = LayoutState { sidebar_width: 22, main_split: 0 };
+        let geo = pane_geometry(frame, &cfg, &layout);
+        assert_eq!(geo.main.height, 3, "1 interior line + borders");
+        let output = geo.output.expect("terminal pane under strip");
+        assert_eq!(output.y, geo.main.y + 2, "shared border row");
+        assert!(output.height > geo.pane_area.height - 3, "terminal gets the rest");
+        // Dragging the strip separator down expands the mod.
+        let mut layout = layout;
+        let sep = output.y;
+        let drag = start_resize_drag(&geo, ResizeKind::Split, 60, sep);
+        apply_resize_drag(&mut layout, drag, &geo, frame, 60, sep + 6);
+        assert!(layout.main_split >= 15, "drag down expands: {}", layout.main_split);
+        // Keyboard stepping strip <-> expanded <-> closed.
+        assert_eq!(step_main_split(0, true), 15);
+        assert_eq!(step_main_split(15, false), 0);
+        assert_eq!(step_main_split(0, false), 0);
+        assert_eq!(step_main_split(100, false), 0, "reopen as strip");
         assert_eq!(step_main_split(80, false), 75);
-        assert_eq!(step_main_split(22, false), 20);
         assert_eq!(step_main_split(75, true), 80);
         assert_eq!(step_main_split(80, true), 100);
-        assert_eq!(clamp_main_split(5), 20);
+        assert_eq!(clamp_main_split(5), 15);
         assert_eq!(clamp_main_split(95), 80);
     }
 
