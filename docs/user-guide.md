@@ -398,7 +398,7 @@ for both, and herdr-app ignores keys it does not know.
 | --- | --- |
 | `theme` | Preset name (`graphite`, `ink`, `moss`, `paper`), `themes/<name>.json`, or `{light, dark}` pair |
 | `appearance` | `system` / `light` / `dark` — picks from a `{light, dark}` theme pair |
-| `colors` | Token → `#rrggbb` overrides (`accent`, `background`, `foreground`, `chrome`, `selection`, `border`, `dim`, …); merged per token across layers |
+| `colors` | Token → `#rrggbb` overrides (`accent`, `background`, `foreground`, `chrome`, `selection`, `border`, `dim`, …); merged per token across layers. Invalid values (named colors, wrong length, non-ASCII) are reported in `--check` (nonzero exit) and ignored — config problems never crash the TUI |
 | `layout` (rtui extension) | Named layout; its root theme/colors cascade over settings |
 | `mod` (rtui extension) | Default mod: discovered mod name or a path |
 | `session` (rtui extension) | hc session name |
@@ -590,8 +590,17 @@ selection in most terminals, bypassing mouse capture.
 On top of those,
 mods register hotkeys and config can disable/remap them; `keys.json`
 bindings win conflicts, duplicates are first-wins and noted in
-`--check`. While the PTY pane is focused, plain typing is never
-stolen — only the prefix key and ctrl/alt/cmd chords are intercepted.
+`--check`. A dispatched binding **consumes** the key (#83): it never
+also runs the built-in handler, the selection keys, or Ctrl+C-quit —
+`alt-down -> agent.next` moves one terminal, `q -> app.help` does not
+quit, `prefix+]` does not resize the sidebar, and even an unsupported
+command (`q -> app.palette`) is consumed and reported
+`unsupported: …` instead of falling through. An explicit binding for
+the prefix chord itself wins over entering prefix mode. Shifted
+glyphs normalize (US layout): `}`, `shift-]` and a `}` keypress are
+one chord, distinct from `]`; `Q` is `shift-q`. While the PTY pane is
+focused, plain typing is never stolen — only the prefix key and
+ctrl/alt/cmd chords are intercepted.
 
 Legacy herdr (the TUI) hotkeys ship as a mod, not hard-coded:
 
@@ -973,6 +982,10 @@ Numbered walkthroughs for each feature above. Demo mode needs no
    click a pane (sidebar click selects that terminal).
 3. Type a line and press `Enter` to submit it (`terminal.send`:
    paste + Enter; in demo it echoes). `Esc` back to sidebar, `q` quits.
+   Pasting (bracketed paste) inserts text into the line — newlines
+   and tabs become spaces, nothing is submitted or refocused until
+   you press `Enter`; paste outside the pane is ignored with a
+   status note.
 4. Honest limit: output is `terminal.read` polling, not raw attach
    streaming; there are no raw keystrokes.
 
