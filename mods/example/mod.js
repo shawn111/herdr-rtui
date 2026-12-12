@@ -8,24 +8,12 @@
 // still work, as does a plain JSON tree, incl.
 // --no-default-features builds, where imports are unavailable.)
 // Buttons are clickable ("refresh" / "quit" actions); keyboard
-// r/q also work. j/k (or arrows) select a terminal in the
-// sidebar, Tab/Enter focuses its pty_pane, typing + Enter sends a
+// r/q also work. Click a terminal in the sidebar (or the
+// terminal pane below) to type there; Enter sends a
 // line, Esc unfocuses. Edit + save while herdr-rtui runs: it
 // hot-reloads.
 import { terminals, source } from "herdr";
-import {
-  v_flex,
-  h_flex,
-  div,
-  text,
-  paragraph,
-  button,
-  list,
-  table,
-  pty_pane,
-} from "ratatui-shell";
-
-const rows = terminals().map((t) => [t.label, t.detail]);
+import { v_flex, h_flex, text, paragraph, button, list } from "ratatui-shell";
 
 export default v_flex([
   text("herdr-rtui — character cells, no GPU"),
@@ -33,13 +21,15 @@ export default v_flex([
     "Tab switch pane, j/k select, Enter terminal, Esc back. Source: " + source(),
     { weight: 1 }
   ),
-  div(
-    [table([["terminal", "detail"], ...rows])],
-    { title: " terminals (terminals()) ", padding: 0, weight: 5 }
+  // No second terminal view here (#68): the ONE terminal pane
+  // is the host pane below this mod ("terminal: ... — type
+  // here"). A pty_pane() copy inside the mod made clicks land
+  // in the mod while typing went to the pane below.
+  paragraph(
+    "↓ The terminal pane below is where you type: click a terminal (left) or that pane, type, Enter sends. " +
+      terminals().length + " terminal(s) connected.",
+    { weight: 3 }
   ),
-  // No argument: the sidebar-selected terminal. pty_pane("t1") or
-  // pty_pane({terminal: "t1", scroll: 5}) also work.
-  pty_pane({ weight: 5 }),
   h_flex(
     [button("Refresh (r)", "refresh"), button("Quit (q)", "quit")],
     { gap: 1 }
