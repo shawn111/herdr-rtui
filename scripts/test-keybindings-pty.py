@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""PTY regression tests for keybinding dispatch (#83).
+
+A dispatched binding must consume the key: it must never also
+run the built-in handler, the selection keys, or Ctrl+C-quit.
+Guide examples that used to misbehave (v0.2.6, PTY 100x30,
+--demo): alt-down -> agent.next moved t1->t3, q -> app.help
+quit anyway, prefix+] widened+persisted the sidebar.
+
+Usage: python3 scripts/test-keybindings-pty.py [path-to-herdr-rtui]
+Default binary: target/debug/herdr-rtui (build it first).
+Exit 0 = all pass, 1 = a case failed. Demo data only.
+"""
+import fcntl
+import json
+import os
+import pathlib
+import pty
+import re
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+BIN = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / "target/debug/herdr-rtui")
+FAILURES = []
+
+
+def run_case(name, keys, sends, mod=None):
+    """Run the TUI in a PTY with a temp config home; return
+    (alive_after_sends, stripped_output, settings_dict)."""
+    home = pathlib.Path(f"/tmp/rtui-keybindings-{name}")
+    shutil.rmtree(home, ignore_errors=True)
+    cfg = home / ".config/herdr-rtui"
+    cfg.mkdir(parents=True)
+    (cfg / "keys.json").write_text(json.dumps({"global": keys}))
+    (cfg / "settings.json").write_text(json.dumps({"sidebar_width": 22}))
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+    env = {**os.environ, "HOME": str(home), "TERM": "xterm-256color"}
+    argv = [BIN, "--demo"] + (["--mod", mod] if mod else [])
+    proc = subprocess.Popen(
+        argv, stdin=slave, stdout=slave, stderr=slave,
+        env=env, cwd=str(ROOT), close_fds=True)
+    os.close(slave)
+    out = b""
+
+    def drain(seconds=0.7):
+        nonlocal out
+        end = time.time() + seconds
+        while time.time() < end:
+            ready, _, _ = select.select([master], [], [], 0.05)
+            if ready:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out += chunk
+
+    drain()
+    for data in sends:
+        os.write(master, data)
+        drain()
+    alive = proc.poll() is None
+    if alive:
+        os.write(master, b"\x03")  # Ctrl+C quits (unbound here)
+        drain(0.4)
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    os.close(master)
+    text = out.decode("utf-8", "replace")
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+    text = re.sub(r"\x1b\][^\x07]*\x07", "", text)
+    settings = json.loads((cfg / "settings.json").read_text())
+    return alive, text, settings
+
+
+def check(name, condition, detail=""):
+    print(f"{'PASS' if condition else 'FAIL'} {name} {detail}".rstrip())
+    if not condition:
+        FAILURES.append(name)
+
+
+def last_selected(text):
+    found = re.findall(r">t(\d)", text)
+    return found[-1] if found else None
+
+
+# alt-down -> agent.next: one step t1->t2, not t1->t3.
+alive, text, _ = run_case(
+    "alt-down", {"alt-down": "agent.next"}, [b"\x1b[1;3B"])
+check("alt-down moves one", alive and last_selected(text) == "2",
+      f"selected=t{last_selected(text)}")
+
+# alt-j -> agent.next: same, built-in j must not add a step.
+alive, text, _ = run_case("alt-j", {"alt-j": "agent.next"}, [b"\x1bj"])
+check("alt-j moves one", alive and last_selected(text) == "2",
+      f"selected=t{last_selected(text)}")
+
+# q -> app.help: help runs, app does not quit.
+alive, text, _ = run_case("q-help", {"q": "app.help"}, [b"q"])
+check("q remap does not quit", alive and "keys:" in text)
+
+# q -> unsupported command: consumed + reported, no quit.
+alive, text, _ = run_case("q-unsupported", {"q": "app.palette"}, [b"q"])
+check("q unsupported does not quit",
+      alive and "app.pale" in text)  # diff-rendered fragment
+
+# ctrl-c -> app.help: binding wins over Ctrl+C-quit.
+alive, text, _ = run_case("ctrl-c", {"ctrl-c": "app.help"}, [b"\x03"])
+check("ctrl-c remap does not quit", alive and "keys:" in text)
+
+# enter -> refresh: refresh only, pane not focused (NORMAL).
+alive, text, _ = run_case("enter", {"enter": "refresh"}, [b"\r"])
+check("enter remap does not focus",
+      alive and "PANE" not in text.split("refresh")[-1])
+
+# prefix+] (changelog detail): no sidebar resize/persist.
+alive, text, settings = run_case(
+    "prefix-bracket", {}, [b"\x02]"], mod="mods/changelog/mod.js")
+check("prefix+] does not resize",
+      alive and settings.get("sidebar_width") == 22
+      and "hangelog_next" in text,  # diff-rendered fragment
+      f"settings={settings}")
+
+# prefix+j (legacy select_next): one step only.
+alive, text, _ = run_case(
+    "prefix-j", {}, [b"\x02j"], mod="mods/legacy-hotkeys/mod.js")
+check("prefix+j moves one", alive and last_selected(text) == "2",
+      f"selected=t{last_selected(text)}")
+
+# } -> app.help and shift-] -> app.help: shifted glyph binds,
+# built-in split resize must not run/persist.
+for name, keys in [("brace", {"}": "app.help"}),
+                   ("shift-bracket", {"shift-]": "app.help"})]:
+    alive, text, settings = run_case(name, keys, [b"}"])
+    check(f"{name} binding wins", alive and "keys:" in text
+          and "main_split" not in settings, f"settings={settings}")
+
+# Q (shift-q) -> app.help: uppercase implies shift.
+alive, text, _ = run_case("shift-q", {"shift-q": "app.help"}, [b"Q"])
+check("shift-q binding wins", alive and "keys:" in text)
+
+# Esc bound, with a mouse selection active: binding wins over
+# selection-clear. Drag-select, release (copy), then Esc.
+drag = [b"\x1b[<0;10;5M", b"\x1b[<32;20;5M", b"\x1b[<0;20;5m"]
+alive, text, _ = run_case("esc-selection", {"esc": "refresh"}, drag + [b"\x1b"])
+check("esc binding beats selection-clear",
+      alive and "selection cleared" not in text)
+
+if FAILURES:
+    print(f"keybindings PTY: FAIL ({', '.join(FAILURES)})")
+    sys.exit(1)
+print("keybindings PTY: PASS (all cases)")
