@@ -10,7 +10,14 @@
 
 ## Evidence
 
+- [ ] Verify-real gate: `sh scripts/verify-real.sh` (stubs, tests,
+      no-QuickJS, missing-hc check, snapshot, self-review)
 - [ ] Tests: `cargo test --workspace` (count: ___ passed)
+- [ ] Critic pass: evidence per claim; `UNVERIFIED:` list for
+      anything not run; self-critique (what could still be nonsense)
+- [ ] Self-review: `python3 scripts/self-review.py --build`
+      (pass/warn/fail: ___/___/___; every WARN fixed, filed, or
+      accepted in Limits below — see docs/self-review.md)
 - [ ] Snapshot: `--snapshot --demo` checked / CI snapshot artifact reviewed
 - [ ] Asciinema cast: CI `herdr-rtui-cast` artifact from this PR
       (link the run, or an asciinema.org upload of the cast):
