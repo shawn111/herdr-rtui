@@ -165,6 +165,7 @@ fn print_text(text: &str) {
     }
 }
 
+#[derive(Default)]
 struct Args {
     mod_path: Option<PathBuf>,
     demo: bool,
@@ -286,7 +287,8 @@ fn parse_args() -> Result<Option<Args>, String> {
     Ok(Some(a))
 }
 
-fn herdr_data(snap: &hc::Snapshot, app: &App, cfg: &config::Config) -> HerdrData {
+fn herdr_data(snap: &hc::Snapshot, app: &App, args: &Args) -> HerdrData {
+    let cfg = &args.cfg;
     let entries = |rows: &[hc::Entry]| {
         rows.iter()
             .map(|e| {
@@ -328,6 +330,14 @@ fn herdr_data(snap: &hc::Snapshot, app: &App, cfg: &config::Config) -> HerdrData
         focused: app.focused(),
         workdir,
         workdir_source,
+        report_markdown: {
+            let home = std::env::var("HOME").ok();
+            report_markdown(args, snap, home.as_deref())
+        },
+        report_url: {
+            let home = std::env::var("HOME").ok();
+            report_issue_url(&report_markdown(args, snap, home.as_deref()))
+        },
         config_roots: [cfg.app_home.clone(), cfg.rtui_home.clone()]
             .into_iter()
             .filter(|p| !p.as_os_str().is_empty())
@@ -563,6 +573,61 @@ fn copy_selection(
     format!("copied {chars} chars (OSC 52)")
 }
 
+/// Open an https URL in the default browser (validated by
+/// ratatui-shell). `$HERDR_RTUI_OPEN_CMD` overrides the opener
+/// (tests / headless); never goes through a shell.
+fn open_url(url: &str) -> Result<(), String> {
+    ratatui_shell::validate_open_url(url)?;
+    let mut cmd = if let Ok(opener) = std::env::var("HERDR_RTUI_OPEN_CMD") {
+        let mut c = std::process::Command::new(opener);
+        c.arg(url);
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    } else {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("open browser failed: {e}"))
+}
+
+/// Execute host effects queued by a mod click/hotkey:
+/// copy via OSC 52, open https URLs. Returns status message.
+fn execute_effects(
+    terminal: &mut Terminal<ratatui::backend::CrosstermBackend<Stdout>>,
+    effects: Vec<ratatui_shell::HostEffect>,
+) -> Option<String> {
+    let mut msgs = Vec::new();
+    for effect in effects {
+        match effect {
+            ratatui_shell::HostEffect::CopyText(text) => {
+                let chars = text.chars().count();
+                let backend = terminal.backend_mut();
+                let _ = backend.write_all(osc52_copy(&text).as_bytes());
+                let _ = backend.flush();
+                msgs.push(format!("copied {chars} chars (OSC 52)"));
+            }
+            ratatui_shell::HostEffect::OpenUrl(url) => match open_url(&url) {
+                Ok(()) => msgs.push("opened issue page in browser".into()),
+                Err(e) => msgs.push(e),
+            },
+        }
+    }
+    if msgs.is_empty() { None } else { Some(msgs.join("; ")) }
+}
+
 /// Demo-mode submit: echo the line into the terminal's simulated
 /// output so interaction is visible without a live hc.
 fn demo_echo(snap: &mut hc::Snapshot, selected: usize, line: &str) {
@@ -616,7 +681,7 @@ fn check(args: &Args) -> Result<(), String> {
     let app = App::default();
     refresh_output(&mut snap, app.selected);
     let mod_path = args.mod_path();
-    let watcher = ModWatcher::new_with(mod_path.clone(), herdr_data(&snap, &app, &args.cfg))?;
+    let watcher = ModWatcher::new_with(mod_path.clone(), herdr_data(&snap, &app, &args))?;
     use std::fmt::Write as _;
     let mut out = String::new();
     let _ = writeln!(out, "herdr-rtui {VERSION} --check");
@@ -675,7 +740,7 @@ fn check(args: &Args) -> Result<(), String> {
         let _ = writeln!(out, "     Tab switches pane, Enter focuses the terminal, Esc goes back.");
     }
     {
-        let data = herdr_data(&snap, &app, &args.cfg);
+        let data = herdr_data(&snap, &app, &args);
         let _ = writeln!(out, 
             "workdir: {} ({})",
             data.workdir.as_deref().unwrap_or("demo-workspace"),
@@ -1346,7 +1411,7 @@ fn snapshot(args: &Args) -> Result<(), String> {
     let mut snap = args.snapshot();
     let app = App::default();
     refresh_output(&mut snap, app.selected);
-    let watcher = ModWatcher::new_with(args.mod_path(), herdr_data(&snap, &app, &args.cfg))?;
+    let watcher = ModWatcher::new_with(args.mod_path(), herdr_data(&snap, &app, &args))?;
     let backend = ratatui::backend::TestBackend::new(100, 30);
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
     let mut hitboxes = Vec::new();
@@ -1406,7 +1471,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
     let mut app = App::default();
     app.clamp(snap.terminals.len());
     refresh_output(&mut snap, app.selected);
-    let mut watcher = ModWatcher::new_with(args.mod_path(), herdr_data(&snap, &app, &args.cfg))?;
+    let mut watcher = ModWatcher::new_with(args.mod_path(), herdr_data(&snap, &app, &args))?;
     let mut hitboxes: Vec<Hitbox> = Vec::new();
     let mut last_action: Option<String> = None;
     // terminal.send results arrive here (sent off-thread: hc may
@@ -1476,7 +1541,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                 }
                 app.clamp(snap.terminals.len());
                 refresh_output(&mut snap, app.selected);
-                watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                watcher.set_data(herdr_data(&snap, &app, &args));
                 ensure_feed!();
             }};
         }
@@ -1517,7 +1582,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
             tick += 1;
             // Poll the selected terminal's output ~1x/s when live.
             if snap.live && tick % 4 == 0 && refresh_output(&mut snap, app.selected) {
-                watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                watcher.set_data(herdr_data(&snap, &app, &args));
             }
             // Drain live-update notifications; coalesce a burst
             // into one re-snapshot per loop tick (~4/s max).
@@ -1540,7 +1605,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
             while let Ok(msg) = send_rx.try_recv() {
                 last_action = Some(msg);
                 if refresh_output(&mut snap, app.selected) {
-                    watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                    watcher.set_data(herdr_data(&snap, &app, &args));
                 }
             }
             terminal
@@ -1670,28 +1735,28 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                     config::Action::SelectNext => {
                                         app.select_next(snap.terminals.len());
                                         refresh_output(&mut snap, app.selected);
-                                        watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                        watcher.set_data(herdr_data(&snap, &app, &args));
                                     }
                                     config::Action::SelectPrev => {
                                         app.select_prev();
                                         refresh_output(&mut snap, app.selected);
-                                        watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                        watcher.set_data(herdr_data(&snap, &app, &args));
                                     }
                                     config::Action::SelectIndex(i) => {
                                         if i < snap.terminals.len() {
                                             app.selected = i;
                                             refresh_output(&mut snap, app.selected);
-                                            watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                            watcher.set_data(herdr_data(&snap, &app, &args));
                                         }
                                     }
                                     config::Action::Focus => {
                                         if app.focus(snap.terminals.len()) {
-                                            watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                            watcher.set_data(herdr_data(&snap, &app, &args));
                                         }
                                     }
                                     config::Action::Unfocus => {
                                         app.unfocus();
-                                        watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                        watcher.set_data(herdr_data(&snap, &app, &args));
                                     }
                                     config::Action::ToggleSidebar => {
                                         args.cfg.sidebar_visible =
@@ -1727,6 +1792,15 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         ));
                                         refresh_all!();
                                     }
+                                    config::Action::ReportIssue => {
+                                        let home = std::env::var("HOME").ok();
+                                        let url = report_issue_url(
+                                            &report_markdown(&args, &snap, home.as_deref()));
+                                        last_action = execute_effects(&mut terminal, vec![
+                                            ratatui_shell::HostEffect::CopyText(url.clone()),
+                                            ratatui_shell::HostEffect::OpenUrl(url),
+                                        ]);
+                                    }
                                     config::Action::Mod(name) => {
                                         // Mod-registered named
                                         // action (herdr.action):
@@ -1735,6 +1809,9 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                             last_action = Some(format!(
                                                 "unsupported: {name} (mod registered no handler)"
                                             ));
+                                        } else if let Some(msg) = execute_effects(
+                                            &mut terminal, watcher.take_effects()) {
+                                            last_action = Some(msg);
                                         }
                                     }
                                     config::Action::Unsupported(name) => {
@@ -1756,11 +1833,11 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         key.code == KeyCode::Tab,
                                         snap.terminals.len(),
                                     );
-                                    watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                    watcher.set_data(herdr_data(&snap, &app, &args));
                                 }
                                 KeyCode::Esc => {
                                     app.unfocus();
-                                    watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                    watcher.set_data(herdr_data(&snap, &app, &args));
                                 }
                                 KeyCode::Enter => {
                                     if let Some(line) = app.submit() {
@@ -1786,7 +1863,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                             }
                                         } else {
                                             demo_echo(&mut snap, app.selected, &line);
-                                            watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                            watcher.set_data(herdr_data(&snap, &app, &args));
                                         }
                                     }
                                 }
@@ -1801,29 +1878,29 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         key.code == KeyCode::Tab,
                                         snap.terminals.len(),
                                     );
-                                    watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                    watcher.set_data(herdr_data(&snap, &app, &args));
                                 }
                                 KeyCode::Esc
                                     if app.focus_pane == FocusPane::Mod =>
                                 {
                                     app.unfocus();
-                                    watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                    watcher.set_data(herdr_data(&snap, &app, &args));
                                 }
                                 KeyCode::Char('q') | KeyCode::Esc => break,
                                 KeyCode::Char('r') => refresh_all!(),
                                 KeyCode::Down | KeyCode::Char('j') => {
                                     app.select_next(snap.terminals.len());
                                     refresh_output(&mut snap, app.selected);
-                                    watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                    watcher.set_data(herdr_data(&snap, &app, &args));
                                 }
                                 KeyCode::Up | KeyCode::Char('k') => {
                                     app.select_prev();
                                     refresh_output(&mut snap, app.selected);
-                                    watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                    watcher.set_data(herdr_data(&snap, &app, &args));
                                 }
                                 KeyCode::Enter => {
                                     if app.focus(snap.terminals.len()) {
-                                        watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                        watcher.set_data(herdr_data(&snap, &app, &args));
                                     }
                                 }
                                 // Keyboard resize fallback:
@@ -1951,7 +2028,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                             app.selected = i;
                                             refresh_output(&mut snap, app.selected);
                                         }
-                                        watcher.set_data(herdr_data(&snap, &app, &args.cfg));
+                                        watcher.set_data(herdr_data(&snap, &app, &args));
                                     }
                                     if let Some(action) =
                                         ratatui_shell::action_at(
@@ -1970,6 +2047,11 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                             // the mod itself.
                                             _ => {
                                                 watcher.click(&action);
+                                                if let Some(msg) = execute_effects(
+                                                    &mut terminal,
+                                                    watcher.take_effects()) {
+                                                    last_action = Some(msg);
+                                                }
                                             }
                                         }
                                     }
@@ -2266,6 +2348,12 @@ mod tests {
     }
 
     #[test]
+    fn open_url_validation() {
+        assert!(open_url("http://example.com/").is_err());
+        assert!(open_url("https://exa mple.com/").is_err());
+    }
+
+    #[test]
     fn osc52_and_base64_encoding() {
         // RFC 4648 test vectors, incl. padding.
         assert_eq!(base64_encode(b""), "");
@@ -2375,7 +2463,10 @@ mod tests {
         let mut app = App::default();
         app.select_next(snap.terminals.len());
         app.focus(snap.terminals.len());
-        let data = herdr_data(&snap, &app, &config::Config::default());
+        let args = Args { demo: true, cfg: config::Config::default(), ..Args::default() };
+        let data = herdr_data(&snap, &app, &args);
+        assert!(data.report_url.starts_with("https://github.com/"), "{}", data.report_url);
+        assert!(data.report_markdown.contains("Diagnostics"));
         assert_eq!(data.selected.as_deref(), Some("t2"));
         assert!(data.focused);
         assert_eq!(data.terminals[0].address, "t1");
