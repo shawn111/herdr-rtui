@@ -13,6 +13,7 @@ herdr-core; this is a thin, fast view on it, with JS mods.
 
 <p align="center">
   <a href="https://shawn111.github.io/herdr-rtui/"><b>Project page</b></a> ·
+  <a href="https://shawn111.github.io/herdr-rtui/try.html"><b>Try in browser</b></a> ·
   <a href="https://shawn111.github.io/herdr-rtui/gallery.html"><b>Mod gallery</b></a> ·
   <a href="docs/user-guide.md"><b>User guide</b></a> ·
   <a href="https://github.com/shawn111/herdr-rtui/releases"><b>Releases / downloads</b></a>
@@ -42,7 +43,7 @@ presets: Herdr / Terminals / Code / Board / Pasture / 1998) · agent skill: `her
 ([skills/herdr-rtui/SKILL.md](skills/herdr-rtui/SKILL.md)) ·
 `herdr-rtui --help` for grouped flags and examples.
 
-Status: **v0.2.0.** Sidebar + mod panel with Zellij-style connected
+Status: **v0.2.3.** Sidebar + mod panel with Zellij-style connected
 borders, tab bar, and status bar; ES module imports for mods, a PTY
 pane, async mods, live updates via `events.subscribe`, a gpui-shell
 compatibility layer for herdr-app-style mods, a `convert-mod` tool
