@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Mod `gitStatus()` / `gitDiff()` can no longer execute
+  commands from a malicious repo's config/attributes (#80):
+  fsmonitor, hooks, pager, ssh/askpass, credential helper and
+  external diff are overridden off, diff runs with
+  `--no-ext-diff --no-textconv`, submodules are never entered,
+  inherited `GIT_*` env is scrubbed, and system/global git
+  config is ignored. Regression test with a hostile fixture
+  repo (fsmonitor/textconv/filter/hook marker) included.
+
 ## 0.2.7 — 2026-12-12
 
 ### Added
