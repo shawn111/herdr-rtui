@@ -9,9 +9,10 @@ name: npm-publish
 # secret (automation token). Without the secret the publish job
 # warns and skips instead of failing the release.
 
+# npm publish is manual + human-ready only (#94): a GitHub
+# Release no longer auto-publishes to npm. Run this workflow by
+# hand (workflow_dispatch) after the full release is verified.
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       version:
@@ -53,7 +54,7 @@ jobs:
 
   publish:
     name: npm publish
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch'
     needs: check
     runs-on: ubuntu-latest
     steps:
@@ -62,14 +63,13 @@ jobs:
         with:
           node-version: 20
           registry-url: "https://registry.npmjs.org"
-      - name: Sync version from release tag / input
+      - name: Sync version from input
         working-directory: npm
         env:
-          TAG: ${{ github.event.release.tag_name }}
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          version="${INPUT_VERSION:-${TAG#v}}"
+          version="${INPUT_VERSION#v}"
           if [ -n "$version" ]; then
             npm version "$version" --no-git-tag-version --allow-same-version
           fi
