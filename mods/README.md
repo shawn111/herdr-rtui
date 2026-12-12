@@ -35,7 +35,8 @@ Edit a mod file while herdr-rtui runs and it hot-reloads.
 | [layout-1998](layout-1998/mod.js) | Layout 6 **1998**: teal/gray window chrome, Start taskbar | `--mod mods/layout-1998/mod.js` |
 | [files-diff](files-diff/mod.js) | File browser + git diff of the selected terminal's working directory: `workdir()`/`files()`/`readFile()`/`gitStatus()`/`gitDiff()`, click select, `prefix+d` preview/diff, `prefix+u` up | `--mod mods/files-diff/mod.js` |
 | [changelog](changelog/mod.js) | In-app changelog viewer: `changelog()` entries, version buttons, `herdr.action` + mod hotkeys (`prefix+]`/`prefix+[`) | `--mod mods/changelog/mod.js` (plain text: `herdr-rtui --changelog`) |
-| [report-issue](report-issue/mod.js) | Report an issue: version/live-demo status, steps, new-issue link, privacy note | `--mod mods/report-issue/mod.js` (CLI: `herdr-rtui --report-issue`) |
+| [report-issue](report-issue/mod.js) | Report an issue: [ Report issue ] button copies prefilled URL + opens browser, [ Copy diagnostics ], prefix+i | `--mod mods/report-issue/mod.js` (CLI: `herdr-rtui --report-issue`) |
+| [layout-report-issue](layout-report-issue/mod.js) | Report-issue layout preset | `--mod mods/layout-report-issue/mod.js` (pairs with `layouts/report-issue.json`) |
 
 Each `example-*` directory also has a `mod.json` manifest
 (`place` / `size` / `focusable` / `title`, herdr-app format) so the
