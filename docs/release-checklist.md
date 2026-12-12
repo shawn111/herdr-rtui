@@ -2,10 +2,13 @@
 
 ## Dev vs full (issue #94)
 
-- Dev: push/PR CI is Linux musl only. Manual `release` run
-  (default `full=false`) = musl-only artifact stamped
-  `<base>-<MMDDHHMM>` (e.g. `0.2.7-12121607`), no GitHub
-  Release, no npm.
+- Dev: push/PR CI is Linux musl only. Every push to `main`
+  (merged PR) auto-builds a musl-only dev artifact stamped
+  `<base>-<MMDDHHMM>` (e.g. `0.2.7-12121607`): Actions →
+  `release` run → artifact `herdr-rtui-<version>-musl-dev`,
+  unzip, verify `SHA256SUMS.txt`, run it. Manual `release`
+  run (default `full=false`) rebuilds one on demand. No
+  GitHub Release, no npm, never all platforms for dev.
 - Full, only when a human says ready: manual `test` run
   `full=true` (all platforms), manual `release` run
   `full=true` + tag, verify assets, then manual
