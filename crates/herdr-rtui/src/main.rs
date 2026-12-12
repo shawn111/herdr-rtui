@@ -34,8 +34,8 @@ mod config;
 mod hc;
 
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseButton,
-    MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -712,6 +712,44 @@ impl App {
             self.input.insert(at, c);
             self.input_cursor += 1;
         }
+    }
+    /// Bracketed paste (#84): insert pasted text into the
+    /// line buffer as text, never as keys — newlines/tabs
+    /// become spaces (no submit, no focus steal), other
+    /// control chars are dropped. Only while the pane is
+    /// focused; elsewhere the paste is refused so text
+    /// cannot land in the wrong context. Returns
+    /// (chars inserted, truncated) — capped so a paste
+    /// bomb cannot grow the buffer without bound.
+    fn paste(&mut self, text: &str) -> (usize, bool) {
+        const MAX_PASTE_CHARS: usize = 16_384;
+        if !self.focused() {
+            return (0, false);
+        }
+        let mut clean = String::new();
+        let mut count = 0usize;
+        let mut truncated = false;
+        for c in text.chars() {
+            let c = match c {
+                '\n' | '\r' | '\t' => ' ',
+                c if c.is_control() => continue,
+                c => c,
+            };
+            if count >= MAX_PASTE_CHARS {
+                truncated = true;
+                break;
+            }
+            clean.push(c);
+            count += 1;
+        }
+        // Collapse the \r\n pair's double space is harmless;
+        // keep the text otherwise verbatim.
+        let n = count;
+        self.clamp_cursor();
+        let at = self.cursor_byte();
+        self.input.insert_str(at, &clean);
+        self.input_cursor += n;
+        (n, truncated)
     }
     fn backspace(&mut self) {
         if self.focused() && self.input_cursor > 0 {
@@ -1435,9 +1473,11 @@ fn report_issue(args: &Args) -> Result<(), String> {
 }
 
 fn color(hex: &str) -> Color {
-    let h = hex.trim_start_matches('#');
-    if h.len() >= 6 {
-        if let Ok(v) = u32::from_str_radix(&h[..6], 16) {
+    // Config colors are validated at load (#84); this stays
+    // panic-free for any string anyway (no byte slicing on
+    // possibly-multibyte input).
+    if config::valid_hex_color(hex) {
+        if let Ok(v) = u32::from_str_radix(&hex[1..], 16) {
             return Color::Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
         }
     }
@@ -2425,8 +2465,22 @@ fn snapshot(args: &Args) -> Result<(), String> {
 }
 
 fn chord_for_key(key: &crossterm::event::KeyEvent) -> Option<config::Chord> {
+    // Normalize like parse_chord (#83): uppercase implies
+    // shift, a shifted glyph (`}`, `?`) is base+shift whether
+    // or not the terminal reported SHIFT with it.
+    let mut implied_shift = false;
     let name = match key.code {
-        KeyCode::Char(c) => c.to_ascii_lowercase().to_string(),
+        KeyCode::Char(c) => {
+            if c.is_uppercase() {
+                implied_shift = true;
+                c.to_lowercase().collect()
+            } else if let Some(base) = config::shifted_symbol_base(c) {
+                implied_shift = true;
+                base.to_string()
+            } else {
+                c.to_string()
+            }
+        }
         KeyCode::Esc => "esc".into(),
         KeyCode::Enter => "enter".into(),
         KeyCode::Tab => "tab".into(),
@@ -2448,12 +2502,132 @@ fn chord_for_key(key: &crossterm::event::KeyEvent) -> Option<config::Chord> {
         prefix: false,
         ctrl: key.modifiers.contains(KeyModifiers::CONTROL),
         alt: key.modifiers.contains(KeyModifiers::ALT),
-        shift: key.modifiers.contains(KeyModifiers::SHIFT)
+        shift: implied_shift
+            || key.modifiers.contains(KeyModifiers::SHIFT)
             || matches!(key.code, KeyCode::BackTab),
         cmd: key.modifiers.contains(KeyModifiers::SUPER)
             || key.modifiers.contains(KeyModifiers::META),
         key: name,
     })
+}
+
+/// What one keypress means (#83): a dispatched binding always
+/// consumes the key — it must never also run the built-in
+/// handler, the selection keys, or Ctrl+C-quit.
+#[derive(Debug, PartialEq)]
+enum KeyDispatch {
+    /// Run this action; skip every other handler.
+    Action(config::Action),
+    /// The prefix key: wait for the next key, swallow this one.
+    Prefix,
+    /// Prefix sequence with no binding: swallow, report it.
+    Consumed(config::Chord),
+    /// No binding claimed the key: selection keys, Ctrl+C and
+    /// the built-in handler may run.
+    Fallthrough,
+}
+
+fn resolve_key_dispatch(
+    chord: &config::Chord,
+    prefix_pending: bool,
+    focused: bool,
+    prefix_chord: &config::Chord,
+    has_prefix_bindings: bool,
+    lookup: impl Fn(&config::Chord) -> Option<config::Action>,
+) -> KeyDispatch {
+    if prefix_pending {
+        let mut pc = chord.clone();
+        pc.prefix = true;
+        return match lookup(&pc) {
+            Some(action) => KeyDispatch::Action(action),
+            None => KeyDispatch::Consumed(pc),
+        };
+    }
+    if has_prefix_bindings && chord == prefix_chord {
+        // An explicit binding for the prefix chord itself wins
+        // over entering prefix mode (keys.json/mod choice).
+        return match lookup(chord) {
+            Some(action) => KeyDispatch::Action(action),
+            None => KeyDispatch::Prefix,
+        };
+    }
+    // While the pane is focused, plain typing is never stolen:
+    // only the prefix key (above) and ctrl/alt/cmd chords are
+    // intercepted.
+    if !focused || chord.ctrl || chord.alt || chord.cmd {
+        if let Some(action) = lookup(chord) {
+            return KeyDispatch::Action(action);
+        }
+    }
+    KeyDispatch::Fallthrough
+}
+
+/// Terminal restore (#84): raw mode + alternate screen +
+/// mouse capture + bracketed paste must come off on every
+/// exit path — normal return, early `?` after partial
+/// setup, and panic. A static flag makes restore
+/// idempotent so the panic hook and the RAII guard can
+/// both attempt it; only the first actually runs.
+static TERMINAL_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn restore_terminal() {
+    use std::sync::atomic::Ordering;
+    if !TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let mut out = std::io::stdout();
+    out.execute(DisableBracketedPaste).ok();
+    out.execute(DisableMouseCapture).ok();
+    out.execute(LeaveAlternateScreen).ok();
+    out.execute(crossterm::cursor::Show).ok();
+    disable_raw_mode().ok();
+}
+
+/// RAII guard: restores the terminal on drop, including
+/// unwind and partial-setup error returns. `restore` is
+/// injectable for tests.
+struct TerminalGuard {
+    restore: fn(),
+    armed: bool,
+}
+
+impl TerminalGuard {
+    fn new() -> Self {
+        TerminalGuard { restore: restore_terminal, armed: true }
+    }
+    fn restore_now(&mut self) {
+        if self.armed {
+            self.armed = false;
+            (self.restore)();
+        }
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        self.restore_now();
+    }
+}
+
+/// Panic hook: restore the terminal *before* the default
+/// hook prints, so the panic message lands on the normal
+/// screen instead of vanishing into the alternate one.
+/// Installed once per process, TUI only.
+fn install_panic_restore_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // Only the main (TUI) thread's panic unwinds
+            // run_tui; a background thread panic must not
+            // tear down a still-running TUI.
+            if std::thread::current().name() == Some("main") {
+                restore_terminal();
+            }
+            prev(info);
+        }));
+    });
 }
 
 fn run_tui(mut args: Args) -> Result<(), String> {
@@ -2491,11 +2665,19 @@ fn run_tui(mut args: Args) -> Result<(), String> {
     // selection text extraction (see copy_selection).
     let mut last_frame: Option<ratatui::buffer::Buffer> = None;
 
+    // Terminal setup (#84): guard armed before the first
+    // mode change, so a failure after raw mode / alternate
+    // screen / mouse / paste still restores on drop; the
+    // panic hook restores before printing a panic.
+    install_panic_restore_hook();
+    let mut guard = TerminalGuard::new();
     enable_raw_mode().map_err(|e| e.to_string())?;
+    TERMINAL_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut stdout: Stdout = std::io::stdout();
     stdout
         .execute(EnterAlternateScreen)
         .and_then(|s| s.execute(EnableMouseCapture))
+        .and_then(|s| s.execute(EnableBracketedPaste))
         .map_err(|e| e.to_string())?;
     let backend = ratatui::backend::CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
@@ -2652,59 +2834,23 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                     Event::Key(key)
                         if key.kind != crossterm::event::KeyEventKind::Release =>
                     {
-                        // Mouse selection keys first: Ctrl+C / y
-                        // (unfocused) copy it, Esc clears it;
-                        // any other keypress clears it and is
-                        // then handled normally below. Without a
-                        // selection Ctrl+C still quits, Esc/q
-                        // behaviour is unchanged.
-                        let ctrl_c = key.code == KeyCode::Char('c')
-                            && key.modifiers.contains(KeyModifiers::CONTROL);
-                        if ctrl_c {
-                            match selection.filter(|s| s.is_drag()) {
-                                Some(sel) => {
-                                    last_action =
-                                        Some(copy_selection(&mut terminal, last_frame.as_ref(), &sel));
-                                    continue;
-                                }
-                                None => break,
-                            }
-                        }
-                        if selection.is_some() && !prefix_pending {
-                            if key.code == KeyCode::Esc {
-                                selection = None;
-                                last_action = Some("selection cleared".into());
-                                continue;
-                            }
-                            if !app.focused()
-                                && key.code == KeyCode::Char('y')
-                                && key.modifiers.is_empty()
-                            {
-                                if let Some(sel) =
-                                    selection.filter(|s| s.is_drag())
-                                {
-                                    last_action =
-                                        Some(copy_selection(&mut terminal, last_frame.as_ref(), &sel));
-                                }
-                                continue;
-                            }
-                            selection = None;
-                        }
                         // Config keybindings + mod hotkeys (incl.
-                        // legacy prefix sequences) dispatch before
-                        // the built-in keys. While the pane is
-                        // focused, plain typing is never stolen:
-                        // only the prefix key and ctrl/alt/cmd
-                        // chords are intercepted.
+                        // legacy prefix sequences) dispatch first
+                        // and consume the key (#83): a bound key
+                        // must never also run the selection keys,
+                        // Ctrl+C-quit, or the built-in handler
+                        // (alt-down moved twice, q->help quit,
+                        // prefix+] resized the sidebar). Only an
+                        // unbound key falls through below. While
+                        // the pane is focused, plain typing is
+                        // never stolen: only the prefix key and
+                        // ctrl/alt/cmd chords are intercepted.
                         let mut quit = false;
-                        // A dispatched binding / consumed prefix
-                        // sequence must not fall through to the
-                        // built-in keys (#78: prefix+v typed
-                        // "v" into the new pane).
                         let mut consumed = false;
+                        let mut action = None;
+                        let (mod_bindings, _) =
+                            args.cfg.resolve_mod_hotkeys(&watcher.hotkeys);
                         if let Some(chord) = chord_for_key(&key) {
-                            let (mod_bindings, _) =
-                                args.cfg.resolve_mod_hotkeys(&watcher.hotkeys);
                             let lookup = |c: &config::Chord| {
                                 args.cfg
                                     .bindings
@@ -2729,320 +2875,369 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                     .keys()
                                     .chain(mod_bindings.keys())
                                     .any(|c| c.prefix);
-                            let mut action = None;
-                            if prefix_pending {
-                                prefix_pending = false;
-                                consumed = true;
-                                let mut pc = chord.clone();
-                                pc.prefix = true;
-                                // Shifted letters arrive as the
-                                // uppercase char with SHIFT; also
-                                // try without shift for symbols.
-                                action = lookup(&pc).or_else(|| {
-                                    let mut alt = pc.clone();
-                                    alt.shift = false;
-                                    lookup(&alt)
-                                });
-                                if action.is_none() {
-                                    last_action =
-                                        Some(format!("prefix: no binding for {}", pc.describe()));
+                            match resolve_key_dispatch(
+                                &chord,
+                                prefix_pending,
+                                app.focused(),
+                                &args.cfg.prefix,
+                                has_prefix_bindings,
+                                lookup,
+                            ) {
+                                KeyDispatch::Action(a) => {
+                                    consumed = true;
+                                    selection = None;
+                                    prefix_pending = false;
+                                    action = Some(a);
                                 }
-                            } else if has_prefix_bindings && chord == args.cfg.prefix {
-                                prefix_pending = true;
-                                last_action = Some(format!(
-                                    "{} … (prefix)",
-                                    args.cfg.prefix.describe()
-                                ));
-                            } else if !app.focused()
-                                || chord.ctrl
-                                || chord.alt
-                                || chord.cmd
-                            {
-                                action = lookup(&chord);
+                                KeyDispatch::Prefix => {
+                                    consumed = true;
+                                    selection = None;
+                                    prefix_pending = true;
+                                    last_action = Some(format!(
+                                        "{} … (prefix)",
+                                        args.cfg.prefix.describe()
+                                    ));
+                                }
+                                KeyDispatch::Consumed(pc) => {
+                                    consumed = true;
+                                    prefix_pending = false;
+                                    last_action = Some(format!(
+                                        "prefix: no binding for {}",
+                                        pc.describe()
+                                    ));
+                                }
+                                KeyDispatch::Fallthrough => {}
                             }
-                            if let Some(action) = action {
-                                consumed = true;
-                                last_action = Some(action.name());
-                                match action {
-                                    config::Action::Quit => quit = true,
-                                    config::Action::Refresh => refresh_all!(),
-                                    config::Action::SelectNext => {
-                                        app.select_next(snap.terminals.len());
+                        }
+                        if action.is_none() && !consumed {
+                            // Mouse selection keys, unbound keys
+                            // only: Ctrl+C / y (unfocused) copy
+                            // it, Esc clears it; any other keypress
+                            // clears it and is then handled by the
+                            // built-in keys below. Without a
+                            // selection Ctrl+C still quits.
+                            let ctrl_c = key.code == KeyCode::Char('c')
+                                && key.modifiers.contains(KeyModifiers::CONTROL);
+                            if ctrl_c {
+                                match selection.filter(|s| s.is_drag()) {
+                                    Some(sel) => {
+                                        last_action = Some(copy_selection(
+                                            &mut terminal,
+                                            last_frame.as_ref(),
+                                            &sel,
+                                        ));
+                                        continue;
+                                    }
+                                    None => break,
+                                }
+                            }
+                            if selection.is_some() && !prefix_pending {
+                                if key.code == KeyCode::Esc {
+                                    selection = None;
+                                    last_action =
+                                        Some("selection cleared".into());
+                                    continue;
+                                }
+                                if !app.focused()
+                                    && key.code == KeyCode::Char('y')
+                                    && key.modifiers.is_empty()
+                                {
+                                    if let Some(sel) =
+                                        selection.filter(|s| s.is_drag())
+                                    {
+                                        last_action = Some(copy_selection(
+                                            &mut terminal,
+                                            last_frame.as_ref(),
+                                            &sel,
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                selection = None;
+                            }
+                        }
+                        if let Some(action) = action {
+                            consumed = true;
+                            last_action = Some(action.name());
+                            match action {
+                                config::Action::Quit => quit = true,
+                                config::Action::Refresh => refresh_all!(),
+                                config::Action::SelectNext => {
+                                    app.select_next(snap.terminals.len());
+                                    refresh_output(&mut snap, app.selected);
+                                    watcher.set_data(herdr_data(&snap, &app, &args));
+                                }
+                                config::Action::SelectPrev => {
+                                    app.select_prev();
+                                    refresh_output(&mut snap, app.selected);
+                                    watcher.set_data(herdr_data(&snap, &app, &args));
+                                }
+                                config::Action::SelectIndex(i) => {
+                                    if i < snap.terminals.len() {
+                                        app.selected = i;
                                         refresh_output(&mut snap, app.selected);
                                         watcher.set_data(herdr_data(&snap, &app, &args));
                                     }
-                                    config::Action::SelectPrev => {
-                                        app.select_prev();
+                                }
+                                config::Action::Focus => {
+                                    if app.focus(snap.terminals.len()) {
+                                        watcher.set_data(herdr_data(&snap, &app, &args));
+                                    }
+                                }
+                                config::Action::Unfocus => {
+                                    app.unfocus();
+                                    watcher.set_data(herdr_data(&snap, &app, &args));
+                                }
+                                config::Action::ToggleSidebar => {
+                                    args.cfg.sidebar_visible =
+                                        !args.cfg.sidebar_visible;
+                                }
+                                config::Action::Help => {
+                                    let mut keys: Vec<String> = args
+                                        .cfg
+                                        .bindings
+                                        .iter()
+                                        .chain(mod_bindings.iter())
+                                        .map(|(c, a)| {
+                                            format!("{}={}", c.describe(), a.name())
+                                        })
+                                        .collect();
+                                    keys.sort();
+                                    keys.dedup();
+                                    last_action = Some(format!(
+                                        "keys: Tab/Shift-Tab switch pane, q quit, r refresh, j/k select, Enter terminal, Esc back, [ ] sidebar, {{ }} split, prefix+c new tab, prefix+n/p tabs, prefix+x close, prefix+v split vertical, prefix+- split horizontal{}",
+                                        if keys.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!("; {}", keys.join(" "))
+                                        }
+                                    ));
+                                }
+                                config::Action::ReloadConfig => {
+                                    args.cfg =
+                                        config::Config::load(&args.overrides);
+                                    last_action = Some(format!(
+                                        "config reloaded (theme {})",
+                                        args.cfg.palette.name
+                                    ));
+                                    refresh_all!();
+                                }
+                                config::Action::ReportIssue => {
+                                    let home = std::env::var("HOME").ok();
+                                    let url = report_issue_url(
+                                        &report_markdown(&args, &snap, home.as_deref()));
+                                    last_action = execute_effects(&mut terminal, vec![
+                                        ratatui_shell::HostEffect::CopyText(url.clone()),
+                                        ratatui_shell::HostEffect::OpenUrl(url),
+                                    ]);
+                                }
+                                config::Action::TabNext
+                                | config::Action::TabPrev
+                                | config::Action::TabSelect(_) => {
+                                    let switched = match action {
+                                        config::Action::TabNext => {
+                                            app.cycle_tab(true, &snap)
+                                        }
+                                        config::Action::TabPrev => {
+                                            app.cycle_tab(false, &snap)
+                                        }
+                                        config::Action::TabSelect(i) => {
+                                            app.switch_tab(i, &snap)
+                                        }
+                                        _ => unreachable!(),
+                                    };
+                                    if switched {
                                         refresh_output(&mut snap, app.selected);
-                                        watcher.set_data(herdr_data(&snap, &app, &args));
-                                    }
-                                    config::Action::SelectIndex(i) => {
-                                        if i < snap.terminals.len() {
-                                            app.selected = i;
-                                            refresh_output(&mut snap, app.selected);
-                                            watcher.set_data(herdr_data(&snap, &app, &args));
-                                        }
-                                    }
-                                    config::Action::Focus => {
-                                        if app.focus(snap.terminals.len()) {
-                                            watcher.set_data(herdr_data(&snap, &app, &args));
-                                        }
-                                    }
-                                    config::Action::Unfocus => {
-                                        app.unfocus();
-                                        watcher.set_data(herdr_data(&snap, &app, &args));
-                                    }
-                                    config::Action::ToggleSidebar => {
-                                        args.cfg.sidebar_visible =
-                                            !args.cfg.sidebar_visible;
-                                    }
-                                    config::Action::Help => {
-                                        let mut keys: Vec<String> = args
-                                            .cfg
-                                            .bindings
-                                            .iter()
-                                            .chain(mod_bindings.iter())
-                                            .map(|(c, a)| {
-                                                format!("{}={}", c.describe(), a.name())
-                                            })
-                                            .collect();
-                                        keys.sort();
-                                        keys.dedup();
+                                        refresh_split_output(&mut snap, &app);
+                                        last_action = Some(app.tab_label());
+                                    } else {
                                         last_action = Some(format!(
-                                            "keys: Tab/Shift-Tab switch pane, q quit, r refresh, j/k select, Enter terminal, Esc back, [ ] sidebar, {{ }} split, prefix+c new tab, prefix+n/p tabs, prefix+x close, prefix+v split vertical, prefix+- split horizontal{}",
-                                            if keys.is_empty() {
-                                                String::new()
-                                            } else {
-                                                format!("; {}", keys.join(" "))
-                                            }
+                                            "{} (prefix+c new tab)",
+                                            app.tab_label()
                                         ));
                                     }
-                                    config::Action::ReloadConfig => {
-                                        args.cfg =
-                                            config::Config::load(&args.overrides);
+                                    watcher.set_data(herdr_data(&snap, &app, &args));
+                                }
+                                config::Action::CloseTab => {
+                                    // prefix+x: close split pane
+                                    // first, else the tab. The
+                                    // terminal keeps running.
+                                    if app.split.take().is_some() {
+                                        last_action = Some(
+                                            "pane closed (terminal still running)".into(),
+                                        );
+                                    } else if app.close_tab(&snap) {
+                                        refresh_output(&mut snap, app.selected);
+                                        refresh_split_output(&mut snap, &app);
                                         last_action = Some(format!(
-                                            "config reloaded (theme {})",
-                                            args.cfg.palette.name
+                                            "tab closed \u{2014} {}",
+                                            app.tab_label()
                                         ));
-                                        refresh_all!();
+                                    } else {
+                                        last_action = Some(
+                                            "last tab \u{2014} prefix+c opens another".into(),
+                                        );
                                     }
-                                    config::Action::ReportIssue => {
-                                        let home = std::env::var("HOME").ok();
-                                        let url = report_issue_url(
-                                            &report_markdown(&args, &snap, home.as_deref()));
-                                        last_action = execute_effects(&mut terminal, vec![
-                                            ratatui_shell::HostEffect::CopyText(url.clone()),
-                                            ratatui_shell::HostEffect::OpenUrl(url),
-                                        ]);
-                                    }
-                                    config::Action::TabNext
-                                    | config::Action::TabPrev
-                                    | config::Action::TabSelect(_) => {
-                                        let switched = match action {
-                                            config::Action::TabNext => {
-                                                app.cycle_tab(true, &snap)
-                                            }
-                                            config::Action::TabPrev => {
-                                                app.cycle_tab(false, &snap)
-                                            }
-                                            config::Action::TabSelect(i) => {
-                                                app.switch_tab(i, &snap)
-                                            }
-                                            _ => unreachable!(),
-                                        };
-                                        if switched {
-                                            refresh_output(&mut snap, app.selected);
-                                            refresh_split_output(&mut snap, &app);
-                                            last_action = Some(app.tab_label());
-                                        } else {
-                                            last_action = Some(format!(
-                                                "{} (prefix+c new tab)",
-                                                app.tab_label()
-                                            ));
+                                    watcher.set_data(herdr_data(&snap, &app, &args));
+                                }
+                                config::Action::NewTerminal
+                                | config::Action::NewTab
+                                | config::Action::SplitVertical
+                                | config::Action::SplitHorizontal => {
+                                    // #78 new panes: spawn a shell
+                                    // terminal (live: hc run --bg;
+                                    // demo: labelled local pane),
+                                    // select + focus it; splits
+                                    // keep the previous terminal
+                                    // visible beside/below it.
+                                    let dir = match action {
+                                        config::Action::SplitVertical => {
+                                            Some(SplitDir::Vertical)
                                         }
-                                        watcher.set_data(herdr_data(&snap, &app, &args));
-                                    }
-                                    config::Action::CloseTab => {
-                                        // prefix+x: close split pane
-                                        // first, else the tab. The
-                                        // terminal keeps running.
-                                        if app.split.take().is_some() {
-                                            last_action = Some(
-                                                "pane closed (terminal still running)".into(),
-                                            );
-                                        } else if app.close_tab(&snap) {
-                                            refresh_output(&mut snap, app.selected);
-                                            refresh_split_output(&mut snap, &app);
-                                            last_action = Some(format!(
-                                                "tab closed \u{2014} {}",
-                                                app.tab_label()
-                                            ));
-                                        } else {
-                                            last_action = Some(
-                                                "last tab \u{2014} prefix+c opens another".into(),
-                                            );
+                                        config::Action::SplitHorizontal => {
+                                            Some(SplitDir::Horizontal)
                                         }
-                                        watcher.set_data(herdr_data(&snap, &app, &args));
+                                        _ => None,
+                                    };
+                                    let prev_address =
+                                        app.selected_address(&snap);
+                                    if layout.main_split >= 100 {
+                                        layout.main_split = 0;
                                     }
-                                    config::Action::NewTerminal
-                                    | config::Action::NewTab
-                                    | config::Action::SplitVertical
-                                    | config::Action::SplitHorizontal => {
-                                        // #78 new panes: spawn a shell
-                                        // terminal (live: hc run --bg;
-                                        // demo: labelled local pane),
-                                        // select + focus it; splits
-                                        // keep the previous terminal
-                                        // visible beside/below it.
-                                        let dir = match action {
-                                            config::Action::SplitVertical => {
-                                                Some(SplitDir::Vertical)
-                                            }
-                                            config::Action::SplitHorizontal => {
-                                                Some(SplitDir::Horizontal)
+                                    let is_new_tab =
+                                        action == config::Action::NewTab;
+                                    let finish = |app: &mut App,
+                                                      snap: &hc::Snapshot,
+                                                      idx: usize,
+                                                      what: &str|
+                                     -> String {
+                                        if is_new_tab {
+                                            let label = &snap.terminals[idx].label;
+                                            let name = label
+                                                .split_whitespace()
+                                                .find(|w| w.starts_with("shell"))
+                                                .or_else(|| label.split_whitespace().next())
+                                                .unwrap_or("shell")
+                                                .to_string();
+                                            app.new_tab(&name, snap);
+                                        }
+                                        app.selected = idx;
+                                        app.focus_pane = FocusPane::Pane;
+                                        app.split = match (dir, &prev_address) {
+                                            (Some(d), Some(prev))
+                                                if snap.terminals[idx].address
+                                                    != *prev =>
+                                            {
+                                                Some(SplitPane {
+                                                    dir: d,
+                                                    first: prev.clone(),
+                                                    second: snap.terminals[idx]
+                                                        .address
+                                                        .clone(),
+                                                })
                                             }
                                             _ => None,
                                         };
-                                        let prev_address =
-                                            app.selected_address(&snap);
-                                        if layout.main_split >= 100 {
-                                            layout.main_split = 0;
-                                        }
-                                        let is_new_tab =
-                                            action == config::Action::NewTab;
-                                        let finish = |app: &mut App,
-                                                          snap: &hc::Snapshot,
-                                                          idx: usize,
-                                                          what: &str|
-                                         -> String {
-                                            if is_new_tab {
-                                                let label = &snap.terminals[idx].label;
-                                                let name = label
-                                                    .split_whitespace()
-                                                    .find(|w| w.starts_with("shell"))
-                                                    .or_else(|| label.split_whitespace().next())
-                                                    .unwrap_or("shell")
-                                                    .to_string();
-                                                app.new_tab(&name, snap);
-                                            }
-                                            app.selected = idx;
-                                            app.focus_pane = FocusPane::Pane;
-                                            app.split = match (dir, &prev_address) {
-                                                (Some(d), Some(prev))
-                                                    if snap.terminals[idx].address
-                                                        != *prev =>
-                                                {
-                                                    Some(SplitPane {
-                                                        dir: d,
-                                                        first: prev.clone(),
-                                                        second: snap.terminals[idx]
-                                                            .address
-                                                            .clone(),
-                                                    })
+                                        format!(
+                                            "{what}: {} (typing here)",
+                                            snap.terminals[idx].label
+                                        )
+                                    };
+                                    if snap.live {
+                                        let before: Vec<String> = snap
+                                            .terminals
+                                            .iter()
+                                            .map(|t| t.address.clone())
+                                            .collect();
+                                        let name =
+                                            unique_terminal_name(&snap);
+                                        match hc::spawn_terminal(
+                                            args.cfg.hc_path.as_deref(),
+                                            args.cfg.socket.as_deref(),
+                                            args.cfg.session.as_deref(),
+                                            &name,
+                                        ) {
+                                            Ok(()) => {
+                                                let mut found = None;
+                                                for attempt in 0..20 {
+                                                    refresh_all!();
+                                                    found = snap
+                                                        .terminals
+                                                        .iter()
+                                                        .position(|t| {
+                                                            !before.contains(
+                                                                &t.address,
+                                                            ) || t.label
+                                                                .split_whitespace()
+                                                                .any(|w| w == name)
+                                                        });
+                                                    if found.is_some()
+                                                        || attempt == 19
+                                                    {
+                                                        break;
+                                                    }
+                                                    std::thread::sleep(
+                                                        Duration::from_millis(100),
+                                                    );
                                                 }
-                                                _ => None,
-                                            };
-                                            format!(
-                                                "{what}: {} (typing here)",
-                                                snap.terminals[idx].label
-                                            )
-                                        };
-                                        if snap.live {
-                                            let before: Vec<String> = snap
-                                                .terminals
-                                                .iter()
-                                                .map(|t| t.address.clone())
-                                                .collect();
-                                            let name =
-                                                unique_terminal_name(&snap);
-                                            match hc::spawn_terminal(
-                                                args.cfg.hc_path.as_deref(),
-                                                args.cfg.socket.as_deref(),
-                                                args.cfg.session.as_deref(),
-                                                &name,
-                                            ) {
-                                                Ok(()) => {
-                                                    let mut found = None;
-                                                    for attempt in 0..20 {
-                                                        refresh_all!();
-                                                        found = snap
-                                                            .terminals
-                                                            .iter()
-                                                            .position(|t| {
-                                                                !before.contains(
-                                                                    &t.address,
-                                                                ) || t.label
-                                                                    .split_whitespace()
-                                                                    .any(|w| w == name)
-                                                            });
-                                                        if found.is_some()
-                                                            || attempt == 19
-                                                        {
-                                                            break;
-                                                        }
-                                                        std::thread::sleep(
-                                                            Duration::from_millis(100),
+                                                match found {
+                                                    Some(idx) => {
+                                                        last_action = Some(finish(
+                                                            &mut app,
+                                                            &snap,
+                                                            idx,
+                                                            if is_new_tab { "new tab" } else { "new terminal" },
+                                                        ));
+                                                        refresh_output(
+                                                            &mut snap,
+                                                            app.selected,
+                                                        );
+                                                        refresh_split_output(
+                                                            &mut snap, &app,
                                                         );
                                                     }
-                                                    match found {
-                                                        Some(idx) => {
-                                                            last_action = Some(finish(
-                                                                &mut app,
-                                                                &snap,
-                                                                idx,
-                                                                if is_new_tab { "new tab" } else { "new terminal" },
-                                                            ));
-                                                            refresh_output(
-                                                                &mut snap,
-                                                                app.selected,
-                                                            );
-                                                            refresh_split_output(
-                                                                &mut snap, &app,
-                                                            );
-                                                        }
-                                                        None => {
-                                                            last_action = Some(format!(
-                                                                "new terminal {name} spawned, not listed yet \u{2014} press r"
-                                                            ));
-                                                        }
+                                                    None => {
+                                                        last_action = Some(format!(
+                                                            "new terminal {name} spawned, not listed yet \u{2014} press r"
+                                                        ));
                                                     }
                                                 }
-                                                Err(e) => {
-                                                    last_action = Some(format!(
-                                                        "new terminal failed: {e}"
-                                                    ));
-                                                }
                                             }
-                                        } else {
-                                            let idx = demo_new_terminal(&mut snap);
-                                            last_action = Some(finish(
-                                                &mut app,
-                                                &snap,
-                                                idx,
-                                                if is_new_tab { "new demo tab" } else { "new demo terminal" },
-                                            ));
+                                            Err(e) => {
+                                                last_action = Some(format!(
+                                                    "new terminal failed: {e}"
+                                                ));
+                                            }
                                         }
-                                        watcher.set_data(herdr_data(
-                                            &snap, &app, &args,
+                                    } else {
+                                        let idx = demo_new_terminal(&mut snap);
+                                        last_action = Some(finish(
+                                            &mut app,
+                                            &snap,
+                                            idx,
+                                            if is_new_tab { "new demo tab" } else { "new demo terminal" },
                                         ));
                                     }
-                                    config::Action::Mod(name) => {
-                                        // Mod-registered named
-                                        // action (herdr.action):
-                                        // dispatch like a click.
-                                        if !watcher.click(&name) {
-                                            last_action = Some(format!(
-                                                "unsupported: {name} (mod registered no handler)"
-                                            ));
-                                        } else if let Some(msg) = execute_effects(
-                                            &mut terminal, watcher.take_effects()) {
-                                            last_action = Some(msg);
-                                        }
+                                    watcher.set_data(herdr_data(
+                                        &snap, &app, &args,
+                                    ));
+                                }
+                                config::Action::Mod(name) => {
+                                    // Mod-registered named
+                                    // action (herdr.action):
+                                    // dispatch like a click.
+                                    if !watcher.click(&name) {
+                                        last_action = Some(format!(
+                                            "unsupported: {name} (mod registered no handler)"
+                                        ));
+                                    } else if let Some(msg) = execute_effects(
+                                        &mut terminal, watcher.take_effects()) {
+                                        last_action = Some(msg);
                                     }
-                                    config::Action::Unsupported(name) => {
-                                        last_action =
-                                            Some(format!("unsupported: {name}"));
-                                    }
+                                }
+                                config::Action::Unsupported(name) => {
+                                    last_action =
+                                        Some(format!("unsupported: {name}"));
                                 }
                             }
                         }
@@ -3386,6 +3581,26 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                         }
                         _ => {}
                     },
+                    Event::Paste(text) => {
+                        // Bracketed paste (#84): text, never
+                        // keys — no submit/focus/selection
+                        // side effects. Refused outside the
+                        // pane so it cannot land wrong.
+                        selection = None;
+                        prefix_pending = false;
+                        if app.focused() {
+                            let (n, truncated) = app.paste(&text);
+                            last_action = Some(if truncated {
+                                format!("pasted {n} chars (truncated)")
+                            } else {
+                                format!("pasted {n} chars")
+                            });
+                        } else {
+                            last_action = Some(
+                                "paste ignored (focus the terminal pane first)".into(),
+                            );
+                        }
+                    }
                     Event::Resize(_, _) => {
                         // Coordinates no longer match the frame.
                         selection = None;
@@ -3401,16 +3616,161 @@ fn run_tui(mut args: Args) -> Result<(), String> {
     if let Some((_, stop)) = &feed {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    disable_raw_mode().ok();
-    terminal.backend_mut().execute(DisableMouseCapture).ok();
-    terminal.backend_mut().execute(LeaveAlternateScreen).ok();
-    terminal.show_cursor().ok();
+    // Restore via the guard (#84) — same path as panic /
+    // partial setup, idempotent.
+    drop(terminal);
+    guard.restore_now();
     result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keybinding_dispatch_consumes_key_83() {
+        // #83: a dispatched binding consumes the key; only an
+        // unbound key falls through to built-in/selection/Ctrl+C.
+        use config::Action;
+        let bindings: std::collections::BTreeMap<config::Chord, Action> = [
+            ("alt-down", Action::SelectNext),
+            ("alt-j", Action::SelectNext),
+            ("q", Action::Help),
+            ("enter", Action::Refresh),
+            ("ctrl-c", Action::Help),
+            ("prefix+]", Action::Mod("changelog_next".into())),
+            ("prefix+j", Action::SelectNext),
+            ("ctrl+b", Action::Help),
+        ]
+        .into_iter()
+        .map(|(spec, a)| (config::parse_chord(spec).unwrap(), a))
+        .collect();
+        let lookup = |c: &config::Chord| bindings.get(c).cloned();
+        let prefix = config::parse_chord("ctrl+b").unwrap();
+        let resolve = |spec: &str, pending: bool, focused: bool| {
+            resolve_key_dispatch(
+                &config::parse_chord(spec).unwrap(),
+                pending,
+                focused,
+                &prefix,
+                true,
+                lookup,
+            )
+        };
+        // Guide examples: exactly one action, no fallthrough.
+        assert_eq!(resolve("alt-down", false, false), KeyDispatch::Action(Action::SelectNext));
+        assert_eq!(resolve("alt-j", false, false), KeyDispatch::Action(Action::SelectNext));
+        assert_eq!(resolve("q", false, false), KeyDispatch::Action(Action::Help));
+        assert_eq!(resolve("enter", false, false), KeyDispatch::Action(Action::Refresh));
+        // Ctrl+C remap wins over quit/selection-copy.
+        assert_eq!(resolve("ctrl-c", false, false), KeyDispatch::Action(Action::Help));
+        assert_eq!(resolve("ctrl-c", false, true), KeyDispatch::Action(Action::Help));
+        // Prefix sequences consume, bound or not.
+        assert!(matches!(resolve("]", true, false), KeyDispatch::Action(_)));
+        assert_eq!(resolve("j", true, false), KeyDispatch::Action(Action::SelectNext));
+        assert!(matches!(resolve("z", true, false), KeyDispatch::Consumed(_)));
+        // Explicit binding for the prefix chord itself wins
+        // over entering prefix mode.
+        assert_eq!(resolve("ctrl+b", false, false), KeyDispatch::Action(Action::Help));
+        // Prefix key with no explicit binding enters prefix mode.
+        assert_eq!(
+            resolve_key_dispatch(&prefix, false, false, &prefix, true, |_| None),
+            KeyDispatch::Prefix
+        );
+        // Unbound keys fall through; plain typing while focused
+        // is never stolen, ctrl/alt chords still dispatch.
+        assert_eq!(resolve("j", false, false), KeyDispatch::Fallthrough);
+        assert_eq!(resolve("q", false, true), KeyDispatch::Fallthrough);
+        assert_eq!(resolve("alt-j", false, true), KeyDispatch::Action(Action::SelectNext));
+        // Event chords normalize like specs: shifted glyph and
+        // uppercase imply shift, with or without SHIFT reported.
+        let ev = |code: KeyCode, mods: KeyModifiers| {
+            chord_for_key(&crossterm::event::KeyEvent::new(code, mods)).unwrap()
+        };
+        assert_eq!(
+            ev(KeyCode::Char('}'), KeyModifiers::NONE),
+            config::parse_chord("shift-]").unwrap()
+        );
+        assert_eq!(
+            ev(KeyCode::Char('?'), KeyModifiers::SHIFT),
+            config::parse_chord("prefix+?").map(|mut c| { c.prefix = false; c }).unwrap()
+        );
+        assert_eq!(
+            ev(KeyCode::Char('Q'), KeyModifiers::SHIFT),
+            config::parse_chord("shift-q").unwrap()
+        );
+        assert_eq!(
+            ev(KeyCode::Down, KeyModifiers::ALT),
+            config::parse_chord("alt-down").unwrap()
+        );
+    }
+
+    #[test]
+    fn paste_inserts_text_never_keys_84() {
+        // #84: pasted newlines/tabs must not submit, steal
+        // focus, or move selection — text lands in the line.
+        let mut app = App::default();
+        // Unfocused: refused, nothing inserted.
+        assert_eq!(app.paste("echo first\necho second\tmore\n"), (0, false));
+        assert!(app.input.is_empty());
+        assert!(app.focus(3));
+        let (n, truncated) = app.paste("echo first\necho second\tmore\n");
+        assert!(!truncated);
+        assert_eq!(app.input, "echo first echo second more ");
+        assert_eq!(n, app.input.chars().count());
+        assert_eq!(app.input_cursor, n);
+        assert!(app.focused(), "paste does not change focus");
+        assert_eq!(app.selected, 0, "paste does not move selection");
+        // Control chars (ESC etc.) are dropped, not executed.
+        app.kill_line();
+        app.paste("a\u{1b}[31mb\u{7}c");
+        assert_eq!(app.input, "a[31mbc");
+        // Insert at cursor, mid-line.
+        app.cursor_home();
+        app.move_cursor(1);
+        app.paste("XY");
+        assert_eq!(app.input, "aXY[31mbc");
+        // Paste bomb is capped and reported truncated.
+        app.kill_line();
+        let (n, truncated) = app.paste(&"x".repeat(20_000));
+        assert!(truncated);
+        assert_eq!(n, 16_384);
+        assert_eq!(app.input.chars().count(), 16_384);
+    }
+
+    #[test]
+    fn terminal_guard_restores_once_84() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn count() {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        // Normal path: explicit restore, drop is a no-op.
+        let mut guard = TerminalGuard { restore: count, armed: true };
+        guard.restore_now();
+        guard.restore_now();
+        drop(guard);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        // Partial setup / panic unwind: drop alone restores.
+        let result: Result<(), String> = (|| {
+            let _guard = TerminalGuard { restore: count, armed: true };
+            Err("setup failed after alternate screen".to_string())
+        })();
+        assert!(result.is_err());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+        // restore_terminal with nothing active is a no-op
+        // (panic hook + guard both attempt; first wins).
+        TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
+        restore_terminal();
+        assert!(!TERMINAL_ACTIVE.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn bad_color_never_panics_84() {
+        assert_eq!(color("#12345é"), Color::Reset);
+        assert_eq!(color("red"), Color::Reset);
+        assert_eq!(color("#39ff14"), Color::Rgb(0x39, 0xff, 0x14));
+    }
 
     #[test]
     fn selection_and_focus_transitions() {

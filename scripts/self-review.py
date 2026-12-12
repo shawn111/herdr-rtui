@@ -173,6 +173,15 @@ def check_check_output(binary, outdir):
                f"next-steps numbering is {nums}, not 1..{len(nums)}")
     else:
         report("PASS", "check/numbering", f"steps {nums}")
+    # Bad config color (#84): must be a --check error with
+    # nonzero exit, and --snapshot must render, not panic.
+    bad = outdir / "bad-color.json"
+    bad.write_text('{"colors":{"accent":"#12345é"}}', encoding="utf-8")
+    rc, out, _ = run([binary, "--check", "--demo", "--config", str(bad)])
+    rc2, snap, _ = run([binary, "--snapshot", "--demo", "--config", str(bad)])
+    ok = rc != 0 and "colors.accent" in out and rc2 == 0 and snap.strip()
+    report("PASS" if ok else "FAIL", "check/bad-color",
+           f"--check rc={rc} reports colors.accent, --snapshot rc={rc2}")
 
 
 def check_mods(binary, outdir):

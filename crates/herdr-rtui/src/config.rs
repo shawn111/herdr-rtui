@@ -269,8 +269,12 @@ pub fn builtin_prefix_action(
         "p" if !chord.shift => Some(Action::TabPrev),
         "x" => Some(Action::CloseTab),
         "v" if !chord.shift => Some(Action::SplitVertical),
-        "-" => Some(Action::SplitHorizontal),
-        k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() && k != "0" => {
+        "-" if !chord.shift => Some(Action::SplitHorizontal),
+        k if !chord.shift
+            && k.len() == 1
+            && k.as_bytes()[0].is_ascii_digit()
+            && k != "0" =>
+        {
             Some(Action::TabSelect(k.parse::<usize>().unwrap() - 1))
         }
         _ => None,
@@ -305,15 +309,85 @@ impl Chord {
         if self.alt {
             s.push_str("alt-");
         }
-        if self.shift {
+        // A shifted symbol describes as its glyph (`prefix+?`,
+        // not `prefix+shift-/`): the glyph already implies shift.
+        let glyph = if self.shift && self.key.chars().count() == 1 {
+            shifted_glyph(self.key.chars().next().unwrap())
+        } else {
+            None
+        };
+        if self.shift && glyph.is_none() {
             s.push_str("shift-");
         }
         if self.cmd {
             s.push_str("cmd-");
         }
-        s.push_str(&self.key);
+        match glyph {
+            Some(g) => s.push(g),
+            None => s.push_str(&self.key),
+        }
         s
     }
+}
+
+/// US-layout shifted symbol -> unshifted base key (#83).
+/// Terminals report the glyph (`}`, `?`) with SHIFT only under
+/// some protocols, so both chord specs and key events normalize
+/// to base+shift: `}`, `shift-]` and a `}` key event are one
+/// chord, distinct from plain `]`.
+pub fn shifted_symbol_base(c: char) -> Option<char> {
+    Some(match c {
+        '~' => '`',
+        '!' => '1',
+        '@' => '2',
+        '#' => '3',
+        '$' => '4',
+        '%' => '5',
+        '^' => '6',
+        '&' => '7',
+        '*' => '8',
+        '(' => '9',
+        ')' => '0',
+        '_' => '-',
+        '+' => '=',
+        '{' => '[',
+        '}' => ']',
+        '|' => '\\',
+        ':' => ';',
+        '"' => '\'',
+        '<' => ',',
+        '>' => '.',
+        '?' => '/',
+        _ => return None,
+    })
+}
+
+/// Inverse of [`shifted_symbol_base`], for `describe()`.
+pub fn shifted_glyph(base: char) -> Option<char> {
+    Some(match base {
+        '`' => '~',
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        _ => return None,
+    })
 }
 
 /// Parse a chord in any of the three spellings:
@@ -321,7 +395,17 @@ impl Chord {
 /// legacy `prefix+q` / `ctrl+b` / `prefix+shift+n` / `prefix+?`,
 /// rtui/plain `q`, `esc`, `enter`, `down`.
 pub fn parse_chord(spec: &str) -> Result<Chord, String> {
-    let spec = spec.trim().to_lowercase();
+    let original = spec.trim();
+    // An uppercase key letter implies shift (`Q`, `prefix+Q`,
+    // `alt-J`): detect it before lowercasing erases the case.
+    // The key token is the last '+'/'-'-separated segment.
+    let key_token = original
+        .rsplit(['+', '-'])
+        .next()
+        .unwrap_or(original);
+    let uppercase_key = key_token.chars().count() == 1
+        && key_token.chars().next().unwrap().is_ascii_uppercase();
+    let spec = original.to_lowercase();
     if spec.is_empty() {
         return Err("empty key spec".into());
     }
@@ -359,14 +443,19 @@ pub fn parse_chord(spec: &str) -> Result<Chord, String> {
     if chord.key.is_empty() {
         return Err(format!("bad key spec: {spec}"));
     }
-    // A shifted printable implies shift (prefix+? is shift+/ on US
-    // layouts; crossterm reports '?' with SHIFT). Keep explicit
-    // shift for letters (prefix+shift+n == prefix+N).
+    // A shifted printable implies shift (#83): `prefix+?` is
+    // shift+/ and `}` is shift-] on US layouts; terminals report
+    // the glyph with or without SHIFT depending on protocol, so
+    // specs and events both normalize to base+shift. Uppercase
+    // letters likewise (`prefix+N` == `prefix+shift+n`).
+    if uppercase_key {
+        chord.shift = true;
+    }
     if chord.key.chars().count() == 1 {
         let c = chord.key.chars().next().unwrap();
-        if c.is_ascii_uppercase() {
+        if let Some(base) = shifted_symbol_base(c) {
             chord.shift = true;
-            chord.key = c.to_ascii_lowercase().to_string();
+            chord.key = base.to_string();
         }
     }
     Ok(chord)
@@ -416,10 +505,19 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
         acc | (((x * (1.0 - t) + y * t).round() as u32) << s)
     })
 }
+/// Strict config color: `#` + exactly 6 ASCII hex digits
+/// (`#rrggbb`, issue #84). Anything else — named colors,
+/// short/long hex, non-ASCII — is a config error reported
+/// in `--check`, never a panic and never silently applied.
+pub fn valid_hex_color(s: &str) -> bool {
+    s.len() == 7
+        && s.starts_with('#')
+        && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn parse_hex(s: &str) -> Option<u32> {
-    let h = s.trim().trim_start_matches('#');
-    if h.len() >= 6 {
-        u32::from_str_radix(&h[..6], 16).ok()
+    if valid_hex_color(s) {
+        u32::from_str_radix(&s[1..], 16).ok()
     } else {
         None
     }
@@ -900,18 +998,47 @@ impl Config {
             if let Some(map) = read_json_file(&path, &mut report) {
                 let get = |k: &str| map.get(k).and_then(|v| v.as_str()).map(str::to_string);
                 if let (Some(bg), Some(fg)) = (get("background"), get("foreground")) {
-                    let bgv = parse_hex(&bg).unwrap_or(0);
-                    let fgv = parse_hex(&fg).unwrap_or(0xffffff);
+                    // Invalid theme colors (#84): report and
+                    // keep the current palette, never panic
+                    // or silently substitute black/white.
+                    let (Some(bgv), Some(fgv)) = (parse_hex(&bg), parse_hex(&fg)) else {
+                        self.report.errors.push(format!(
+                            "{}: theme background/foreground must be #rrggbb (got {bg:?}/{fg:?}); keeping {}",
+                            path.display(),
+                            self.palette.name
+                        ));
+                        return;
+                    };
                     let ansi4 = map
                         .get("ansi")
                         .and_then(|a| a.get(4))
                         .and_then(|v| v.as_str())
-                        .map(str::to_string);
+                        .map(str::to_string)
+                        .filter(|v| {
+                            let ok = valid_hex_color(v);
+                            if !ok {
+                                self.report.errors.push(format!(
+                                    "{}: theme ansi[4] {v:?} is not a #rrggbb color; ignoring",
+                                    path.display()
+                                ));
+                            }
+                            ok
+                        });
+                    let selection = get("selection").filter(|v| {
+                        let ok = valid_hex_color(v);
+                        if !ok {
+                            self.report.errors.push(format!(
+                                "{}: theme selection {v:?} is not a #rrggbb color; ignoring",
+                                path.display()
+                            ));
+                        }
+                        ok
+                    });
                     self.palette = Palette {
                         name: name.into(),
                         chrome: hex(mix(bgv, 0, 0.32)),
                         accent: ansi4.clone().unwrap_or_else(|| fg.clone()),
-                        selection: get("selection").unwrap_or_else(|| hex(mix(bgv, fgv, 0.3))),
+                        selection: selection.unwrap_or_else(|| hex(mix(bgv, fgv, 0.3))),
                         border: hex(mix(bgv, fgv, 0.25)),
                         focus: ansi4.clone().unwrap_or_else(|| fg.clone()),
                         dim: hex(mix(bgv, fgv, 0.45)),
@@ -936,12 +1063,37 @@ impl Config {
     }
 
     fn apply_colors(&mut self, colors: &Map<String, Value>) {
-        // Focus border follows accent unless set explicitly.
+        // Focus border follows accent unless set explicitly
+        // (and validly — an invalid border_focus must not
+        // block the accent cascade, issue #84).
         let explicit_focus = ["border_focus", "border_focused", "focus"]
             .iter()
-            .any(|k| colors.contains_key(*k));
+            .any(|k| {
+                colors
+                    .get(*k)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(valid_hex_color)
+            });
         for (token, value) in colors {
-            let Some(v) = value.as_str() else { continue };
+            let known = matches!(
+                token.as_str(),
+                "background" | "canvas" | "surface" | "foreground"
+                    | "terminal_foreground" | "text" | "chrome" | "accent"
+                    | "border_focus" | "border_focused" | "focus"
+                    | "selection" | "selected" | "border" | "dim" | "muted"
+            );
+            if !known {
+                continue;
+            }
+            // Invalid colors are reported and ignored, keeping
+            // the previous palette value (#84): config problems
+            // never crash the TUI, and --check fails on them.
+            let Some(v) = value.as_str().filter(|v| valid_hex_color(v)) else {
+                self.report.errors.push(format!(
+                    "colors.{token} {value} is not a #rrggbb color; ignoring"
+                ));
+                continue;
+            };
             match token.as_str() {
                 "background" | "canvas" | "surface" => self.palette.background = v.into(),
                 "foreground" | "terminal_foreground" | "text" => self.palette.foreground = v.into(),
@@ -1193,13 +1345,17 @@ impl Config {
                         continue;
                     }
                 };
-                if cmd == "terminal" || cmd.starts_with("send:") {
-                    self.report
-                        .bindings_ignored
-                        .push(format!("{section} {spec} -> {cmd} (terminal input, not bound)"));
-                    continue;
-                }
-                let action = action_for_command(&cmd);
+                // Unsupported commands still bind (#83): the key
+                // is consumed and reported `unsupported: …` at
+                // press time instead of falling through to the
+                // built-in handler (`q -> app.palette` must not
+                // quit). `--check` lists them as ignored (no
+                // rtui equivalent) below.
+                let action = if cmd == "terminal" || cmd.starts_with("send:") {
+                    Action::Unsupported(cmd.clone())
+                } else {
+                    action_for_command(&cmd)
+                };
                 match parse_chord(spec) {
                     Ok(chord) => {
                         if matches!(action, Action::Unsupported(_)) {
@@ -1210,8 +1366,8 @@ impl Config {
                             self.report
                                 .bindings
                                 .push(format!("{section} {} -> {}", chord.describe(), action.name()));
-                            self.bindings.insert(chord, action);
                         }
+                        self.bindings.insert(chord, action);
                     }
                     Err(e) => self
                         .report
@@ -1412,7 +1568,17 @@ mod tests {
         assert!(parse_chord("ctrl-shift-p").unwrap().ctrl);
         let legacy = parse_chord("prefix+shift+n").unwrap();
         assert!(legacy.prefix && legacy.shift && legacy.key == "n");
-        assert_eq!(parse_chord("prefix+?").unwrap().key, "?");
+        // #83: shifted glyphs normalize to base+shift, describe
+        // back as the glyph; uppercase letters imply shift.
+        let q = parse_chord("prefix+?").unwrap();
+        assert!(q.shift && q.key == "/", "{q:?}");
+        assert_eq!(q.describe(), "prefix+?");
+        assert_eq!(parse_chord("prefix+shift-/").unwrap(), q);
+        assert_eq!(parse_chord("}").unwrap(), parse_chord("shift-]").unwrap());
+        assert_ne!(parse_chord("}").unwrap(), parse_chord("]").unwrap());
+        assert_eq!(parse_chord("Q").unwrap(), parse_chord("shift-q").unwrap());
+        assert_eq!(parse_chord("alt-J").unwrap(), parse_chord("alt-shift-j").unwrap());
+        assert_eq!(parse_chord("prefix+N").unwrap(), legacy);
         assert_eq!(parse_chord("prefix+minus").unwrap().key, "-");
         assert_eq!(parse_chord("ctrl+b").unwrap(), parse_chord("ctrl-b").unwrap());
         assert_eq!(parse_chord("alt-j").unwrap().key, "j");
@@ -1444,6 +1610,12 @@ mod tests {
             "rtui keys beat app keys"
         );
         assert!(cfg.report.bindings_ignored.iter().any(|b| b.contains("app.palette")));
+        // #83: unsupported still binds, so the key is consumed
+        // (reported unsupported) instead of falling through.
+        assert_eq!(
+            cfg.bindings.get(&parse_chord("ctrl-shift-p").unwrap()),
+            Some(&Action::Unsupported("app.palette".into()))
+        );
         assert_eq!(cfg.mods.len(), 1);
         assert!(cfg.mods[0].focusable);
         assert!(cfg.default_mod.as_ref().unwrap().ends_with("mods/panel/main.js"));
@@ -1490,6 +1662,73 @@ mod tests {
         );
         // Default with no config at all.
         assert_eq!(Config::default().border_style, BorderStyle::Rounded);
+    }
+
+    #[test]
+    fn invalid_colors_reported_and_ignored_84() {
+        // #84: "#12345é" passed --check and panicked the
+        // snapshot; "red" was silently accepted. Now both
+        // are config errors (--check fails), palette keeps
+        // the previous value, TUI never crashes.
+        let app = tmp("color-app");
+        let rtui = tmp("color-rtui");
+        let default_accent = Config::default().palette.accent;
+        for bad in [
+            r##"{"colors":{"accent":"#12345é"}}"##,
+            r#"{"colors":{"accent":"red"}}"#,
+            r##"{"colors":{"accent":"#12345"}}"##,
+            r##"{"colors":{"accent":"#1234567"}}"##,
+            r##"{"colors":{"accent":"123456"}}"##,
+            r#"{"colors":{"accent":123456}}"#,
+        ] {
+            write(&rtui.join("settings.json"), bad);
+            let cfg = Config::load(&Overrides {
+                app_home: Some(app.clone()),
+                rtui_home: Some(rtui.clone()),
+                ..Default::default()
+            });
+            assert_eq!(cfg.palette.accent, default_accent, "{bad}");
+            assert_eq!(cfg.palette.focus, default_accent, "{bad}");
+            assert!(
+                cfg.report.errors.iter().any(|e| e.contains("colors.accent")),
+                "{bad}: {:?}",
+                cfg.report.errors
+            );
+        }
+        // Valid color still applies; invalid border_focus
+        // does not block the accent->focus cascade.
+        write(
+            &rtui.join("settings.json"),
+            r##"{"colors":{"accent":"#202020","border_focus":"red"}}"##,
+        );
+        let cfg = Config::load(&Overrides {
+            app_home: Some(app.clone()),
+            rtui_home: Some(rtui.clone()),
+            ..Default::default()
+        });
+        assert_eq!(cfg.palette.accent, "#202020");
+        assert_eq!(cfg.palette.focus, "#202020");
+        assert!(cfg.report.errors.iter().any(|e| e.contains("colors.border_focus")));
+        // Invalid theme-file colors: reported, palette kept.
+        write(
+            &app.join("themes/bad.json"),
+            r##"{"background":"#12345é","foreground":"#eeeeee"}"##,
+        );
+        write(&rtui.join("settings.json"), r#"{"theme":"bad"}"#);
+        let cfg = Config::load(&Overrides {
+            app_home: Some(app),
+            rtui_home: Some(rtui),
+            ..Default::default()
+        });
+        assert_eq!(cfg.palette.name, "graphite");
+        assert!(
+            cfg.report.errors.iter().any(|e| e.contains("#rrggbb")),
+            "{:?}",
+            cfg.report.errors
+        );
+        assert!(valid_hex_color("#39ff14"));
+        assert!(!valid_hex_color("#12345é"));
+        assert!(!valid_hex_color("red"));
     }
 
     #[test]
