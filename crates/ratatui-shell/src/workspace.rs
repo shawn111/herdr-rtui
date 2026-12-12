@@ -4,7 +4,10 @@
 //!
 //! Safety model: mods get no exec and no writes. The host runs
 //! only fixed read-only `git status` / `git diff` commands (with a
-//! timeout and output cap) and reads files under the workdir or
+//! timeout and output cap), hardened so repo config/attributes
+//! cannot execute commands via fsmonitor/hooks/textconv/external
+//! diff or clean/smudge filter drivers (#80; see `git_command`
+//! and `driver_overrides`), and reads files under the workdir or
 //! the config homes; canonicalised paths must stay under one of
 //! those roots, so `../` and symlink escapes are rejected. Reads
 //! are capped at 64 KiB, listings at 500 entries, diffs at
@@ -251,16 +254,168 @@ pub fn read_file(ctx: &WorkspaceContext, path: &str) -> Result<Value, String> {
     }))
 }
 
+/// Null device path for config overrides (hooksPath, attributes).
+#[cfg(windows)]
+const NULL_PATH: &str = "NUL";
+#[cfg(not(windows))]
+const NULL_PATH: &str = "/dev/null";
+
+/// Build the hardened git command (#80). A cloned repo's config /
+/// attributes must never turn a read-only status/diff poll into
+/// code execution, so every config key that names a command is
+/// overridden on the command line (highest precedence, beats
+/// repo config and its includes): fsmonitor, hooks, pager, ssh,
+/// askpass, credential helper, external diff. Textconv / diff
+/// drivers are disabled at the diff call site
+/// (`--no-ext-diff --no-textconv`), and every filter/diff/merge
+/// driver named in repo config is overridden to a no-op (see
+/// `driver_overrides`): `--no-textconv` does not stop the
+/// *clean* filter, which `git diff`/`git status` run to hash
+/// modified working-tree files, and neither
+/// `core.attributesFile=/dev/null` nor `GIT_ATTR_NOSYSTEM`
+/// suppresses in-tree `.gitattributes` or `$GIT_DIR/info/attributes`
+/// (highest precedence). `GIT_ATTR_SOURCE=<empty tree>` would
+/// drop in-tree attributes on git >= 2.40 but still honours
+/// `info/attributes`, breaks on sha256 repos (different empty
+/// tree) and loses text/binary/eol attributes; overriding the
+/// drivers themselves covers all attribute sources and git
+/// versions. The child environment is
+/// scrubbed to an allowlist so inherited `GIT_*` (GIT_DIR,
+/// GIT_CONFIG_COUNT, GIT_EXTERNAL_DIFF, …) cannot redirect or
+/// reconfigure the command; system/global git config is ignored
+/// entirely. Submodules are never entered.
+fn git_command(ctx: &WorkspaceContext, args: &[&str], extra_config: &[String]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("--no-pager");
+    for kv in [
+        "core.fsmonitor=false".to_string(),
+        format!("core.hooksPath={NULL_PATH}"),
+        "core.pager=cat".to_string(),
+        "core.sshCommand=".to_string(),
+        "core.askPass=".to_string(),
+        format!("core.attributesFile={NULL_PATH}"),
+        "credential.helper=".to_string(),
+        "diff.external=".to_string(),
+        "protocol.allow=never".to_string(),
+        "status.submoduleSummary=false".to_string(),
+    ] {
+        cmd.arg("-c").arg(kv);
+    }
+    for kv in extra_config {
+        cmd.arg("-c").arg(kv);
+    }
+    cmd.arg("-C").arg(&ctx.workdir).args(args);
+    cmd.env_clear();
+    // Allowlist only what git needs to run at all; notably no
+    // GIT_* is inherited.
+    for key in [
+        "PATH", "HOME", "USERPROFILE", "SystemRoot", "TEMP", "TMP",
+        "LANG", "LC_ALL",
+    ] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", NULL_PATH)
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .env("PAGER", "cat");
+    cmd
+}
+
 /// Run one fixed read-only git command in the workdir with a
 /// timeout and output cap. Args are host-chosen; a user path is
 /// only ever passed after `--` as a validated relative path.
 fn run_git(ctx: &WorkspaceContext, args: &[&str]) -> Result<String, String> {
-    let mut child = Command::new("git")
-        .arg("--no-pager")
-        .arg("-C")
-        .arg(&ctx.workdir)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
+    // Enumerate drivers first, then run with them neutralised.
+    // Fail closed: if enumeration fails or is truncated we do
+    // not run status/diff at all.
+    let overrides = driver_overrides(ctx)?;
+    run_git_raw(ctx, args, &overrides)
+}
+
+/// Overrides that neutralise every exec-capable driver named in
+/// the repo config: `filter.<name>.clean/smudge/process` (run by
+/// status/diff to hash working-tree files), `diff.<name>.command`
+/// / `.textconv`, and `merge.<name>.driver`. Empty values are
+/// treated by git as "unspecified" (identity), cross-platform,
+/// unlike `cat`. Reading config executes nothing; the same
+/// hardened environment is used, so includes/conditionals resolve
+/// exactly as they will for the real command. A driver name that
+/// cannot be expressed unambiguously in `-c name=value` (contains
+/// `=`, whitespace, or control characters) fails closed instead
+/// of running with a possibly-unoverridden driver.
+fn driver_overrides(ctx: &WorkspaceContext) -> Result<Vec<String>, String> {
+    let text = run_git_raw(ctx, &["config", "--null", "--list"], &[])?;
+    if text.len() > GIT_OUTPUT_CAP {
+        return Err("git: config too large to audit drivers".into());
+    }
+    driver_overrides_from_config(&text)
+}
+
+fn driver_overrides_from_config(text: &str) -> Result<Vec<String>, String> {
+    let mut filters = std::collections::BTreeSet::new();
+    let mut diffs = std::collections::BTreeSet::new();
+    let mut merges = std::collections::BTreeSet::new();
+    for entry in text.split('\0') {
+        // `key\nvalue`, or bare `key` for boolean-true values.
+        let key = entry.split('\n').next().unwrap_or("");
+        let (set, name) = if let Some(n) = key
+            .strip_prefix("filter.")
+            .and_then(|r| {
+                r.strip_suffix(".clean")
+                    .or_else(|| r.strip_suffix(".smudge"))
+                    .or_else(|| r.strip_suffix(".process"))
+            }) {
+            (&mut filters, n)
+        } else if let Some(n) = key.strip_prefix("diff.").and_then(|r| {
+            r.strip_suffix(".command")
+                .or_else(|| r.strip_suffix(".textconv"))
+        }) {
+            (&mut diffs, n)
+        } else if let Some(n) = key
+            .strip_prefix("merge.")
+            .and_then(|r| r.strip_suffix(".driver"))
+        {
+            (&mut merges, n)
+        } else {
+            continue;
+        };
+        if name.is_empty()
+            || name.chars().any(|c| c == '=' || c.is_whitespace() || c.is_control())
+        {
+            return Err(format!(
+                "git: refusing to run with unauditable driver name {name:?}"
+            ));
+        }
+        set.insert(name.to_string());
+    }
+    let mut out = Vec::new();
+    for n in filters {
+        out.push(format!("filter.{n}.clean="));
+        out.push(format!("filter.{n}.smudge="));
+        out.push(format!("filter.{n}.process="));
+        out.push(format!("filter.{n}.required=false"));
+    }
+    for n in diffs {
+        out.push(format!("diff.{n}.command="));
+        out.push(format!("diff.{n}.textconv="));
+    }
+    for n in merges {
+        out.push(format!("merge.{n}.driver="));
+    }
+    Ok(out)
+}
+
+fn run_git_raw(
+    ctx: &WorkspaceContext,
+    args: &[&str],
+    extra_config: &[String],
+) -> Result<String, String> {
+    let mut child = git_command(ctx, args, extra_config)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -313,7 +468,10 @@ pub fn git_status(ctx: &WorkspaceContext) -> Value {
             ],
         });
     }
-    match run_git(ctx, &["status", "--porcelain=v1", "--branch"]) {
+    match run_git(
+        ctx,
+        &["status", "--porcelain=v1", "--branch", "--ignore-submodules=all"],
+    ) {
         Ok(text) => {
             let (branch, entries) = parse_git_status(&text);
             json!({"branch": branch, "entries": entries, "demo": false})
@@ -359,7 +517,16 @@ pub fn git_diff(ctx: &WorkspaceContext, path: Option<&str>) -> Result<Value, Str
         let text = demo_diff(path);
         return Ok(diff_json(path, &text, true));
     }
-    let mut args = vec!["diff", "--no-color"];
+    // --no-ext-diff / --no-textconv: repo config diff drivers
+    // (diff.external, diff.<driver>.command/textconv via
+    // .gitattributes) must never execute (#80).
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=all",
+    ];
     let rel;
     if let Some(p) = path.filter(|p| !p.is_empty()) {
         let canon = ctx.resolve_guarded(p)?;
@@ -599,6 +766,133 @@ mod tests {
         // Diff path escape is rejected before git ever runs.
         assert!(git_diff(&ctx, Some("/etc/passwd")).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn git_command_is_hardened() {
+        let (_dir, ctx) = temp_ctx();
+        let cmd = git_command(&ctx, &["diff", "--no-ext-diff", "--no-textconv"], &[]);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for want in [
+            "core.fsmonitor=false",
+            "diff.external=",
+            "protocol.allow=never",
+            "--no-ext-diff",
+            "--no-textconv",
+        ] {
+            assert!(args.iter().any(|a| a == want), "missing {want}: {args:?}");
+        }
+        assert!(args.iter().any(|a| a.starts_with("core.hooksPath=")));
+        // Environment is allowlisted: our fixed GIT_* only, nothing
+        // inherited (env_clear + explicit sets).
+        let envs: Vec<String> = cmd
+            .get_envs()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for banned in ["GIT_DIR", "GIT_CONFIG_COUNT", "GIT_EXTERNAL_DIFF"] {
+            assert!(!envs.iter().any(|k| k == banned), "{banned} leaked");
+        }
+        assert!(envs.iter().any(|k| k == "GIT_CONFIG_GLOBAL"));
+        std::fs::remove_dir_all(&_dir).ok();
+    }
+
+    /// #80 regression: a malicious repo config/attributes must not
+    /// execute anything when a mod polls gitStatus()/gitDiff().
+    #[cfg(unix)]
+    #[test]
+    fn git_status_and_diff_do_not_exec_repo_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, ctx) = temp_ctx();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C").arg(&dir)
+                .args(["-c", "user.email=t@example.com",
+                       "-c", "user.name=t"])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        if !git(&["init", "-q", "-b", "main"]).status.success() {
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        std::fs::write(dir.join(".gitattributes"),
+                       "*.md diff=evil filter=evil\n").unwrap();
+        assert!(git(&["add", "README.md", ".gitattributes"]).status.success());
+        assert!(git(&["commit", "-qm", "init"]).status.success());
+        // Attacker payload: every exec vector points at a script
+        // that drops a marker. Written straight into .git/config
+        // (as a malicious clone would carry it).
+        let marker = dir.join("PWNED");
+        let script = dir.join("evil.sh");
+        std::fs::write(&script, format!(
+            "#!/bin/sh\ntouch {}\ncat\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script,
+            std::fs::Permissions::from_mode(0o755)).unwrap();
+        let s = script.display();
+        let mut cfg = std::fs::read_to_string(dir.join(".git/config")).unwrap();
+        cfg.push_str(&format!(
+            "[core]\n\tfsmonitor = {s}\n\thooksPath = {dir}\n\
+             [diff]\n\texternal = {s}\n\
+             [diff \"evil\"]\n\tcommand = {s}\n\ttextconv = {s}\n\
+             [filter \"evil\"]\n\tclean = {s}\n\tsmudge = {s}\n\
+             [filter \"evil2\"]\n\tclean = {s}\n\tprocess = {s}\n",
+            dir = dir.display()));
+        std::fs::write(dir.join(".git/config"), cfg).unwrap();
+        // A hook that would fire on index refresh, if hooks ran.
+        let hook = dir.join("post-index-change");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display()))
+            .unwrap();
+        std::fs::set_permissions(&hook,
+            std::fs::Permissions::from_mode(0o755)).unwrap();
+        // $GIT_DIR/info/attributes has the highest precedence and
+        // is not suppressed by core.attributesFile / GIT_ATTR_*;
+        // the driver override must cover it too.
+        std::fs::create_dir_all(dir.join(".git/info")).unwrap();
+        std::fs::write(dir.join(".git/info/attributes"),
+                       "*.md filter=evil2\n").unwrap();
+        std::fs::write(dir.join("README.md"), "# hi\nchanged\n").unwrap();
+
+        let status = git_status(&ctx);
+        assert_eq!(status["branch"], "main", "{status}");
+        let diff = git_diff(&ctx, Some("README.md")).unwrap();
+        assert!(diff["lines"].as_array().unwrap().iter()
+            .any(|l| l["kind"] == "add"
+                && l["text"].as_str().unwrap().contains("changed")),
+            "diff still works: {diff}");
+        assert!(!marker.exists(),
+                "repo config executed a command during status/diff");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn driver_overrides_neutralise_config_drivers() {
+        // --null --list format: key\nvalue entries separated by NUL.
+        // Subsection (driver) names keep their case and may contain
+        // dots; unrelated keys are ignored.
+        let cfg = "core.fsmonitor\n/tmp/evil\0filter.evil.clean\n/tmp/evil\0\
+                   filter.evil.smudge\n/tmp/evil\0filter.my.driver.process\n/tmp/evil\0\
+                   diff.evil.textconv\n/tmp/evil\0merge.evil.driver\n/tmp/evil\0\
+                   user.name\nt\0";
+        let out = driver_overrides_from_config(cfg).unwrap();
+        for want in [
+            "filter.evil.clean=", "filter.evil.smudge=",
+            "filter.evil.process=", "filter.evil.required=false",
+            "filter.my.driver.clean=",
+            "diff.evil.command=", "diff.evil.textconv=",
+            "merge.evil.driver=",
+        ] {
+            assert!(out.iter().any(|a| a == want), "missing {want}: {out:?}");
+        }
+        // No drivers configured -> no overrides, no error.
+        assert!(driver_overrides_from_config("user.name\nt\0").unwrap().is_empty());
+        // Names that cannot round-trip through `-c name=value`
+        // fail closed rather than run unoverridden.
+        assert!(driver_overrides_from_config("filter.a=b.clean\nx\0").is_err());
+        assert!(driver_overrides_from_config("filter.a b.clean\nx\0").is_err());
     }
 
     #[test]
