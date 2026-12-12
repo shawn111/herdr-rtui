@@ -520,7 +520,14 @@ a name clash). A mod directory needs `main.js` and/or `mod.json`
 (`place`, `size`, `focusable`, `palette`, `link_handlers`, `overlay`).
 Default mod choice: `--mod` flag, else `mod` setting (name or path),
 else the first docked (`place` != `none`) discovered mod with a view,
-else `mods/example/mod.js`. `--check` lists what was discovered,
+else the example mod searched in the cwd, `mods/` next to the
+binary (the npm `vendor/<target>/mods/` and release-archive
+layout, so it works from any directory), `<exe_dir>/../mods/`,
+then the config homes — and if no mod file exists anywhere, an
+embedded copy of the example mod, so a bare binary still starts.
+`--mod <name>` (e.g. `--mod report-issue`) and a config
+`"mod": "<name>"` resolve through the same search. `--check`
+lists what was discovered,
 including manifest errors.
 
 ## Keyboard, mouse, and legacy hotkeys
