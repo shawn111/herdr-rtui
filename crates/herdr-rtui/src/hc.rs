@@ -53,7 +53,9 @@ use serde_json::Value;
 #[cfg(any(unix, test))]
 use serde_json::json;
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Write};
+#[cfg(test)]
+use std::io::BufRead;
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -87,6 +89,50 @@ pub struct Snapshot {
     /// True when demo is because no hc answered (not `--demo`).
     pub hc_missing: bool,
 }
+
+/// Session names become path components (`<session>.sock`,
+/// `herdr-core/<session>/`), so they are allowlisted (#81):
+/// `^[A-Za-z0-9][A-Za-z0-9._-]*$`, max 64 chars, no `..`.
+/// Anything else (`/abs/path`, `../../x`, `a/b`) is rejected
+/// and derived socket paths are skipped entirely.
+pub fn valid_session_name(session: &str) -> bool {
+    !session.is_empty()
+        && session.len() <= 64
+        && !session.contains("..")
+        && session.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn effective_session_name(session_override: Option<&str>) -> String {
+    session_override
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            std::env::var("HC_SESSION")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "default".into())
+        })
+}
+
+/// Truncate on a char boundary (server data is untrusted; a
+/// byte slice at a fixed offset panics on multibyte text, #81).
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Caps for untrusted RPC payloads (#81): one reply line, the
+/// terminal/machine arrays, and decoded output lines.
+const RPC_LINE_LIMIT: usize = 4 * 1024 * 1024;
+const MAX_ENTRIES: usize = 1024;
+const MAX_OUTPUT_LINES: usize = 500;
 
 #[allow(dead_code)]
 pub fn socket_candidates() -> Vec<PathBuf> {
@@ -135,6 +181,9 @@ fn socket_candidates_from(
     let session = session_override
         .map(str::to_string)
         .unwrap_or_else(|| get("HC_SESSION").filter(|v| !v.is_empty()).unwrap_or_else(|| "default".into()));
+    // Invalid session: explicit socket overrides still work,
+    // but no derived path may be built from it (#81 traversal).
+    let session_valid = valid_session_name(&session);
     let mut out: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
         if !out.contains(&p) {
@@ -148,7 +197,7 @@ fn socket_candidates_from(
         push(PathBuf::from(p));
     }
     #[cfg(unix)]
-    {
+    if session_valid {
         let sock = format!("{session}.sock");
         if let Some(x) = get("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
             push(PathBuf::from(x).join("herdr-core").join(&sock));
@@ -185,7 +234,7 @@ fn socket_candidates_from(
         }
     }
     #[cfg(not(unix))]
-    let _ = (session, uid);
+    let _ = (session, session_valid, uid);
     out
 }
 
@@ -214,84 +263,176 @@ fn entry_from(v: &Value) -> Entry {
         .or_else(|| get(&["status", "state", "program", "cwd", "machine"]))
         .unwrap_or_else(|| {
             if label == "terminal" {
-                let s = v.to_string();
-                if s.len() > 60 { format!("{}…", &s[..60]) } else { s }
+                truncate_chars(&v.to_string(), 60)
             } else {
                 String::new()
             }
         });
-    let cwd = get(&["cwd", "working_directory", "workdir"]);
-    Entry { label, detail, address, output: Vec::new(), cwd }
+    let cwd = get(&["cwd", "working_directory", "workdir"])
+        .map(|c| truncate_chars(&c, 4096));
+    Entry {
+        label: truncate_chars(&label, 256),
+        detail: truncate_chars(&detail, 256),
+        address: truncate_chars(&address, 256),
+        output: Vec::new(),
+        cwd,
+    }
 }
 
+/// Validate an hc socket before trusting it (#81 fake-hc
+/// impersonation): it must be a socket (not a symlink/regular
+/// file), owned by our euid, with no permissions for others
+/// (real hc: 0770 in a 0700 dir), inside a parent dir we own
+/// that group/others cannot write — a sticky parent (e.g.
+/// `/tmp` itself) is exempt because sticky stops replacement.
+/// The peer-uid check in `connect_hc` is the TOCTOU guard.
 #[cfg(unix)]
-fn rpc_over_socket(path: &PathBuf) -> Result<(Vec<Entry>, Vec<Entry>), String> {
-    use std::os::unix::net::UnixStream;
-    let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_millis(800)))
-        .ok();
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-    let mut call = |id: u64, method: &str| -> Result<Value, String> {
-        let req = json!({"jsonrpc":"2.0","id":id,"method":method,"params":{}});
-        writeln!(stream, "{req}").map_err(|e| e.to_string())?;
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        let v: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-        if let Some(err) = v.get("error") {
-            return Err(format!("{method}: {err}"));
+fn validate_socket_path(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    let md = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("socket {}: {e}", path.display()))?;
+    if !md.file_type().is_socket() {
+        return Err(format!("{} is not a socket — refusing", path.display()));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if md.uid() != euid {
+        return Err(format!(
+            "{} owned by uid {}, not {} — refusing (possible fake hc)",
+            path.display(), md.uid(), euid
+        ));
+    }
+    let mode = md.permissions().mode();
+    if mode & 0o007 != 0 {
+        return Err(format!(
+            "{} mode {:o} grants others access — refusing",
+            path.display(), mode & 0o777
+        ));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(pmd) = std::fs::metadata(parent) {
+            let pmode = pmd.permissions().mode();
+            let sticky = pmode & 0o1000 != 0;
+            if !sticky && (pmd.uid() != euid || pmode & 0o022 != 0) {
+                return Err(format!(
+                    "socket dir {} (owner uid {}, mode {:o}) is not private — refusing",
+                    parent.display(), pmd.uid(), pmode & 0o7777
+                ));
+            }
         }
-        Ok(v.get("result").cloned().unwrap_or(Value::Null))
-    };
-    let terms = call(1, "terminal.list")?;
-    let terminals = terms
-        .get("terminals")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().map(entry_from).collect())
-        .unwrap_or_default();
-    // machine.list is best-effort; terminals are the MVP sidebar.
-    let machines = call(2, "machine.list")
-        .ok()
-        .and_then(|r| {
-            r.get("machines")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().map(entry_from).collect::<Vec<_>>())
-        })
-        .unwrap_or_default();
-    Ok((terminals, machines))
+    }
+    Ok(())
 }
 
-/// One plain-mode JSON-RPC call on a fresh connection.
-/// `timeout_ms` is the read timeout; terminal.send can legitimately
-/// take seconds (draft/quiet wait), so callers give it longer and
-/// run it off the UI thread.
+/// Peer uid of a connected Unix socket, where the platform
+/// exposes it (SO_PEERCRED on Linux/Android, getpeereid on
+/// macOS/BSD). None = cannot check; path validation still ran.
 #[cfg(unix)]
-pub fn rpc_call(
-    path: &PathBuf,
+fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        let mut cred: libc::ucred = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        );
+        if rc == 0 { Some(cred.uid) } else { None }
+    }
+    #[cfg(any(
+        target_os = "macos", target_os = "ios", target_os = "freebsd",
+        target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"
+    ))]
+    unsafe {
+        let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+        if libc::getpeereid(fd, &mut uid, &mut gid) == 0 {
+            Some(uid)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(
+        target_os = "linux", target_os = "android", target_os = "macos",
+        target_os = "ios", target_os = "freebsd", target_os = "netbsd",
+        target_os = "openbsd", target_os = "dragonfly"
+    )))]
+    {
+        let _ = fd;
+        None
+    }
+}
+
+/// Connect to a validated hc socket: path ownership/mode,
+/// peer uid == euid, and read/write timeouts (the socket read
+/// timeout is capped at 500 ms so callers can enforce an
+/// overall deadline against a trickling peer, #81).
+#[cfg(unix)]
+fn connect_hc(
+    path: &Path,
+    timeout: Duration,
+) -> Result<std::os::unix::net::UnixStream, String> {
+    use std::os::unix::net::UnixStream;
+    validate_socket_path(path)?;
+    let stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+    if let Some(uid) = peer_uid(&stream) {
+        let euid = unsafe { libc::geteuid() };
+        if uid != euid {
+            return Err(format!(
+                "hc peer uid {uid} != {euid} — refusing (possible fake hc)"
+            ));
+        }
+    }
+    stream
+        .set_read_timeout(Some(timeout.min(Duration::from_millis(500))))
+        .ok();
+    stream
+        .set_write_timeout(Some(timeout.min(Duration::from_secs(5))))
+        .ok();
+    Ok(stream)
+}
+
+/// One bounded JSON-RPC exchange (#81): reply line capped at
+/// RPC_LINE_LIMIT, overall deadline (a peer trickling bytes
+/// without `\n` cannot hang or OOM us), response `id` must
+/// match the request.
+#[cfg(unix)]
+fn rpc_exchange(
+    stream: &mut std::os::unix::net::UnixStream,
+    reader: &mut LineReader,
+    id: u64,
     method: &str,
     params: Value,
-    timeout_ms: u64,
+    timeout: Duration,
 ) -> Result<Value, String> {
-    use std::os::unix::net::UnixStream;
-    let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_millis(timeout_ms)))
-        .ok();
-    let req = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+    let req = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
     writeln!(stream, "{req}").map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + timeout;
+    let line = loop {
+        match reader.read_line()? {
+            Some(line) => break line,
+            None if std::time::Instant::now() >= deadline => {
+                return Err(format!("{method}: reply timed out"));
+            }
+            None => {}
+        }
+    };
     if line.trim().is_empty() {
         return Err(format!("{method}: empty reply"));
     }
     let v: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    if v.get("id") != Some(&json!(id)) {
+        return Err(format!(
+            "{method}: reply id {:?} does not match request id {id} — refusing",
+            v.get("id")
+        ));
+    }
     if let Some(err) = v.get("error") {
         // Error shape: {code, message, data:{kind, hint}}.
-        let msg = err
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("error");
+        let msg = err.get("message").and_then(Value::as_str).unwrap_or("error");
         let kind = err
             .get("data")
             .and_then(|d| d.get("kind"))
@@ -306,22 +447,74 @@ pub fn rpc_call(
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
 }
 
+fn entries_capped(result: &Value, key: &str) -> Vec<Entry> {
+    result
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().take(MAX_ENTRIES).map(entry_from).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn rpc_over_socket(path: &PathBuf) -> Result<(Vec<Entry>, Vec<Entry>), String> {
+    let timeout = Duration::from_millis(800);
+    let mut stream = connect_hc(path, timeout)?;
+    let mut reader =
+        LineReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let terms = rpc_exchange(
+        &mut stream, &mut reader, 1, "terminal.list", json!({}), timeout,
+    )?;
+    let terminals = entries_capped(&terms, "terminals");
+    // machine.list is best-effort; terminals are the MVP sidebar.
+    let machines = rpc_exchange(
+        &mut stream, &mut reader, 2, "machine.list", json!({}), timeout,
+    )
+    .map(|r| entries_capped(&r, "machines"))
+    .unwrap_or_default();
+    Ok((terminals, machines))
+}
+
+/// One plain-mode JSON-RPC call on a fresh connection.
+/// `timeout_ms` is the overall reply deadline; terminal.send
+/// can legitimately take seconds (draft/quiet wait), so
+/// callers give it longer and run it off the UI thread.
+#[cfg(unix)]
+pub fn rpc_call(
+    path: &PathBuf,
+    method: &str,
+    params: Value,
+    timeout_ms: u64,
+) -> Result<Value, String> {
+    let timeout = Duration::from_millis(timeout_ms);
+    let mut stream = connect_hc(path, timeout)?;
+    let mut reader =
+        LineReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    rpc_exchange(&mut stream, &mut reader, 1, method, params, timeout)
+}
+
 /// Decode a `terminal.read` result (`{text, complete, how}` in the
 /// schema) into lines, defensively.
 #[allow(dead_code)]
 pub fn decode_read_result(result: &Value) -> Result<Vec<String>, String> {
+    let cap = |lines: Vec<String>| -> Vec<String> {
+        lines
+            .into_iter()
+            .take(MAX_OUTPUT_LINES)
+            .map(|l| truncate_chars(&l, 8192))
+            .collect()
+    };
     if let Some(text) = result.get("text").and_then(Value::as_str) {
-        return Ok(text.lines().map(str::to_string).collect());
+        return Ok(cap(text.lines().map(str::to_string).collect()));
     }
     if let Some(lines) = result.get("lines").and_then(Value::as_array) {
-        return Ok(lines
+        return Ok(cap(lines
             .iter()
             .filter_map(Value::as_str)
             .map(str::to_string)
-            .collect());
+            .collect()));
     }
     if let Some(text) = result.as_str() {
-        return Ok(text.lines().map(str::to_string).collect());
+        return Ok(cap(text.lines().map(str::to_string).collect()));
     }
     Err(format!("terminal.read: unexpected result shape: {result}"))
 }
@@ -439,7 +632,6 @@ const EVENT_BACKOFF_START: Duration = Duration::from_millis(500);
 #[allow(dead_code)]
 const EVENT_SILENCE_LIMIT: Duration = Duration::from_secs(45);
 #[allow(dead_code)]
-const EVENT_LINE_LIMIT: usize = 4 * 1024 * 1024;
 
 /// Spawn the live-updates thread: a dedicated plain-mode
 /// connection holding `events.subscribe {}` (documented shape —
@@ -462,19 +654,15 @@ fn spawn_events_with_backoff(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     backoff_start: Duration,
 ) -> std::thread::JoinHandle<()> {
-    use std::os::unix::net::UnixStream;
     use std::sync::atomic::Ordering;
     std::thread::spawn(move || {
         let mut backoff = backoff_start;
         while !stop.load(Ordering::Relaxed) {
             let outcome = (|| -> Result<(), String> {
+                // Validated connect (#81); 500 ms read timeout
+                // so stop/silence are checked regularly.
                 let mut stream =
-                    UnixStream::connect(&socket).map_err(|e| e.to_string())?;
-                // Short read timeout so stop/silence are checked
-                // regularly instead of blocking on read forever.
-                stream
-                    .set_read_timeout(Some(Duration::from_millis(500)))
-                    .ok();
+                    connect_hc(&socket, Duration::from_millis(500))?;
                 let req = json!({"jsonrpc":"2.0","id":1,
                     "method":"events.subscribe","params":{}});
                 writeln!(stream, "{req}").map_err(|e| e.to_string())?;
@@ -485,6 +673,9 @@ fn spawn_events_with_backoff(
                 let reply = read_line_bounded(&mut reader, &stop)?;
                 let v: Value =
                     serde_json::from_str(&reply).map_err(|e| e.to_string())?;
+                if v.get("id") != Some(&json!(1)) {
+                    return Err("events.subscribe: reply id mismatch".into());
+                }
                 if let Some(err) = v.get("error") {
                     return Err(format!("events.subscribe: {err}"));
                 }
@@ -587,8 +778,8 @@ impl LineReader {
                 let line: Vec<u8> = self.partial.drain(..=pos).collect();
                 return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
             }
-            if self.partial.len() > EVENT_LINE_LIMIT {
-                return Err("notification line too long".into());
+            if self.partial.len() > RPC_LINE_LIMIT {
+                return Err("reply line too long — refusing".into());
             }
             match self.inner.fill_buf() {
                 Ok([]) => return Err("connection closed".into()),
@@ -699,6 +890,12 @@ pub fn snapshot_with(
         // Try every candidate: a stale socket file at an early
         // path must not hide a live core at a later one.
         let mut diagnostic = Vec::new();
+        let session = effective_session_name(session_override);
+        if !valid_session_name(&session) {
+            diagnostic.push(format!(
+                "session name {session:?} rejected (allowed: [A-Za-z0-9][A-Za-z0-9._-]*, max 64) — derived socket paths skipped"
+            ));
+        }
         let mut any_existed = false;
         for path in socket_candidates_with(socket_override, session_override) {
             if !path.exists() {
@@ -921,6 +1118,11 @@ fn run_hc_command(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     if let Some(session) = session_override {
+        if !valid_session_name(session) {
+            return Err(format!(
+                "session name {session:?} rejected (allowed: [A-Za-z0-9][A-Za-z0-9._-]*, max 64)"
+            ));
+        }
         cmd.env("HC_SESSION", session);
     }
     if let Some(socket) = socket_override {
@@ -1129,7 +1331,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mock_socket_read_and_send() {
-        use std::io::{BufRead, BufReader, Write};
+        #[cfg(test)]
+use std::io::BufRead;
+use std::io::{BufReader, Write};
         use std::os::unix::net::UnixListener;
         let dir = std::env::temp_dir()
             .join(format!("rtui-hc-mock-{}", std::process::id()));
@@ -1137,6 +1341,7 @@ mod tests {
         let path = dir.join("hc.sock");
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
+        chmod_private(&dir, &path);
         let server = std::thread::spawn(move || {
             let mut requests = Vec::new();
             for _ in 0..2 {
@@ -1178,6 +1383,127 @@ mod tests {
         assert_eq!(requests[1]["params"]["text"], "echo hi");
         std::fs::remove_dir_all(&dir).ok();
     }
+    /// Private dir+socket modes, as real hc creates them
+    /// (0700 dir / 0770 socket) — connect_hc refuses others.
+    #[cfg(unix)]
+    fn chmod_private(dir: &Path, socket: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn session_name_allowlist_blocks_traversal() {
+        for ok in ["default", "work", "work-1.2_x", "A9"] {
+            assert!(valid_session_name(ok), "{ok}");
+        }
+        for bad in ["", "/abs/path", "../../x", "a/b", ".hidden", "-x",
+                    "a..b", "..", "a b", "a:b", "é"] {
+            assert!(!valid_session_name(bad), "{bad:?}");
+        }
+        assert!(!valid_session_name(&"a".repeat(65)));
+        // Hostile session: no derived candidate may escape.
+        let get = |var: &str| match var {
+            "HOME" => Some("/home/u".into()),
+            "XDG_RUNTIME_DIR" => Some("/run/user/1000".into()),
+            "TMPDIR" => Some("/tmp".into()),
+            "HC_SESSION" => Some("../../etc/passwd".into()),
+            _ => None,
+        };
+        assert!(socket_candidates_from(None, None, &get, Some("1000")).is_empty());
+        // Explicit socket override still honoured.
+        let explicit = PathBuf::from("/tmp/hc.sock");
+        assert_eq!(
+            socket_candidates_from(Some(&explicit), Some("/abs"), &get, Some("1000")),
+            vec![explicit]
+        );
+    }
+
+    #[test]
+    fn entry_multibyte_truncation_never_panics() {
+        // Byte 60 straddles a multibyte char in the old &s[..60].
+        let e = entry_from(&json!({"weird": "é".repeat(100)}));
+        assert_eq!(e.label, "terminal");
+        assert!(e.detail.chars().count() <= 61, "{}", e.detail);
+        let e = entry_from(&json!({"address": "t1", "name": "é".repeat(500)}));
+        assert!(e.label.chars().count() <= 257);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_validation_rejects_hostile_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir()
+            .join(format!("rtui-hc-validate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Regular file is not a socket.
+        let file = dir.join("file.sock");
+        std::fs::write(&file, "x").unwrap();
+        assert!(validate_socket_path(&file).is_err());
+        // Symlink to a real socket is refused (lstat).
+        let path = dir.join("hc.sock");
+        let _ = std::fs::remove_file(&path);
+        let _listener = UnixListener::bind(&path).unwrap();
+        let link = dir.join("link.sock");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        chmod_private(&dir, &path);
+        assert!(validate_socket_path(&link).is_err(), "symlink");
+        assert!(validate_socket_path(&path).is_ok(), "private socket");
+        // World-accessible socket refused.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_socket_path(&path).is_err(), "0777 socket");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(validate_socket_path(&path).is_ok(), "0770 like real hc");
+        // Group/other-writable parent dir refused (swap attack).
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_socket_path(&path).is_err(), "0777 parent");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Hostile peer: floods >4 MiB with no newline; rpc_call
+    /// must refuse by size, not OOM/hang. Wrong id also refused.
+    #[cfg(unix)]
+    #[test]
+    fn rpc_rejects_flood_and_wrong_id() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir()
+            .join(format!("rtui-hc-flood-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hc.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        chmod_private(&dir, &path);
+        let server = std::thread::spawn(move || {
+            // Conn 1: flood without newline.
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..96 {
+                if stream.write_all(&chunk).is_err() { break; }
+            }
+            drop(stream);
+            // Conn 2: reply with wrong id.
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let _ = writeln!(stream, "{}", json!({"jsonrpc":"2.0","id":99,
+                "result":{"terminals":[]}}));
+        });
+        let err = rpc_call(&path, "terminal.list", json!({}), 5_000).unwrap_err();
+        assert!(err.contains("too long"), "{err}");
+        let err = rpc_call(&path, "terminal.list", json!({}), 5_000).unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+        server.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn notification_classification() {
         let ev = |s: &str| classify_notification(s);
@@ -1227,7 +1553,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mock_socket_events_subscribe_and_reconnect() {
-        use std::io::{BufRead, BufReader, Write};
+        #[cfg(test)]
+use std::io::BufRead;
+use std::io::{BufReader, Write};
         use std::os::unix::net::UnixListener;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
@@ -1237,6 +1565,7 @@ mod tests {
         let path = dir.join("hc.sock");
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
+        chmod_private(&dir, &path);
         let server = std::thread::spawn(move || {
             let mut requests = Vec::new();
             // Connection 1: subscribe, notify, drop.
@@ -1378,6 +1707,8 @@ mod tests {
     fn fake_hc(dir: &Path, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(dir).unwrap();
+        // Private like real hc's socket dir (#81 validation).
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.join("hc");
         std::fs::write(&path, body).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1482,7 +1813,7 @@ mod tests {
              try: os.unlink(path)\n\
              except OSError: pass\n\
              srv = socket.socket(socket.AF_UNIX)\n\
-             srv.bind(path); srv.listen(5)\n\
+             srv.bind(path); os.chmod(path, 0o700); srv.listen(5)\n\
              for _ in range(10):\n\
              \x20   c, _ = srv.accept(); f = c.makefile('rw')\n\
              \x20   for line in f:\n\
