@@ -43,7 +43,7 @@ presets: Herdr / Terminals / Code / Board / Pasture / 1998) · agent skill: `her
 ([skills/herdr-rtui/SKILL.md](skills/herdr-rtui/SKILL.md)) ·
 `herdr-rtui --help` for grouped flags and examples.
 
-Status: **v0.2.3.** Sidebar + mod panel with Zellij-style connected
+Status: **v0.2.6.** Sidebar + mod panel with Zellij-style connected
 borders, tab bar, and status bar; ES module imports for mods, a PTY
 pane, async mods, live updates via `events.subscribe`, a gpui-shell
 compatibility layer for herdr-app-style mods, a `convert-mod` tool

@@ -66,7 +66,10 @@
   </div>
 
   <h2>執行它</h2>
-  <pre><code>git clone https://github.com/shawn111/herdr-rtui
+  <pre><code>npx herdr-rtui --demo   # easiest, no install
+npm install -g herdr-rtui
+# or from source:
+git clone https://github.com/shawn111/herdr-rtui
 cd herdr-rtui
 cargo run -p herdr-rtui -- --demo   # no hc needed
 cargo run -p herdr-rtui             # against a running hc
@@ -75,7 +78,7 @@ herdr-rtui --skill                  # agent-readable skill text</code></pre>
   <p>完整手冊：<a href="https://github.com/shawn111/herdr-rtui/blob/main/docs/user-guide.md">使用者指南</a>
   （安裝、設定、按鍵、mods、疑難排解，目前為英文）。
   預先編譯下載：<a href="https://github.com/shawn111/herdr-rtui/releases">releases</a>；
-  npm 安裝即將推出——尚未發布。</p>
+  npm 已發布：<code>npx herdr-rtui --demo</code>。</p>
 
   <h2>寫一個 mod</h2>
   <pre><code>import { terminals, source } from "herdr";

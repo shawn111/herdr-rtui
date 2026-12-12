@@ -1602,6 +1602,48 @@ fn draw_input_row(
     focused.then_some((area.x + 2 + (cursor - start) as u16, area.y))
 }
 
+/// First meaningful text in a mod tree (DFS): text/title,
+/// list items, table cells. Used by the one-line strip (#13),
+/// where rendering the full tree into one row left most mods
+/// blank (their first row is a header/spacer/flex child that
+/// gets zero height).
+fn first_mod_text(node: &ratatui_shell::UiNode) -> Option<String> {
+    let meaningful = |t: &str| {
+        let t = t.trim();
+        t.chars().filter(|c| c.is_alphanumeric()).count() >= 2
+    };
+    for cand in [node.text.as_deref(), node.title.as_deref()].into_iter().flatten() {
+        if meaningful(cand) {
+            return Some(cand.trim().lines().next().unwrap_or("").trim().to_string());
+        }
+    }
+    for item in &node.items {
+        if meaningful(item) { return Some(item.trim().to_string()); }
+    }
+    for row in &node.rows {
+        let joined = row.join(" · ");
+        if meaningful(&joined) { return Some(joined); }
+    }
+    node.children.iter().find_map(first_mod_text)
+}
+
+/// One-line strip summary (#13): "▸ name: first line … } expand".
+fn strip_summary(watcher: &ModWatcher, width: usize) -> String {
+    let name = watcher.path.parent()
+        .and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty() && n != "mods")
+        .unwrap_or_else(|| watcher.path.file_stem()
+            .map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "mod".into()));
+    let first = first_mod_text(&watcher.node).unwrap_or_else(|| "mod".into());
+    let hint = "  (} expand)";
+    let mut line = format!("\u{25b8} {name}: {first}");
+    if line.chars().count() + hint.chars().count() > width && width > hint.chars().count() + 1 {
+        let keep = width - hint.chars().count() - 1;
+        line = line.chars().take(keep).collect::<String>() + "\u{2026}";
+    }
+    line + hint
+}
+
 fn draw(
     f: &mut Frame,
     snap: &hc::Snapshot,
@@ -1697,7 +1739,18 @@ fn draw(
     let inner = main_block.inner(mod_area);
     let main_inner = inner;
     f.render_widget(main_block, mod_area);
-    if bordered && cfg.padding == 0 {
+    if layout.main_split == 0 && geo.output.is_some() {
+        // #13: one-line strip — summary, not the full tree
+        // (which rendered blank for most mods at height 1).
+        let summary = strip_summary(watcher, inner.width as usize);
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                summary,
+                Style::default().fg(color(&cfg.palette.foreground)),
+            ))),
+            inner,
+        );
+    } else if bordered && cfg.padding == 0 {
         ratatui_shell::render_styled_in_frame(f, inner, mod_area, &watcher.node, hitboxes, &pane);
     } else {
         let inner = inner.inner(Margin {
@@ -3045,6 +3098,7 @@ mod tests {
         // row 3, terminal pane gets the rest. Input directly
         // under the 4 demo output lines, no blank gap (#58).
         assert!(!lines[2].contains("terminal:"), "mod strip is one interior line: {}", lines[2]);
+        assert!(lines[2].contains("expand)"), "strip not blank, has hint: {}", lines[2]);
         assert!(lines[3].contains("terminal: t1"), "terminal title: {}", lines[3]);
         assert!(lines[7].contains("working"), "last output: {}", lines[7]);
         assert!(lines[8].contains("> ls"), "input under output: {}", lines[8]);

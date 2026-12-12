@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.6 — 2026-12-12
+
+### Fixed
+- One-line mod strip no longer blank (#13): at the default
+  one-line height the strip shows the mod name, its first
+  meaningful line, and an expand hint (`}` / drag separator)
+  instead of rendering the full mod tree into one row.
+  Gallery previews are regenerated from the strip.
+- npm docs (#37/#47): user guide leads with live
+  `npx herdr-rtui --demo`; zh README/page synced with EN.
+
 ## 0.2.5 — 2026-12-12
 
 ### Fixed
