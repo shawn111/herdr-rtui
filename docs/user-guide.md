@@ -293,8 +293,9 @@ are chrome for the one surface rtui has today, not yet switchable
 workspaces; the right end shows `● hc live`, `○ demo`, or
 `○ demo — hc not found` when no core answered (the status bar then
 also says `demo: hc not found — start hc / set HC_SOCKET`). The
-status bar leads with the mode pill (`NORMAL` sidebar / `MOD`, or `PANE` with the
-input line while a pane is focused), key hints, and the terminal
+status bar leads with the mode pill (`NORMAL` sidebar / `MOD` / `PANE`),
+key hints only — the input line (prompt + text + cursor) is the last
+row inside the terminal/output pane, and the terminal
 count, then last action/error, event state (`events: live` /
 `reconnecting` / `demo`), mod reload count, data source
 (`hc connected …` or `demo data`), and timer count. Hide either
@@ -306,7 +307,7 @@ bar with `show_tab_bar` / `show_status_bar` (below).
 | `j` / `Down`, `k` / `Up` | Select terminal in the sidebar |
 | `Enter` | Focus the selected terminal's PTY pane |
 | typing + `Enter` (PANE) | Submit a line to the terminal (demo: echoes, labelled not sent) |
-| `Backspace` (PANE) | Edit the line buffer |
+| `Backspace`/`Delete`, `←`/`→`, `Home`/`End`, `Ctrl+A/E/U/K/W` (PANE) | Edit the input line inside the pane |
 | `Esc` (MOD/PANE) | Back to the sidebar |
 | `r` | Refresh snapshot + mod data |
 | `q` / `Esc` (sidebar) | Quit |
@@ -314,7 +315,7 @@ bar with `show_tab_bar` / `show_status_bar` (below).
 | Mouse left-drag | Select text over the frame; copies on release (OSC 52) |
 | Mouse drag separator | Drag the sidebar/main border to resize the sidebar (16 cells – 60% of width); drag the horizontal border of a split main area to resize the split (20–80%). One cell of grab tolerance; release saves to settings.json |
 | `[` / `]` | Narrow / widen the sidebar by 2 cells (saved) |
-| `{` / `}` | Shrink / grow the mod pane in a split main area by 5%; `{` opens a split (mod pane over terminal-output pane) at 80%, `}` past 80% closes it (saved as `main_split`) |
+| `{` / `}` | Shrink / grow the mod pane in a split main area by 5%; `{` opens a split (mod pane over terminal-output pane) at 65%, `}` past 80% closes it (saved as `main_split`) |
 | `Ctrl+C` / `y` (selection) | Copy the current selection again |
 | `Esc` (selection) | Clear the selection |
 
@@ -382,7 +383,7 @@ for both, and herdr-app ignores keys it does not know.
 | `session` (rtui extension) | hc session name |
 | `socket` (rtui extension) | hc socket path |
 | `sidebar_width` (rtui extension) | Sidebar width in cells (clamped 12–60, default 28); dragging the separator or `[` / `]` rewrites this key in the rtui-home settings.json (or the `--config` file), preserving other keys; under `--no-config` resize is session-only and the status bar says so |
-| `main_split` (rtui extension) | Main-area split: `100` (default) = mod pane fills the main area; `20`–`80` = percent of main height for the mod pane, terminal-output pane below it. Drag the horizontal separator or use `{` / `}`; persisted like `sidebar_width` |
+| `main_split` (rtui extension) | Main-area split: `65` (default) = mod pane over terminal-output pane; `100` = mod pane fills the main area; `20`–`80` = percent of main height for the mod pane, terminal-output pane below it. Drag the horizontal separator or use `{` / `}`; persisted like `sidebar_width` |
 | `border_style` (rtui extension) | Pane border lines, Zellij-style: `rounded` (default, `╭─╮│╰─╯`), `plain`, `heavy`, `double`, or `none`; CLI `--border-style` wins; invalid values are reported in `--check` and fall back to `rounded`. Title sits in the top border; focused pane is accent+bold, unfocused dim. Colors: `colors.border` / `colors.border_focus` (rtui extension token; focus defaults to `accent`) |
 | `padding` (rtui extension) | Horizontal cells inside pane borders, `0` (default, tight Zellij-style: 0 outer margin, connected shared borders) / `1` / `2`; 0 vertical padding always; CLI `--padding` wins; invalid values reported in `--check`, fall back to `0`. `padding > 0` is deliberate air: mod panes no longer share the frame's side borders |
 | `show_tab_bar` (rtui extension) | Zellij-style top tab bar, `true` (default) / `false`; CLI `--no-tab-bar` wins; non-boolean values reported in `--check`, fall back to `true` |
@@ -526,12 +527,17 @@ including manifest errors.
 
 Built-in keys are in [Using the TUI](#using-the-tui).
 
-Mouse select + copy: left-drag over any part of the frame
-(sidebar, mod panel, status bar) highlights the text; releasing
-copies it to the clipboard via **OSC 52** and the status bar
-shows `copied N chars (OSC 52)`. A press+release on the same
-cell is still a click, so mod buttons work as before, and a drag
-starting on a button selects instead of triggering it.
+Mouse click focuses the clicked pane on press (sidebar click also
+selects that terminal; output pane click focuses the terminal for
+typing); a press+release within one cell is a click, so mod
+buttons work even if the mouse drifts slightly.
+
+Mouse select + copy: left-drag highlights text **inside the pane
+where the drag started** (highlight/copy clamp at its border, even
+if you drag across into another pane); releasing copies it to the
+clipboard via **OSC 52** and the status bar shows
+`copied N chars (OSC 52)`. A drag starting on a button selects
+instead of triggering it.
 `Ctrl+C` or `y` (unfocused) re-copies the selection, `Esc`
 clears it, and any other keypress or a terminal resize clears
 it too. Without a selection, `Ctrl+C` quits as before.
