@@ -8,6 +8,7 @@ Guidance for coding agents working in this repo.
 - Branch from `main`, open a PR referencing the issue (`refs #N`), merge only after CI is green.
 - **Squash merge**: one PR = one commit on `main`, for tracing.
 - Keep each PR **small and meaningful**: one purpose, clear title and body (why + evidence), no bundling unrelated changes into a large PR. Split big work into sequential small PRs.
+- Every PR includes an **asciinema cast** as evidence: CI (snapshot workflow, runs on PRs) uploads the `herdr-rtui-cast` artifact — link that run/artifact in the PR body, or upload the cast to asciinema.org and link it. Locally: `python3 scripts/record-cast.py` records the demo TUI (100x30, scripted Tab/Enter/Esc/q, demo data only) to `herdr-rtui.cast`; do not commit the cast file.
 - Before closing an issue, comment **how and why** it was done, with evidence (tests, CI runs, snapshots). Do not close by commit message alone.
 - Batch related files into one PR; keep PRs reviewable.
 
