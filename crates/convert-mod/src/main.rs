@@ -515,6 +515,10 @@ pub(crate) fn convert(src: &str, input_name: &str) -> Conversion {
     // being commented out (gallery mods: openOverlay({ ... })
     // spanning lines; commenting only line 1 orphaned the rest).
     let mut removing_depth: i32 = 0;
+    // Unsupported promise call whose .then/.catch chain continues
+    // on following lines (found in external mods: exec(...)
+    // newline .then(...) orphaned after `void 0;`).
+    let mut removing_chain = false;
 
     for (idx, raw) in src.lines().enumerate() {
         let line_no = idx + 1;
@@ -524,9 +528,29 @@ pub(crate) fn convert(src: &str, input_name: &str) -> Conversion {
         if removing_depth > 0 {
             removing_depth += scrubbed.matches('(').count() as i32
                 - scrubbed.matches(')').count() as i32;
+            if removing_depth <= 0
+                && !scrubbed.trim_end().ends_with([';', ','])
+            {
+                removing_chain = true;
+            }
             let indent = &raw[..raw.len() - raw.trim_start().len()];
             out_lines.push(format!("{indent}// TODO(convert-mod): {raw}"));
             continue;
+        }
+        if removing_chain {
+            if scrubbed.trim_start().starts_with('.') {
+                removing_depth = scrubbed.matches('(').count() as i32
+                    - scrubbed.matches(')').count() as i32;
+                if removing_depth <= 0
+                    && scrubbed.trim_end().ends_with([';', ','])
+                {
+                    removing_chain = false;
+                }
+                let indent = &raw[..raw.len() - raw.trim_start().len()];
+                out_lines.push(format!("{indent}// TODO(convert-mod): {raw}"));
+                continue;
+            }
+            removing_chain = false;
         }
 
         // Imports.
@@ -737,6 +761,11 @@ pub(crate) fn convert(src: &str, input_name: &str) -> Conversion {
                             // valid; a bare comment would not.
                             removing_depth = scrubbed.matches('(').count() as i32
                                 - scrubbed.matches(')').count() as i32;
+                            if removing_depth <= 0
+                                && !trimmed.trim_end().ends_with([';', ','])
+                            {
+                                removing_chain = true;
+                            }
                             let comma = if removing_depth <= 0
                                 && trimmed.trim_end().ends_with(',')
                             { "," } else { ";" };
@@ -1092,5 +1121,23 @@ export default class M extends View {\n\
         assert!(conv.output.contains("export default div()"), "{}", conv.output);
         assert!(!conv.output.lines().any(|l| l.trim_start().starts_with("title:")),
             "orphaned line left: {}", conv.output);
+    }
+
+    #[test]
+    fn unsupported_promise_chain_fully_commented() {
+        // External mods: exec(...) newline .then/.catch chain.
+        let src = "import { exec, div } from \"herdr\";\n\
+            exec(\"git\", [])\n\
+              .then((r) => r.code)\n\
+              .catch((e) => String(e));\n\
+            export default div().child(\"ok\");\n";
+        let conv = convert(src, "g.js");
+        assert!(conv.output.contains("void 0; // TODO(convert-mod): exec()"),
+            "{}", conv.output);
+        assert!(!conv.output.lines().any(|l| {
+            let t = l.trim_start();
+            t.starts_with(".then") || t.starts_with(".catch")
+        }), "orphaned chain left: {}", conv.output);
+        assert!(conv.output.contains("export default div()"), "{}", conv.output);
     }
 }
