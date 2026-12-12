@@ -453,9 +453,9 @@ impl Default for Config {
             app_home: PathBuf::new(),
             rtui_home: PathBuf::new(),
             palette: Palette::default(),
-            sidebar_width: 28,
+            sidebar_width: 22,
             sidebar_visible: true,
-            main_split: 65,
+            main_split: 35,
             persist_path: None,
             border_style: BorderStyle::Rounded,
             padding: 0,
@@ -1395,7 +1395,8 @@ mod tests {
     fn padding_config_cli_and_default() {
         // Tight default: 0 padding, narrower sidebar.
         assert_eq!(Config::default().padding, 0);
-        assert_eq!(Config::default().sidebar_width, 28);
+        assert_eq!(Config::default().sidebar_width, 22);
+        assert_eq!(Config::default().main_split, 35);
         let app = tmp("pad-app");
         let rtui = tmp("pad-rtui");
         write(&rtui.join("settings.json"), r#"{"padding":1}"#);

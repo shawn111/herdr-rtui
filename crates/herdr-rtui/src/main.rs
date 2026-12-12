@@ -73,7 +73,7 @@ const EMBEDDED_EXAMPLE_MOD: &str = r#"export default {
   "children": [
     { "type": "text", "text": "herdr-rtui — character cells, no GPU (embedded example mod)" },
     { "type": "paragraph", "text": "No mods/example/ found next to the binary or in a config home; showing the embedded fallback. Tab switch pane, Enter terminal, Esc back." },
-    { "type": "pty_pane", "weight": 5 }
+    { "type": "paragraph", "text": "The terminal pane below is where you type: click a terminal (left) or that pane, type, Enter sends." }
   ]
 };"#;
 
@@ -1190,12 +1190,13 @@ fn clamp_main_split(pct: u16) -> u16 {
 }
 
 /// `{` / `}` step: 5% at a time; `{` from closed opens at
-/// a sensible 65% (not a sliver), `}` past 80% closes.
+/// the default 35% (mod small, terminal largest), `}` past
+/// 80% closes.
 fn step_main_split(current: u16, grow: bool) -> u16 {
     if grow {
         if current >= 80 { 100 } else { clamp_main_split(current + 5) }
     } else if current >= 100 {
-        65
+        35
     } else {
         clamp_main_split(current.saturating_sub(5))
     }
@@ -1347,8 +1348,13 @@ fn pane_at(
     if cfg.sidebar_visible && geo.sidebar.width > 0 && inside(geo.sidebar) {
         // First terminal row sits below the top border.
         let row = y.saturating_sub(geo.sidebar.y + 1) as usize;
-        let selected = (row < terminal_count).then_some(row);
-        return Some((FocusPane::Sidebar, selected));
+        // Clicking a terminal row selects it AND focuses its
+        // terminal pane, so typing works immediately (#68).
+        // Clicking elsewhere in the sidebar keeps sidebar focus.
+        if row < terminal_count {
+            return Some((FocusPane::Pane, Some(row)));
+        }
+        return Some((FocusPane::Sidebar, None));
     }
     if inside(geo.main) {
         return Some((FocusPane::Mod, None));
@@ -1676,8 +1682,9 @@ fn draw(
     if let Some(output_area) = geo.output {
         let term = snap.terminals.get(app.selected);
         let title = match term {
-            Some(t) => format!("output: {}", t.label),
-            None => "output".to_string(),
+            Some(t) if app.focused() => format!("terminal: {} [typing here — Enter send, Esc back]", t.label),
+            Some(t) => format!("terminal: {} — click to type here", t.label),
+            None => "terminal".to_string(),
         };
         let block = pane
             .block(&title, app.focused())
@@ -2390,7 +2397,18 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                     // click that drifts or becomes
                                     // a selection still switches
                                     // focus to the clicked pane.
-                                    if let Some((pane, selected)) = pane_at(
+                                    // Clicking a mod's pty_pane
+                                    // focuses the host terminal
+                                    // pane (#68): it looks like
+                                    // the terminal, so typing
+                                    // must go to the terminal.
+                                    if ratatui_shell::action_at(&hitboxes, mouse.column, mouse.row)
+                                        == Some(ratatui_shell::PTY_PANE_ACTION)
+                                        && !snap.terminals.is_empty()
+                                    {
+                                        app.focus_pane = FocusPane::Pane;
+                                        watcher.set_data(herdr_data(&snap, &app, &args));
+                                    } else if let Some((pane, selected)) = pane_at(
                                         &geo,
                                         &args.cfg,
                                         mouse.column,
@@ -2472,7 +2490,13 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         .map(|b| b.area)
                                         .unwrap_or(ratatui::layout::Rect::new(0, 0, 100, 30));
                                     let geo = pane_geometry(frame, &args.cfg, &layout);
-                                    if let Some((pane, selected)) = pane_at(
+                                    if ratatui_shell::action_at(&hitboxes, sel.anchor.0, sel.anchor.1)
+                                        == Some(ratatui_shell::PTY_PANE_ACTION)
+                                        && !snap.terminals.is_empty()
+                                    {
+                                        app.focus_pane = FocusPane::Pane;
+                                        watcher.set_data(herdr_data(&snap, &app, &args));
+                                    } else if let Some((pane, selected)) = pane_at(
                                         &geo,
                                         &args.cfg,
                                         sel.anchor.0,
@@ -2494,6 +2518,9 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         )
                                         .map(str::to_string)
                                     {
+                                        if action == ratatui_shell::PTY_PANE_ACTION {
+                                            // Focus handled above.
+                                        } else {
                                         last_action = Some(action.clone());
                                         match action.as_str() {
                                             "quit" => break,
@@ -2509,6 +2536,7 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                                     last_action = Some(msg);
                                                 }
                                             }
+                                        }
                                         }
                                     }
                                 }
@@ -2986,10 +3014,12 @@ mod tests {
         assert!(lines[29].starts_with("PANE"), "{text}");
         assert!(lines[29].contains("Enter send"), "{}", lines[29]);
         assert!(!lines[29].contains("> ls"), "input not in status bar: {}", lines[29]);
-        // Directly under the 4 demo output lines (rows
-        // 19-22), no blank gap to the pane bottom (#58).
-        assert!(lines[22].contains("working"), "last output: {}", lines[22]);
-        assert!(lines[23].contains("> ls"), "input under output: {}", lines[23]);
+        // Directly under the 4 demo output lines (terminal
+        // pane is the largest area by default, #68), no blank
+        // gap to the pane bottom (#58).
+        assert!(lines[9].contains("terminal: t1"), "terminal title: {}", lines[9]);
+        assert!(lines[13].contains("working"), "last output: {}", lines[13]);
+        assert!(lines[14].contains("> ls"), "input under output: {}", lines[14]);
         assert!(!lines[27].contains("> ls"), "not at pane bottom: {}", lines[27]);
         assert!(lines[28].contains('┴'), "pane bottom border: {}", lines[28]);
         // Empty input shows a visible placeholder in-pane.
@@ -2997,8 +3027,8 @@ mod tests {
         let text = draw_text(&cfg, &app);
         let lines: Vec<&str> = text.lines().collect();
         assert!(
-            lines[23].contains("> type command, Enter send"),
-            "placeholder under output: {}", lines[23]
+            lines[14].contains("> type command, Enter send"),
+            "placeholder under output: {}", lines[14]
         );
         assert!(!lines[29].contains("type command"), "not in status bar: {}", lines[29]);
         // Bars off: frame fills the height, no chrome rows.
@@ -3072,10 +3102,11 @@ mod tests {
         // No split: sidebar rows select, main area is the mod.
         let layout = LayoutState { sidebar_width: 28, main_split: 100 };
         let geo = pane_geometry(frame, &cfg, &layout);
+        // Terminal row click selects + focuses terminal pane (#68).
         assert_eq!(pane_at(&geo, &cfg, 5, geo.sidebar.y + 1, 3),
-                   Some((FocusPane::Sidebar, Some(0))));
+                   Some((FocusPane::Pane, Some(0))));
         assert_eq!(pane_at(&geo, &cfg, 5, geo.sidebar.y + 3, 3),
-                   Some((FocusPane::Sidebar, Some(2))));
+                   Some((FocusPane::Pane, Some(2))));
         assert_eq!(pane_at(&geo, &cfg, 5, geo.sidebar.y + 9, 3),
                    Some((FocusPane::Sidebar, None)));
         assert_eq!(pane_at(&geo, &cfg, 60, 10, 3),
@@ -3126,7 +3157,7 @@ mod tests {
         apply_resize_drag(&mut layout, ResizeDrag{kind:ResizeKind::Split,offset:0}, &geo, frame, 60, geo.main.y);
         assert_eq!(layout.main_split, 20);
         // Keyboard stepping opens/closes.
-        assert_eq!(step_main_split(100, false), 65);
+        assert_eq!(step_main_split(100, false), 35);
         assert_eq!(step_main_split(80, false), 75);
         assert_eq!(step_main_split(22, false), 20);
         assert_eq!(step_main_split(75, true), 80);

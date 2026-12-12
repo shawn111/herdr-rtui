@@ -586,6 +586,9 @@ fn render_node(
             let block = pane.block(&title, node.focused);
             let inner = pane.inner_area(&block, rect);
             frame.render_widget(block, rect);
+            // Click target (#68): host focuses its terminal
+            // pane when a mod pty_pane is clicked.
+            hitboxes.push(Hitbox { rect, action: crate::PTY_PANE_ACTION.to_string() });
             if inner.width == 0 || inner.height == 0 {
                 return;
             }

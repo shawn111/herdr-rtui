@@ -315,7 +315,7 @@ bar with `show_tab_bar` / `show_status_bar` (below).
 | Mouse left-drag | Select text over the frame; copies on release (OSC 52) |
 | Mouse drag separator | Drag the sidebar/main border to resize the sidebar (16 cells – 60% of width); drag the horizontal border of a split main area to resize the split (20–80%). One cell of grab tolerance; release saves to settings.json |
 | `[` / `]` | Narrow / widen the sidebar by 2 cells (saved) |
-| `{` / `}` | Shrink / grow the mod pane in a split main area by 5%; `{` opens a split (mod pane over terminal-output pane) at 65%, `}` past 80% closes it (saved as `main_split`) |
+| `{` / `}` | Shrink / grow the mod pane in a split main area by 5%; `{` opens a split (mod pane over terminal-output pane) at 35%, `}` past 80% closes it (saved as `main_split`) |
 | `Ctrl+C` / `y` (selection) | Copy the current selection again |
 | `Esc` (selection) | Clear the selection |
 
@@ -382,8 +382,8 @@ for both, and herdr-app ignores keys it does not know.
 | `mod` (rtui extension) | Default mod: discovered mod name or a path |
 | `session` (rtui extension) | hc session name |
 | `socket` (rtui extension) | hc socket path |
-| `sidebar_width` (rtui extension) | Sidebar width in cells (clamped 12–60, default 28); dragging the separator or `[` / `]` rewrites this key in the rtui-home settings.json (or the `--config` file), preserving other keys; under `--no-config` resize is session-only and the status bar says so |
-| `main_split` (rtui extension) | Main-area split: `65` (default) = mod pane over terminal-output pane; `100` = mod pane fills the main area; `20`–`80` = percent of main height for the mod pane, terminal-output pane below it. Drag the horizontal separator or use `{` / `}`; persisted like `sidebar_width` |
+| `sidebar_width` (rtui extension) | Sidebar width in cells (clamped 12–60, default 22); dragging the separator or `[` / `]` rewrites this key in the rtui-home settings.json (or the `--config` file), preserving other keys; under `--no-config` resize is session-only and the status bar says so |
+| `main_split` (rtui extension) | Main-area split: `35` (default) = mod pane (smaller, top) over the terminal pane (largest area, below); `100` = mod pane fills the main area; `20`–`80` = percent of main height for the mod pane, terminal-output pane below it. Drag the horizontal separator or use `{` / `}`; persisted like `sidebar_width` |
 | `border_style` (rtui extension) | Pane border lines, Zellij-style: `rounded` (default, `╭─╮│╰─╯`), `plain`, `heavy`, `double`, or `none`; CLI `--border-style` wins; invalid values are reported in `--check` and fall back to `rounded`. Title sits in the top border; focused pane is accent+bold, unfocused dim. Colors: `colors.border` / `colors.border_focus` (rtui extension token; focus defaults to `accent`) |
 | `padding` (rtui extension) | Horizontal cells inside pane borders, `0` (default, tight Zellij-style: 0 outer margin, connected shared borders) / `1` / `2`; 0 vertical padding always; CLI `--padding` wins; invalid values reported in `--check`, fall back to `0`. `padding > 0` is deliberate air: mod panes no longer share the frame's side borders |
 | `show_tab_bar` (rtui extension) | Zellij-style top tab bar, `true` (default) / `false`; CLI `--no-tab-bar` wins; non-boolean values reported in `--check`, fall back to `true` |
@@ -419,7 +419,7 @@ Example (`config.example.json` in the repo):
   "mod": "legacy-hotkeys",
   "prefix": "ctrl+b",
   "session": "default",
-  "sidebar_width": 28,
+  "sidebar_width": 22,
   "border_style": "rounded",
   "padding": 0,
   "show_tab_bar": true,

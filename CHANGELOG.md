@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.4 — 2026-12-12
+
+### Fixed
+- Input in the wrong pane (#68): the default example mod no longer renders a duplicate `pty_pane` inside the mod pane — there is one terminal pane (below the mod, titled `terminal: … — click to type here`). Clicking a terminal in the sidebar selects it and focuses that pane so typing works immediately; clicking any mod `pty_pane` also focuses the host terminal pane. Default layout: sidebar 22 cells, mod pane 35% / terminal pane 65% (largest area).
+
 ## 0.2.3 — 2026-12-12
 
 ### Fixed
