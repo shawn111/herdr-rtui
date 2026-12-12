@@ -10,7 +10,7 @@
 // Hotkey: prefix+i (ctrl+b then i) in this mod / legacy-hotkeys.
 import { source, live, terminals, changelog, action,
          copyText, openUrl, reportIssue } from "herdr";
-import { v_flex, h_flex, div, text, paragraph, button } from "ratatui-shell";
+import { v_flex, h_flex, text, paragraph, button } from "ratatui-shell";
 
 export const hotkeys = { "prefix+i": "report_open" };
 
@@ -43,28 +43,36 @@ function version() {
   return current ? current.version : "unknown";
 }
 
+// Layout note (#49): v_flex gives every child a proportional
+// Fill chunk, so a tall weighted session box + gaps squeezed
+// the button row to zero height at some split sizes (buttons
+// visible at 40% split, gone at 50%). Keep few, unweighted
+// children with the buttons second: title, buttons, status,
+// session (one multi-line paragraph, not a weighted box),
+// hint. Button labels carry no brackets — the renderer adds
+// "[ label ]" itself (labels with brackets rendered doubled).
 export default () => v_flex([
   text("Report an issue", { bold: true }),
-  div([
-    text("version:   herdr-rtui " + version()),
-    text("status:    " + (live() ? "hc connected (real terminals)" : "demo (no live hc)")),
-    text("source:    " + source()),
-    text("terminals: " + terminals().length),
-  ], { title: " this session ", padding: 0, weight: 3 }),
   h_flex([
-    button("[ Report issue ]", "report_open"),
-    button("[ Copy diagnostics ]", "report_copy_diagnostics"),
+    button("Report issue", "report_open"),
+    button("Copy diagnostics", "report_copy_diagnostics"),
     button(showPrivacy ? "Hide privacy note" : "What is collected?", "report_toggle_privacy"),
   ], { gap: 2 }),
   paragraph(status, { bold: true }),
-  paragraph("Or press prefix+i (ctrl+b, then i). CLI equivalent: herdr-rtui --report-issue"),
-  showPrivacy
-    ? paragraph("Diagnostics contain only: version, OS/arch, hc " +
+  paragraph(
+    "version:   herdr-rtui " + version() + "\n" +
+    "status:    " + (live() ? "hc connected (real terminals)" : "demo (no live hc)") + "\n" +
+    "source:    " + source() + "\n" +
+    "terminals: " + terminals().length),
+  paragraph(
+    "Or press prefix+i (ctrl+b, then i). CLI: herdr-rtui --report-issue\n" +
+    (showPrivacy
+      ? "Diagnostics contain only: version, OS/arch, hc " +
         "connected-or-demo reason, socket candidates tried, " +
         "config summary, mod path, terminal count. No terminal " +
         "contents, no environment variables, no secrets. " +
-        "Review before posting — you submit it yourself.")
-    : paragraph("The button copies a prefilled issue URL and opens " +
+        "Review before posting — you submit it yourself."
+      : "The button copies a prefilled issue URL and opens " +
         "it in your browser. Add what you did, expected, and saw, " +
-        "then submit. A --snapshot frame helps for layout bugs."),
-], { gap: 1 });
+        "then submit. A --snapshot frame helps for layout bugs.")),
+]);
