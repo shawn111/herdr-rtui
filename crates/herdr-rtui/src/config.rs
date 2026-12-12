@@ -345,8 +345,8 @@ pub struct Config {
     pub sidebar_width: u16,
     pub sidebar_visible: bool,
     /// Main-area split (rtui extension): percent of the main
-    /// pane height given to the mod pane; 100 (default) = no
-    /// split, 20..=80 = mod pane over a terminal-output pane.
+    /// pane height given to the mod pane; 65 (default) =
+    /// mod over terminal-output, 100 = no split, 20..=80 split.
     /// Drag the separator or use `{` / `}` to change it.
     pub main_split: u16,
     /// Where mouse/keyboard resize persists `sidebar_width` /
@@ -396,7 +396,7 @@ impl Default for Config {
             palette: Palette::default(),
             sidebar_width: 28,
             sidebar_visible: true,
-            main_split: 100,
+            main_split: 65,
             persist_path: None,
             border_style: BorderStyle::Rounded,
             padding: 0,
@@ -954,7 +954,7 @@ impl Config {
             }
         }
         if let Some(w) = settings.get("sidebar_width").and_then(|v| v.as_u64()) {
-            self.sidebar_width = (w as u16).clamp(12, 60);
+            self.sidebar_width = (w as u16).clamp(16, 60);
         }
         if let Some(v) = settings.get("main_split") {
             match v.as_u64() {
