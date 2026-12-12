@@ -27,8 +27,10 @@ This guide is for humans. Agents: run `herdr-rtui --skill`, or read
 
 ## Feature index by issue
 
-Every shipped feature, where it is documented, and one command to try
-it. Commands assume `herdr-rtui` / `convert-mod` on PATH (release
+Foundational features (#1–#19), where each is documented, and one
+command to try it. Later features (auto-launch #33, report-issue
+#38/#49, one-line mod strip #70, splits #78, real tabs #97) are
+documented in the sections below, not in this index. Commands assume `herdr-rtui` / `convert-mod` on PATH (release
 archive) or a repo checkout (`cargo run -p herdr-rtui -- ...`).
 
 | Issue | Feature | Guide section | Try it |
@@ -214,7 +216,7 @@ Paths follow the herdr pattern with Termux layout: `$HOME` is
 
 Small screen tips:
 
-- `"sidebar_width": 18` (clamped 12–60) and
+- `"sidebar_width": 18` (clamped 16–60) and
   `"border_style": "none"` in `~/.config/herdr-rtui/settings.json`
   give the mod/PTY pane more cells; rotate to landscape for
   table-heavy mods.
@@ -269,8 +271,8 @@ hc socket candidates tried:
 next steps for a real terminal (not demo): …               # exact commands
 events: demo (no subscription; TUI subscribes when live)
 terminals (3):
-  t1 claude — working (demo) (4 output lines)
-mod: mods/example/mod.js (10 nodes, root=v_flex, kind=Static, timers=0)
+  t1 claude — working (demo) (18 output lines)
+mod: mods/example/mod.js (8 nodes, root=v_flex, kind=Static, timers=0)
 ```
 
 Socket search order (first socket that answers wins):
@@ -332,10 +334,10 @@ bar with `show_tab_bar` / `show_status_bar` (below).
 | `q` / `Esc` (sidebar) | Quit |
 | Mouse click | Focus the clicked pane; sidebar click also selects that terminal; mod buttons (`refresh`, `quit`, `.on_click`) still click |
 | Mouse left-drag | Select text over the frame; copies on release (OSC 52) |
-| Mouse drag separator | Drag the sidebar/main border to resize the sidebar (16 cells – 60% of width); drag the horizontal border of a split main area to resize the split (20–80%). One cell of grab tolerance; release saves to settings.json |
+| Mouse drag separator | Drag the sidebar/main border to resize the sidebar (16 cells minimum, at most half the frame width, leaving the main pane at least 20 cells when the frame allows); drag the horizontal border of a split main area to resize the split (15–80%, drag to the top for the one-line strip). One cell of grab tolerance; release saves to settings.json |
 | `[` / `]` | Narrow / widen the sidebar by 2 cells (saved) |
 | `{` / `}` | Shrink / grow the mod pane: it starts as a one-line strip over the terminal pane; `}` expands it (15%, then +5% steps, past 80% it fills the main area), `{` shrinks back to one line (saved as `main_split`; dragging the separator works too) |
-| `Ctrl+B` then `c` | New terminal pane (#78): live spawns a shell (`hc run --bg`), selects + focuses it; demo adds a labelled demo pane |
+| `Ctrl+B` then `c` | New tab (#97): live spawns a shell terminal (`hc run --bg`), selects + focuses it in the new tab; demo adds a labelled demo pane |
 | `Ctrl+B` then `v` / `-` | Split vertical (beside) / horizontal (below): new terminal focused, previous stays visible; click either pane to select (two panes max) |
 | `Ctrl+C` / `y` (selection) | Copy the current selection again |
 | `Esc` (selection) | Clear the selection |
@@ -397,24 +399,23 @@ for both, and herdr-app ignores keys it does not know.
 | Key | Meaning |
 | --- | --- |
 | `theme` | Preset name (`graphite`, `ink`, `moss`, `paper`), `themes/<name>.json`, or `{light, dark}` pair |
-| `appearance` | `system` / `light` / `dark` — picks from a `{light, dark}` theme pair |
+| `appearance` | `system` / `light` / `dark` — picks from a `{light, dark}` theme pair (`system` is not probed from the OS yet: anything but `light` picks the dark half) |
 | `colors` | Token → `#rrggbb` overrides (`accent`, `background`, `foreground`, `chrome`, `selection`, `border`, `dim`, …); merged per token across layers. Invalid values (named colors, wrong length, non-ASCII) are reported in `--check` (nonzero exit) and ignored — config problems never crash the TUI |
 | `layout` (rtui extension) | Named layout; its root theme/colors cascade over settings |
 | `mod` (rtui extension) | Default mod: discovered mod name or a path |
 | `session` (rtui extension) | hc session name |
 | `socket` (rtui extension) | hc socket path |
-| `sidebar_width` (rtui extension) | Sidebar width in cells (clamped 12–60, default 22); dragging the separator or `[` / `]` rewrites this key in the rtui-home settings.json (or the `--config` file), preserving other keys; under `--no-config` resize is session-only and the status bar says so |
-| `main_split` (rtui extension) | Main-area split: `0` (default) = one-line mod strip over the terminal pane (largest area, below); `15`–`80` = percent of main height for the mod pane; `100` = mod pane fills the main area. Drag the horizontal separator or use `{` / `}`; persisted like `sidebar_width`. A saved old-default `35`/`65` migrates to `0` once (`layout_version`); other saved values win |
+| `sidebar_width` (rtui extension) | Sidebar width in cells (clamped 16–60 in settings, default 22; on screen also at most half the frame width); dragging the separator or `[` / `]` rewrites this key in the rtui-home settings.json (or the `--config` file), preserving other keys; under `--no-config` resize is session-only and the status bar says so |
+| `main_split` (rtui extension) | Main-area split: `0` (default) = one-line mod strip over the terminal pane (largest area, below); `15`–`80` = percent of main height for the mod pane; `100` = mod pane fills the main area. Drag the horizontal separator, or `}` to expand / `{` to shrink (from `100`, `{` returns to the one-line strip); persisted like `sidebar_width`. A saved old-default `35`/`65` migrates to `0` once (`layout_version`); other saved values win |
 | `border_style` (rtui extension) | Pane border lines, Zellij-style: `rounded` (default, `╭─╮│╰─╯`), `plain`, `heavy`, `double`, or `none`; CLI `--border-style` wins; invalid values are reported in `--check` and fall back to `rounded`. Title sits in the top border; focused pane is accent+bold, unfocused dim. Colors: `colors.border` / `colors.border_focus` (rtui extension token; focus defaults to `accent`) |
 | `padding` (rtui extension) | Horizontal cells inside pane borders, `0` (default, tight Zellij-style: 0 outer margin, connected shared borders) / `1` / `2`; 0 vertical padding always; CLI `--padding` wins; invalid values reported in `--check`, fall back to `0`. `padding > 0` is deliberate air: mod panes no longer share the frame's side borders |
 | `show_tab_bar` (rtui extension) | Zellij-style top tab bar, `true` (default) / `false`; CLI `--no-tab-bar` wins; non-boolean values reported in `--check`, fall back to `true` |
 | `show_status_bar` (rtui extension) | Bottom mode/help status bar, `true` (default) / `false`; CLI `--no-status-bar` wins; non-boolean values reported in `--check`, fall back to `true` |
-| `show_tab_bar` (rtui extension) | `false` hides the Zellij-style top tab bar; CLI `--no-tab-bar` |
-| `show_status_bar` (rtui extension) | `false` hides the bottom mode/help status bar; CLI `--no-status-bar` |
 | `auto_launch_hc` (rtui extension) | Auto-launch hc at TUI startup when no socket answers, `true` (default) / `false`; CLI `--auto-launch` / `--no-auto-launch` wins; non-boolean values reported in `--check`, fall back to `true`. Never applies to `--demo` / `--check` / `--snapshot` |
 | `hc_path` (rtui extension) | hc binary for auto-launch: a path, or a bare name searched on `PATH`; CLI `--hc-path` wins, else `$HC_BIN`, else `hc` on `PATH` |
 | `prefix` (rtui extension) | Legacy hotkey prefix chord (default `ctrl+b`) |
 | `hotkeys` (rtui extension) | `false` to disable mod hotkeys, or `{enabled, disable: [...], remap: {...}}` |
+| `layout_version` (rtui extension) | Written by resize persistence (currently `2`); marks `main_split` as a deliberate choice so the old-default `35`/`65` migration above does not re-apply. You do not need to set it by hand |
 
 Recognized herdr-app keys with no cell equivalent — accepted, reported
 in `--check`, not applied: `zoom`, `sounds`, `core`, `wsl`, `font`,
@@ -429,14 +430,14 @@ silently dropped. Run `herdr-rtui --check` to see the full report:
 sources read, theme/prefix, applied vs recognized vs unknown keys,
 keybindings accepted/ignored, and mods discovered.
 
-Example (`config.example.json` in the repo):
+Example (trimmed; the repo's `config.example.json` carries more keys):
 
 ```json
 {
   "appearance": "dark",
   "theme": "graphite",
   "colors": { "accent": "#39ff14" },
-  "layout": "main",
+  "layout": "herdr",
   "mod": "legacy-hotkeys",
   "prefix": "ctrl+b",
   "session": "default",
@@ -448,6 +449,13 @@ Example (`config.example.json` in the repo):
   "hotkeys": { "enabled": true, "disable": [], "remap": {} }
 }
 ```
+
+`layout` must name a `layouts/<name>.json` in a config home.
+The repo ships `herdr`, `terminals`, `code`, `board`, `pasture`,
+`1998`, and `report-issue` presets — there is no shipped
+`layouts/main.json`, so `"layout": "main"` finds no layout file
+and cascades nothing (copy a preset into `<home>/layouts/` first,
+see [Layouts](#layouts)).
 
 #### Config style audit (herdr-app vs rtui)
 
@@ -465,15 +473,28 @@ Example (`config.example.json` in the repo):
 ### keys.json
 
 Scoped sections `global` / `terminal` / `layout:<name>` / `mod:<name>`
-(more specific wins), chord → command. Chords look like `ctrl-shift-p`,
+(applied in that order — `global`, then `layout:`, then `mod:`,
+then `terminal`, later wins per chord), chord → command. Chords look like `ctrl-shift-p`,
 `alt-j`, `cmd-,`. Layers merge per section+chord.
 
-Commands with an rtui equivalent dispatch live: `agent.next` /
-`tab.next` / `space.next`, `agent.prev` / `tab.prev` / `space.prev`,
-`agent.select:<n>` (also `tab.select` / `space.select`),
-`pane.go:down|right|up|left`, `pane.focus`, `layout.toggle`,
-`app.help`, `window.close` / `app.quit`. Everything else is listed as
-ignored in `--check`, with the reason.
+Commands with an rtui equivalent dispatch live. Terminal/agent
+selection: `agent.next` / `space.next`, `agent.prev` / `space.prev`,
+`agent.select:<n>` / `space.select:<n>`, `pane.go:down|right|up|left`,
+`pane.focus` / `agent.focus`. Tabs (a different target — not
+terminal selection): `tab.next`, `tab.prev`, `tab.select:<n>`,
+`tab.new`, `tab.close` / `pane.close`. Splits: `pane.split` /
+`pane.split_vertical`, `pane.split_horizontal`, `pane.new` /
+`terminal.new`. App: `layout.toggle`, `app.help`, `window.close` /
+`app.quit`, `report.issue`. Everything else — for example
+`terminal.copy`, `terminal.paste`, `app.palette`, `send:<text>`,
+and bare `terminal` — has no rtui equivalent: `--check` lists it
+as `keybinding ignored: … (no rtui equivalent)`, and pressing it
+is consumed and reported `unsupported: …` rather than falling
+through. Note the repo's `keys.example.json` includes
+`terminal.copy` / `terminal.paste` under `terminal` for
+herdr-app compatibility; in rtui those two bindings are ignored
+(copy is mouse-drag / `Ctrl+C` / `y`, paste is bracketed paste
+into the pane).
 
 ```json
 {
@@ -507,8 +528,9 @@ mods the layout references are considered for the default mod. Layout
 *structure* is not applied: rtui has one sidebar + mod panel surface,
 not herdr-app's layout tree.
 
-Six layout presets ship in the repo, mirroring the herdr-app layout
-picker. Each is a mod (the layout itself, in cells) paired with a
+Six layout presets ship in the repo (plus a seventh,
+`layouts/report-issue.json` for the report-issue mod), mirroring
+the herdr-app layout picker. Each is a mod (the layout itself, in cells) paired with a
 layout JSON (root theme/colors + mod reference):
 
 | # | Preset | Mod | Layout JSON | Shows |
@@ -537,7 +559,7 @@ gallery.
 ### Mod discovery
 
 Mods are discovered in both homes' `mods/` directories (rtui home wins
-a name clash). A mod directory needs `main.js` and/or `mod.json`
+a name clash). A mod directory needs `mod.js` or `main.js` (`mod.js` wins if both exist) and/or `mod.json`
 (`place`, `size`, `focusable`, `palette`, `link_handlers`, `overlay`).
 Default mod choice: `--mod` flag, else `mod` setting (name or path),
 else the first docked (`place` != `none`) discovered mod with a view,
@@ -550,6 +572,19 @@ embedded copy of the example mod, so a bare binary still starts.
 `"mod": "<name>"` resolve through the same search. `--check`
 lists what was discovered,
 including manifest errors.
+
+Install a mod: `herdr-rtui --install-mod <path|name> [--force]`
+copies a mod directory, a single `.js` file, or a bundled mod name
+into `<rtui_home>/mods/<name>/` after validating it loads;
+`herdr-rtui --list-mods` lists discovered mods with their entry file.
+
+Machines: click a machine row or press `m` to select it, `f`
+filters terminals to that machine, `y` copies its address, Enter
+starts a new terminal on it (`hc run --on <machine>`), `i` reports
+that herd invite RPC params are unverified (not sent). Terminal
+rows show agent status badges (`[working]`/`[blocked]`/`[idle]`)
+when hc reports them; a failed `terminal.read` keeps the last
+good screen and labels it in the pane title.
 
 ## Keyboard, mouse, and legacy hotkeys
 
@@ -579,7 +614,9 @@ persists `sidebar_width` / `main_split` to settings.json
 (other keys preserved; `--no-config` keeps it session-only and
 says so). A resize drag never triggers a button and never
 copies text. Keyboard fallback: `[` / `]` sidebar, `{` / `}`
-split (`{` opens the split, `}` past 80% closes it).
+split (`}` expands the one-line strip to 15%, then +5% steps,
+past 80% the mod fills the main area; `{` shrinks back to the
+strip, and from full-area `{` returns to the strip).
 
 OSC 52 support varies by terminal: some disable it by default
 (tmux needs `set -g set-clipboard on`), and over SSH it sets
@@ -612,8 +649,10 @@ Prefix `ctrl+b` (change with `"prefix"` in settings), then:
 `q` quit (detach), `n`/`p` next/previous **tab**, `1`–`9`
 select **tab**, `c` new **tab**, `x` close split pane else
 tab (#97 real tabs; also built in without this mod),
-`h`/`j`/`k`/`l` unfocus/next/prev/focus, `tab` cycle,
-`b` toggle sidebar, `?` help, `shift+r` reload config,
+`h`/`j`/`k`/`l` unfocus/next/prev/focus, `tab`/`shift+tab`
+select next/previous terminal, `b` toggle sidebar, `?` help,
+`shift+r` reload config, `i` report issue, `shift+x` close
+split pane else tab,
 `v` split vertical, `-` split horizontal
 (#78; keys.json/mod bindings win, `hotkeys: false` disables).
 Live new tabs/panes spawn a shell
@@ -718,7 +757,10 @@ register hotkeys with
 `export const hotkeys = {"prefix+q": "quit"}` or `hotkey(key, action)`
 from `"herdr"`; host actions: `quit`, `refresh`, `select_next`,
 `select_prev`, `select_index:<n>`, `focus`, `unfocus`,
-`toggle_sidebar`, `help`, `reload_config` — any other name is a mod
+`toggle_sidebar`, `help`, `reload_config`, `report_issue`,
+`new_tab`, `tab_next`, `tab_prev`, `tab_select:<n>`, `close_tab`,
+`split_vertical`, `split_horizontal`, `new_terminal` — any other
+name is a mod
 action (reported in the status bar if the mod registered no handler).
 
 Files + diff, in-app: `--mod mods/files-diff/mod.js` browses
@@ -871,14 +913,14 @@ Demo means no `hc` socket answered and auto-launch did not fix it
    `--hc-path /path/to/hc`, or `$HC_BIN`.
 4. `hc server status` — is the core running? Manual start:
    `hc run --bg --name shell sh`, then `hc ls` lists it.
-4. Socket at another path/session? `HC_SOCKET=/path/to/default.sock
+5. Socket at another path/session? `HC_SOCKET=/path/to/default.sock
    herdr-rtui --check`, or `--socket <path>` / `--session <name>`
    (session must match the running core).
-5. When `--check` says `hc connected (<socket>)`, run `herdr-rtui`
+6. When `--check` says `hc connected (<socket>)`, run `herdr-rtui`
    (without `--demo`): sidebar lists real terminals, `Tab` switches
    pane, `Enter` focuses the terminal, typing + `Enter` sends a line,
    `Esc` goes back. In demo the same keys work, but lines only echo.
-6. Don't want auto-launch? `"auto_launch_hc": false` in settings
+7. Don't want auto-launch? `"auto_launch_hc": false` in settings
    or `herdr-rtui --no-auto-launch`.
 
 On Windows demo is expected for now (no verified transport), so
@@ -1058,8 +1100,9 @@ Numbered walkthroughs for each feature above. Demo mode needs no
    presses mod buttons. Fallback: Shift+drag (terminal selection).
 
 ### #13 Gallery
-1. Open <https://shawn111.github.io/herdr-rtui/gallery.html> — all 24
-   mods previewed from real `--snapshot --demo` frames.
+1. Open <https://shawn111.github.io/herdr-rtui/gallery.html> — all 25
+   mod entries (24 runnable + the converter fixture) previewed
+   from real `--snapshot --demo` frames.
 2. Copy a card's run command and paste it in a terminal.
 
 ### #14 Changelog viewer

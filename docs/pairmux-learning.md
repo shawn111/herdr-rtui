@@ -16,6 +16,16 @@ below would be implemented from scratch against herdr-core's own
 RPC surface. If that ever changes, the MIT notice must travel
 with the borrowed code.
 
+**Credit status: done.** pairmux is credited in README.md
+(inspiration/credits, with link to this note), in
+docs/user-guide.md Credits, and in AGENTS.md's credit list.
+Nothing below is implemented yet: items 1–9 are **proposals**,
+not shipped features and not commitments — each needs its own
+issue, small PR, self-review/verify-real evidence, and
+`ready-to-review` before it can be claimed. Where this note
+says "herdr-rtui today", that is the 2026-12-12 state; re-check
+against the user guide before filing.
+
 ## What pairmux does (in our words)
 
 pairmux gives AI coding agents real, persistent terminals instead
@@ -35,7 +45,7 @@ loop, installable into many agent tools, plus an MCP server, a
 `doctor` environment probe, and a watch dashboard showing which
 terminals need a human.
 
-## Ideas worth adopting in herdr-rtui
+## Ideas worth adopting in herdr-rtui (proposals, none shipped)
 
 Ordered by fit with what herdr-rtui already is — a human-facing
 TUI over herdr-core, not an agent CLI. Each item says what we

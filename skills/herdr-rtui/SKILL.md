@@ -99,7 +99,11 @@ reported in `--check`, fall back to rounded; colors via
 `colors.border` / `colors.border_focus`, focus defaults to accent),
 `show_tab_bar` / `show_status_bar` (Zellij-style top tab bar /
 bottom mode-help bar, default true; CLI `--no-tab-bar` /
-`--no-status-bar`). Adjacent panes share border lines with tee
+`--no-status-bar`), `main_split` (0 = one-line mod strip default,
+15-80 = mod pane % of main height, 100 = mod fills main; `{`/`}`
+resize), `layout_version` (written by resize persistence),
+`auto_launch_hc` (default true; CLI `--no-auto-launch`), `hc_path`.
+`sidebar_width` clamps 16-60 (default 22). Adjacent panes share border lines with tee
 junctions (`├┤┬┴┼`) when gap/padding are 0.
 Config style follows herdr-app: snake_case settings keys, colors
 token map, scoped keys.json, themes/layouts/mods dirs; `layout`,
@@ -131,7 +135,10 @@ export default v_flex([text(source()), table([["terminal","detail"],
 - Hotkeys: `export const hotkeys = {"prefix+q":"quit"}` or
   `hotkey(key, action)` from `"herdr"`. Host actions: `quit`,
   `refresh`, `select_next`, `select_prev`, `select_index:<n>`,
-  `focus`, `unfocus`, `toggle_sidebar`, `help`, `reload_config`.
+  `focus`, `unfocus`, `toggle_sidebar`, `help`, `reload_config`,
+  `report_issue`, `new_tab`, `tab_next`, `tab_prev`,
+  `tab_select:<n>`, `close_tab`, `split_vertical`,
+  `split_horizontal`, `new_terminal`.
   Any other name is a mod action: register it with
   `action(name, fn)` from `"herdr"`; `button(label, name)` clicks
   and hotkeys bound to `name` dispatch to `fn(event, cx)`.
@@ -153,7 +160,7 @@ export default v_flex([text(source()), table([["terminal","detail"],
   64 KiB read/diff caps. Compat `readTextFile(path)` resolves
   through the same guard; `watchFolder` unsupported. Viewer:
   `mods/files-diff/mod.js` (click select, `prefix+d` toggle).
-- Examples: `mods/README.md` indexes 24 mods (23 runnable + converter
+- Examples: `mods/README.md` indexes 25 mods (24 runnable + converter
   fixture). Verify any mod
   with `herdr-rtui --check --demo --no-config --mod <path>`.
 

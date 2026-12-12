@@ -144,6 +144,13 @@ pub struct HerdrEntry {
     /// labels file/git bindings as process cwd instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Agent/program status (`working`/`blocked`/`idle`/…),
+    /// when the hc record carries one (#74).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Owning machine name for a terminal, when known (#71).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 impl HerdrEntry {
@@ -154,6 +161,8 @@ impl HerdrEntry {
             address: String::new(),
             output: Vec::new(),
             cwd: None,
+            status: None,
+            machine: None,
         }
     }
 }
@@ -178,6 +187,10 @@ pub struct HerdrData {
     /// Address of the sidebar-selected terminal, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<String>,
+    /// Address/name of the sidebar-selected machine, if any
+    /// (#71; `herdr.selectedMachine()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_machine: Option<String>,
     /// Whether the selected terminal's pane has keyboard focus.
     #[serde(default, skip_serializing_if = "is_false")]
     pub focused: bool,
@@ -421,18 +434,266 @@ pub enum HostEffect {
     OpenUrl(String),
 }
 
-/// Validate a mod-requested URL: https only, a real host, no
-/// whitespace/control characters (no shell/escape smuggling).
+/// Validate a mod-requested URL before the host hands it to an
+/// OS opener (#87). Allowlist, not blocklist: https only, a real
+/// host, ASCII only, and only characters that are safe unencoded
+/// in a URL *and* inert in every shell. Shell metacharacters and
+/// quoting/escape characters (`&` outside the query, `| ^ < > " '
+/// \` $ ; ( ) { } [ ]` outside an IPv6 host, `\`, `!`, `*`,
+/// whitespace, control, non-ASCII) are rejected — a mod that
+/// needs them percent-encodes them, as the prefilled report-issue
+/// URL does (`?title=%5Bbug%5D...&body=...%0A...`: `&`/`=` are
+/// allowed as query separators, `%` only as a valid `%XX`).
+/// This is defence in depth: the opener itself never uses a
+/// shell (see `open_url_command`), so even a validator miss
+/// cannot become command injection.
 pub fn validate_open_url(url: &str) -> Result<(), String> {
     let rest = url.strip_prefix("https://")
         .ok_or_else(|| "openUrl: only https:// URLs are allowed".to_string())?;
-    if url.len() > 8192 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("openUrl: URL too long or contains whitespace/control".into());
+    if url.len() > 8192 || !url.is_ascii() {
+        return Err("openUrl: URL too long or not ASCII (percent-encode it)".into());
     }
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or("");
-    if host.is_empty() || !host.contains('.') && host != "localhost" {
-        return Err("openUrl: URL has no valid host".into());
+    // Authority is up to the first path/query/fragment delimiter.
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(auth_end);
+    // No userinfo: `https://github.com@evil.example/` must not
+    // look like github.com to a reader (or a log).
+    if authority.contains('@') {
+        return Err("openUrl: userinfo (@) in URL authority is not allowed".into());
+    }
+    validate_open_host(authority)?;
+    // Tail: path [?query] [#fragment]. `&`/`=` only separate
+    // query pairs; in a path/fragment they are exactly the
+    // `.../&calc` / `...#&calc` injection shape (#87).
+    let (before_fragment, fragment) = match tail.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (tail, None),
+    };
+    let (path, query) = match before_fragment.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (before_fragment, None),
+    };
+    validate_url_part(path, false)?;
+    if let Some(q) = query {
+        validate_url_part(q, true)?;
+    }
+    if let Some(f) = fragment {
+        if f.contains('#') {
+            return Err("openUrl: URL has more than one #".into());
+        }
+        validate_url_part(f, false)?;
     }
     Ok(())
+}
+
+/// Host[:port] or [IPv6][:port]: dotted labels of
+/// alphanumerics/hyphens (or `localhost`), numeric port.
+fn validate_open_host(authority: &str) -> Result<(), String> {
+    let err = || "openUrl: URL has no valid host".to_string();
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (ip, after) = rest.split_once(']').ok_or_else(err)?;
+        // IPv6 literal: hex, colons, and dots (v4 tail) only,
+        // and it must contain a colon.
+        if !ip.contains(':')
+            || !ip.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return Err(err());
+        }
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(err());
+        };
+        (ip, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if let Some(port) = port {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u32>().map(|p| p == 0 || p > 65535).unwrap_or(true)
+        {
+            return Err(err());
+        }
+    }
+    if authority.starts_with('[') {
+        return Ok(()); // IPv6 literal checked above
+    }
+    if host == "localhost" {
+        return Ok(());
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let valid_label = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if labels.len() < 2
+        || !labels.iter().all(|l| valid_label(l))
+        || labels.last().map(|t| t.len() < 2 || !t.bytes().all(|b| b.is_ascii_alphabetic()))
+            .unwrap_or(true)
+    {
+        return Err(err());
+    }
+    Ok(())
+}
+
+/// One URL part (path, query, or fragment): unreserved +
+/// `/ : @ , +` (plus `& =` in the query only), `%` solely as a
+/// valid hex triplet, never `%00`. Everything else — shell
+/// metacharacters, quotes, backslash, brackets, whitespace,
+/// control — is rejected; percent-encode it instead.
+fn validate_url_part(part: &str, is_query: bool) -> Result<(), String> {
+    let bytes = part.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
+            | b'-' | b'.' | b'_' | b'~' | b'/' | b':' | b'@' | b',' | b'+' => i += 1,
+            b'&' | b'=' if is_query => i += 1,
+            b'%' => {
+                let hex = bytes.get(i + 1..i + 3).ok_or_else(|| {
+                    "openUrl: % must be followed by two hex digits".to_string()
+                })?;
+                if !hex.iter().all(|h| h.is_ascii_hexdigit()) || hex == b"00" {
+                    return Err("openUrl: % must be a valid %XX (not %00)".into());
+                }
+                i += 3;
+            }
+            _ => {
+                return Err(format!(
+                    "openUrl: character {:?} is not allowed unencoded (percent-encode it)",
+                    b as char
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The OS opener command for a validated URL, as a pure
+/// (program, argv) pair so every platform's shape is unit
+/// testable on any OS (#87). Never a shell: on Windows this is
+/// `rundll32.exe url.dll,FileProtocolHandler <url>`, NOT
+/// `cmd /C start <url>` — cmd re-parses its command line, so a
+/// URL containing `&`/`^`/`%VAR%` was an injection shape even
+/// though Rust passed it as one argv element. rundll32 receives
+/// the URL as a single argument; the validator additionally
+/// guarantees it contains no space, quote, or backslash, so
+/// Windows argv quoting cannot split it. `override_cmd`
+/// (`$HERDR_RTUI_OPEN_CMD`, tests/headless) wins when non-empty.
+/// UNVERIFIED on real Windows: rundll32/FileProtocolHandler is
+/// the long-standing shell-free opener, but no Windows run has
+/// confirmed it here yet.
+pub fn open_url_command(
+    os: &str,
+    url: &str,
+    override_cmd: Option<&str>,
+) -> (String, Vec<String>) {
+    if let Some(cmd) = override_cmd.filter(|c| !c.is_empty()) {
+        return (cmd.to_string(), vec![url.to_string()]);
+    }
+    match os {
+        "windows" => (
+            "rundll32.exe".to_string(),
+            vec!["url.dll,FileProtocolHandler".to_string(), url.to_string()],
+        ),
+        "macos" => ("open".to_string(), vec![url.to_string()]),
+        _ => ("xdg-open".to_string(), vec![url.to_string()]),
+    }
+}
+
+#[cfg(test)]
+mod open_url_tests {
+    use super::{open_url_command, validate_open_url};
+
+    #[test]
+    fn accepts_normal_and_prefilled_issue_urls() {
+        for url in [
+            "https://example.com/",
+            "https://example.com/path/to-page_1.2~x",
+            "https://sub.example.co.uk:8443/a/b?x=1&y=two+words#frag",
+            "https://localhost:3000/x",
+            "https://[::1]:8443/x",
+            // The exact shape report_issue_url() builds: & as a
+            // query separator, everything else percent-encoded.
+            "https://github.com/shawn111/herdr-rtui/issues/new?title=%5Bbug%5D%20herdr-rtui%200.2.7%3A%20&body=%23%23%20What%20happened%0A%0A%3C%21--%20x%20--%3E%0A-%20terminals%3A%203%20%C2%B7%20machines%3A%201%0A",
+        ] {
+            assert!(validate_open_url(url).is_ok(),
+                    "{url}: {:?}", validate_open_url(url));
+        }
+    }
+
+    #[test]
+    fn rejects_shell_injection_shapes() {
+        for url in [
+            // cmd /C start separators & escapes (#87)
+            "https://example.com/&calc.exe",
+            "https://example.com/?x=1^&calc.exe",
+            "https://example.com/%PATH%",
+            "https://example.com/?x=%0A&y=1|calc",
+            "https://example.com/#&calc",
+            "https://example.com/x;calc",
+            "https://example.com/$(calc)",
+            "https://example.com/`calc`",
+            // quotes / whitespace / control / backslash
+            "https://example.com/\"&calc&\"",
+            "https://example.com/'calc'",
+            "https://exa mple.com/",
+            "https://example.com/x\ty",
+            "https://example.com/x\ny",
+            "https://example.com\\@evil.example/",
+            "https://example.com/<script>",
+            "https://example.com/{x}",
+            "https://example.com/(x)",
+            "https://example.com/x!",
+            "https://example.com/x*",
+            // bad percent-encoding
+            "https://example.com/%zz",
+            "https://example.com/%2",
+            "https://example.com/%",
+            "https://example.com/%00",
+            // scheme / host tricks
+            "http://example.com/",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://github.com@evil.example/",
+            "https://example/",
+            "https://exa_mple.com/",
+            "https://-example.com/",
+            "https://example.com:99999/",
+            "https://example.com:abc/",
+            "https:///path",
+            // non-ASCII must be percent-encoded / punycode
+            "https://example.com/café",
+            "https://exämple.com/",
+        ] {
+            assert!(validate_open_url(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn opener_never_uses_a_shell() {
+        let url = "https://github.com/a/b/issues/new?title=x&body=y%0A";
+        let (prog, args) = open_url_command("windows", url, None);
+        assert_eq!(prog, "rundll32.exe");
+        assert_eq!(args, ["url.dll,FileProtocolHandler", url]);
+        assert_ne!(prog, "cmd");
+        assert_eq!(open_url_command("macos", url, None),
+                   ("open".into(), vec![url.into()]));
+        assert_eq!(open_url_command("linux", url, None),
+                   ("xdg-open".into(), vec![url.into()]));
+        // Test/headless override wins on every OS; empty = unset.
+        assert_eq!(open_url_command("windows", url, Some("/tmp/fake-opener")),
+                   ("/tmp/fake-opener".into(), vec![url.into()]));
+        assert_eq!(open_url_command("windows", url, Some("")).0, "rundll32.exe");
+    }
 }

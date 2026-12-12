@@ -249,6 +249,7 @@ Top unsupported (mods affected, of 160): `.rounded()` 125,
 `exec()` 58, `.opacity()` 54, `.on_size_change()` 53,
 `notify()` 49, `.relative()` 48, `.absolute()` 46.
 
-Agent recipe: `docs/convert-recipe.md` +
-`skills/convert-mod/SKILL.md`. Before/after screenshot:
-`assets/convert-before-after.png`.
+Agent recipe: [convert-recipe.md](convert-recipe.md) +
+[`skills/convert-mod/SKILL.md`](../skills/convert-mod/SKILL.md).
+Before/after screenshot:
+![convert before/after](../assets/convert-before-after.png)

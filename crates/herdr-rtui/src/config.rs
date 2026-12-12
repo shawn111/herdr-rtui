@@ -24,8 +24,10 @@
 //! - `layouts/<name>.json` — whole-window tree; its root look
 //!   (theme/colors/font) cascades over settings.json. rtui reads
 //!   only the root look + which mods the layout references.
-//! - `mods/<name>/main.js` + `mod.json` (`place`, `size`,
+//! - `mods/<name>/mod.js` (rtui) or `mods/<name>/main.js`
+//!   (herdr-app style) + `mod.json` (`place`, `size`,
 //!   `focusable`, `palette`, `link_handlers`, `overlay`).
+//!   When both entry files exist, `mod.js` wins (#75).
 //!
 //! Legacy herdr (herdrdev/herdr, the TUI) verified separately:
 //! `~/.config/herdr/config.toml`, `[keys]` with a tmux-like prefix
@@ -64,13 +66,26 @@ pub fn exe_dir() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
+/// Mod entry files, in precedence order (#75): rtui mods use
+/// `mod.js`, herdr-app-style installed mods use `main.js`.
+/// Discovery, named resolution, and `--install-mod` all accept
+/// both; when a directory has both, `mod.js` wins.
+pub const MOD_ENTRIES: [&str; 2] = ["mod.js", "main.js"];
+
+/// First existing entry file in a mod directory, if any.
+pub fn mod_entry(dir: &Path) -> Option<PathBuf> {
+    MOD_ENTRIES
+        .iter()
+        .map(|entry| dir.join(entry))
+        .find(|p| p.is_file())
+}
+
 /// Candidate files for a bundled/installed mod by name, in
 /// order: cwd checkout (`mods/<name>/`), next to the binary
 /// (`<exe_dir>/mods/<name>/`, the npm/archive layout), one level
 /// up (`<exe_dir>/../mods/<name>/`, e.g. `bin/` + `mods/`
 /// siblings), then the config homes (rtui home wins). Both
-/// entry names are tried: shipped mods use `mod.js`, installed
-/// herdr-app-style mods use `main.js`.
+/// entry names are tried per root, `mod.js` first.
 pub fn named_mod_candidates(
     name: &str,
     cwd: &Path,
@@ -89,7 +104,7 @@ pub fn named_mod_candidates(
     roots.push(app_home.to_path_buf());
     let mut out: Vec<PathBuf> = Vec::new();
     for root in roots {
-        for entry in ["mod.js", "main.js"] {
+        for entry in MOD_ENTRIES {
             let cand = root.join("mods").join(name).join(entry);
             if !out.contains(&cand) {
                 out.push(cand);
@@ -268,6 +283,11 @@ pub fn builtin_prefix_action(
         "n" if !chord.shift => Some(Action::TabNext),
         "p" if !chord.shift => Some(Action::TabPrev),
         "x" => Some(Action::CloseTab),
+        // #49: the demo pane advertises Ctrl+B i (report issue)
+        // with every mod, so it must work built-in too — a mod
+        // or keys.json binding for prefix+i still wins (this is
+        // only consulted when nothing else binds the chord).
+        "i" if !chord.shift => Some(Action::ReportIssue),
         "v" if !chord.shift => Some(Action::SplitVertical),
         "-" if !chord.shift => Some(Action::SplitHorizontal),
         k if !chord.shift
@@ -798,14 +818,16 @@ fn discover_mods(home: &Path) -> Vec<ModInfo> {
         if name.starts_with('.') {
             continue;
         }
-        let main = dir.join("main.js");
+        // #75: a mod.js-only installed mod must not be
+        // silently ignored; mod.js wins over main.js.
+        let main = mod_entry(&dir);
         let manifest = dir.join("mod.json");
-        if !main.is_file() && !manifest.is_file() {
+        if main.is_none() && !manifest.is_file() {
             continue;
         }
         let mut info = ModInfo {
             name,
-            main: main.is_file().then_some(main),
+            main,
             dir: dir.clone(),
             ..Default::default()
         };
@@ -822,6 +844,218 @@ fn discover_mods(home: &Path) -> Vec<ModInfo> {
         out.push(info);
     }
     out
+}
+
+/// A mod installed by `--install-mod` (#75).
+#[derive(Debug, Clone)]
+pub struct InstalledMod {
+    pub name: String,
+    pub entry: PathBuf,
+}
+
+/// Mod names become a directory under `<rtui_home>/mods/`, so
+/// they must be one safe path component.
+fn valid_mod_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Copy a mod directory tree (regular files/dirs only; hidden
+/// entries skipped, symlinks refused so an install cannot
+/// pull files from outside the source tree).
+fn copy_mod_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    let entries =
+        std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        let meta = std::fs::symlink_metadata(&from)
+            .map_err(|e| format!("{}: {e}", from.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "{}: symlinks are not installed; copy the real file into the mod directory",
+                from.display()
+            ));
+        }
+        if meta.is_dir() {
+            copy_mod_tree(&from, &to)?;
+        } else if meta.is_file() {
+            std::fs::copy(&from, &to)
+                .map_err(|e| format!("{} -> {}: {e}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Install a mod into `<rtui_home>/mods/<name>/` (#75).
+///
+/// `src` is a mod directory (containing `mod.js` or
+/// `main.js`, plus any helper files / `mod.json`), a single
+/// `.js` file (installed as `mods/<stem>/mod.js`, or under
+/// its parent directory's name for `mod.js`/`main.js`), or a
+/// bare bundled/installed mod name resolved like `--mod`.
+/// The entry is validated by `validate` (the caller loads it)
+/// and `mod.json` must parse, before anything is copied.
+/// An existing install is refused unless `force`.
+pub fn install_mod(
+    cfg: &Config,
+    src: &Path,
+    force: bool,
+    validate: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<InstalledMod, String> {
+    // Resolve the source: existing path, else bare name.
+    let resolved: PathBuf = if src.exists() {
+        src.to_path_buf()
+    } else if src.components().count() == 1 && src.extension().is_none() {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        resolve_named_mod(
+            &src.to_string_lossy(),
+            &cwd,
+            exe_dir().as_deref(),
+            &cfg.rtui_home,
+            &cfg.app_home,
+        )
+        .ok_or_else(|| {
+            format!(
+                "mod {src:?} not found: no such path and no bundled/installed mod with that name"
+            )
+        })?
+    } else {
+        return Err(format!("{}: not found", src.display()));
+    };
+
+    // (name, source dir to copy or None for a single file,
+    // entry file to validate, entry file name to install as)
+    let (name, copy_dir, entry_src, entry_name): (
+        String,
+        Option<PathBuf>,
+        PathBuf,
+        String,
+    ) = if resolved.is_dir() {
+        let entry = mod_entry(&resolved).ok_or_else(|| {
+            format!(
+                "{}: no mod.js or main.js in this directory — not a mod",
+                resolved.display()
+            )
+        })?;
+        let name = resolved
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let entry_name = entry
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "mod.js".into());
+        (name, Some(resolved.clone()), entry, entry_name)
+    } else if resolved.is_file()
+        && resolved.extension().is_some_and(|e| e == "js")
+    {
+        let stem = resolved
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if MOD_ENTRIES.contains(&resolved.file_name().unwrap_or_default().to_string_lossy().as_ref())
+        {
+            // .../<name>/mod.js: install the whole directory
+            // (helpers + mod.json ride along).
+            let dir = resolved.parent().map(Path::to_path_buf).ok_or_else(|| {
+                format!("{}: no parent directory", resolved.display())
+            })?;
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let entry_name = resolved
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "mod.js".into());
+            (name, Some(dir), resolved.clone(), entry_name)
+        } else {
+            (stem, None, resolved.clone(), "mod.js".into())
+        }
+    } else {
+        return Err(format!(
+            "{}: expected a mod directory or a .js file",
+            resolved.display()
+        ));
+    };
+
+    if !valid_mod_name(&name) {
+        return Err(format!(
+            "invalid mod name {name:?} (allowed: [A-Za-z0-9][A-Za-z0-9._-]*, max 64)"
+        ));
+    }
+    // Validate before copying: entry loads, manifest parses.
+    let entry_text = std::fs::read_to_string(&entry_src)
+        .map_err(|e| format!("{}: {e}", entry_src.display()))?;
+    if entry_text.trim().is_empty() {
+        return Err(format!("{}: empty mod file", entry_src.display()));
+    }
+    if let Some(dir) = &copy_dir {
+        let manifest = dir.join("mod.json");
+        if manifest.is_file() {
+            let text = std::fs::read_to_string(&manifest)
+                .map_err(|e| format!("{}: {e}", manifest.display()))?;
+            serde_json::from_str::<Value>(&text)
+                .map_err(|e| format!("{}: invalid mod.json: {e}", manifest.display()))?;
+        }
+    }
+    validate(&entry_src)
+        .map_err(|e| format!("{}: mod does not load: {e}", entry_src.display()))?;
+
+    let dest = cfg.rtui_home.join("mods").join(&name);
+    if let Some(dir) = &copy_dir {
+        let same = std::fs::canonicalize(dir).ok()
+            == std::fs::canonicalize(&dest).ok()
+            && dest.exists();
+        if same {
+            return Err(format!(
+                "mod {name:?} is already installed at {}",
+                dest.display()
+            ));
+        }
+    }
+    if dest.exists() && !force {
+        return Err(format!(
+            "mod {name:?} already installed at {} — re-run with --force to replace it",
+            dest.display()
+        ));
+    }
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest)
+            .map_err(|e| format!("{}: {e}", dest.display()))?;
+    }
+    let install_result = (|| -> Result<(), String> {
+        match &copy_dir {
+            Some(dir) => copy_mod_tree(dir, &dest),
+            None => {
+                std::fs::create_dir_all(&dest)
+                    .map_err(|e| format!("{}: {e}", dest.display()))?;
+                std::fs::copy(&entry_src, dest.join(&entry_name)).map_err(|e| {
+                    format!("{} -> {}: {e}", entry_src.display(), dest.display())
+                })?;
+                Ok(())
+            }
+        }
+    })();
+    if let Err(e) = install_result {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(e);
+    }
+    Ok(InstalledMod {
+        entry: dest.join(&entry_name),
+        name,
+    })
 }
 
 impl Config {
@@ -1160,7 +1394,7 @@ impl Config {
             self.apply_colors(colors);
         }
         if let Some(m) = settings.get("mod").and_then(|v| v.as_str()) {
-            // Name (mods/<name>/main.js) or path.
+            // Name (mods/<name>/mod.js or main.js) or path.
             let as_path = PathBuf::from(m);
             self.default_mod = Some(if as_path.extension().is_some() {
                 as_path
@@ -1180,7 +1414,7 @@ impl Config {
                     &self.app_home,
                 )
                 .unwrap_or_else(|| {
-                    self.rtui_home.join("mods").join(m).join("main.js")
+                    self.rtui_home.join("mods").join(m).join("mod.js")
                 })
             });
         }
@@ -1516,7 +1750,7 @@ impl Config {
         let _ = writeln!(out, "mods discovered ({}):", self.mods.len());
         for m in &self.mods {
             let _ = writeln!(out, 
-                "  {} ({}) place={} focusable={} main={}{}",
+                "  {} ({}) place={} focusable={} entry={}{}",
                 m.name,
                 m.dir.display(),
                 m.place.as_deref().unwrap_or("-"),
@@ -2039,6 +2273,87 @@ mod tests {
             Some(cwd.join("mods/example/mod.js"))
         );
     }
+
+    #[test]
+    fn discover_mod_js_only_and_precedence() {
+        // #75: mod.js-only installed mod is discovered (was
+        // silently ignored); mod.js beats main.js in one dir.
+        let dir = tmp("discover-mod-js");
+        let rtui = dir.join("rtui");
+        write(&rtui.join("mods/only-mod/mod.js"), "export default {}");
+        write(&rtui.join("mods/both/mod.js"), "export default {}");
+        write(&rtui.join("mods/both/main.js"), "export default {}");
+        write(&rtui.join("mods/legacy/main.js"), "export default {}");
+        let cfg = Config::load(&Overrides {
+            app_home: Some(dir.join("app")),
+            rtui_home: Some(rtui.clone()),
+            ..Default::default()
+        });
+        let entry = |name: &str| {
+            cfg.mods.iter().find(|m| m.name == name)
+                .and_then(|m| m.main.clone())
+        };
+        assert_eq!(entry("only-mod"), Some(rtui.join("mods/only-mod/mod.js")));
+        assert_eq!(entry("both"), Some(rtui.join("mods/both/mod.js")));
+        assert_eq!(entry("legacy"), Some(rtui.join("mods/legacy/main.js")));
+        // First docked discovered mod becomes the default.
+        assert!(cfg.default_mod.is_some(), "{:?}", cfg.default_mod);
+    }
+
+    #[test]
+    fn install_mod_dir_file_force_and_validation() {
+        // #75: install copies to rtui home, refuses overwrite
+        // without --force, validates before copying.
+        let dir = tmp("install-mod");
+        let rtui = dir.join("rtui");
+        let cfg = Config::load(&Overrides {
+            app_home: Some(dir.join("app")),
+            rtui_home: Some(rtui.clone()),
+            ..Default::default()
+        });
+        let ok = |_: &Path| Ok(());
+        // Directory with mod.js only (+ helper + manifest).
+        write(&dir.join("src/hello/mod.js"), "export default {}");
+        write(&dir.join("src/hello/helper.js"), "export const x = 1;");
+        write(&dir.join("src/hello/mod.json"), r#"{"place":"right"}"#);
+        let installed = install_mod(&cfg, &dir.join("src/hello"), false, &ok).unwrap();
+        assert_eq!(installed.name, "hello");
+        assert_eq!(installed.entry, rtui.join("mods/hello/mod.js"));
+        assert!(rtui.join("mods/hello/helper.js").is_file());
+        assert!(rtui.join("mods/hello/mod.json").is_file());
+        // Installed mod is discovered by a fresh load.
+        let cfg2 = Config::load(&Overrides {
+            app_home: Some(dir.join("app")),
+            rtui_home: Some(rtui.clone()),
+            ..Default::default()
+        });
+        assert!(cfg2.mods.iter().any(|m| m.name == "hello"
+            && m.main.as_deref() == Some(rtui.join("mods/hello/mod.js").as_path())));
+        // Overwrite refused, then --force replaces.
+        let err = install_mod(&cfg, &dir.join("src/hello"), false, &ok).unwrap_err();
+        assert!(err.contains("--force"), "{err}");
+        install_mod(&cfg, &dir.join("src/hello"), true, &ok).unwrap();
+        // Single .js file installs as mods/<stem>/mod.js.
+        write(&dir.join("solo.js"), "export default {}");
+        let installed = install_mod(&cfg, &dir.join("solo.js"), false, &ok).unwrap();
+        assert_eq!(installed.entry, rtui.join("mods/solo/mod.js"));
+        // main.js-only directory installs too.
+        write(&dir.join("src/legacy/main.js"), "export default {}");
+        let installed = install_mod(&cfg, &dir.join("src/legacy"), false, &ok).unwrap();
+        assert_eq!(installed.entry, rtui.join("mods/legacy/main.js"));
+        // Validation failure / bad manifest / no entry: no copy.
+        write(&dir.join("src/broken/mod.js"), "export default {}");
+        let bad = |_: &Path| Err("syntax error".to_string());
+        assert!(install_mod(&cfg, &dir.join("src/broken"), false, &bad).is_err());
+        assert!(!rtui.join("mods/broken").exists());
+        write(&dir.join("src/badjson/mod.js"), "export default {}");
+        write(&dir.join("src/badjson/mod.json"), "{nope");
+        assert!(install_mod(&cfg, &dir.join("src/badjson"), false, &ok).is_err());
+        assert!(!rtui.join("mods/badjson").exists());
+        write(&dir.join("src/empty/readme.txt"), "hi");
+        assert!(install_mod(&cfg, &dir.join("src/empty"), false, &ok).is_err());
+        assert!(install_mod(&cfg, Path::new("no-such-mod-xyz"), false, &ok).is_err());
+    }
     #[test]
     fn new_pane_actions_and_builtin_prefix() {
         // #78: action names + built-in prefix fallback.
@@ -2059,6 +2374,7 @@ mod tests {
             ("prefix+v", Action::SplitVertical),
             ("prefix+minus", Action::SplitHorizontal),
             ("prefix+-", Action::SplitHorizontal),
+            ("prefix+i", Action::ReportIssue),
         ] {
             assert_eq!(
                 builtin_prefix_action(&parse_chord(spec).unwrap(), true, &none),

@@ -2,7 +2,7 @@
 
 For agents (and humans) converting a GPUI herdr-app mod (`main.js`,
 pixel layout) to run in herdr-rtui (Ratatui character cells).
-Companion skill: `skills/convert-mod/SKILL.md`. Evidence:
+Companion skill: [`skills/convert-mod/SKILL.md`](../skills/convert-mod/SKILL.md). Evidence:
 `docs/compat-test-report.md` (160 mods tested 2026-12-12:
 24 shipped + 136 external; originals snapshot 143/160,
 converted outputs snapshot 144/160).

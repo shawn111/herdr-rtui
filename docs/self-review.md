@@ -8,6 +8,15 @@ only partially fixed. Unit tests passed through all of it. The missing
 step was a **real run, looked at with fresh eyes, before calling it
 done**. This flow makes that step mechanical and repeatable.
 
+Credit where due: the shape of this loop — Critic → Evidence → Fix,
+one deterministic gate (`scripts/verify-real.sh`) before anyone may
+claim done, evidence per claim, and anything unrun labelled
+`UNVERIFIED:` — was suggested by
+[Gemini](https://gemini.google.com/) (Google) in conversation, then
+adapted to this repo's real paths (`HC_SOCKET`, QuickJS/no-QuickJS,
+labelled demo). Thank you, Gemini, for insisting "looks done" is
+not done.
+
 ## The loop
 
 Run it on every PR, before every release, and after any live bug
@@ -19,10 +28,19 @@ python3 scripts/self-review.py --build        # real run + nonsense checks
 python3 scripts/self-review.py --json         # machine-readable
 ```
 
-`verify-real.sh` gates what self-review alone didn't: stub markers
-in production code, both test suites (QuickJS and no-QuickJS),
-`HC_SOCKET=<missing> --check` failing nonzero instead of passing on
-demo data, a labelled demo snapshot, then self-review itself. After
+`verify-real.sh` gates what self-review alone didn't, in order:
+stub markers in production code (`todo!`/`unimplemented!`/TODO/
+FIXME outside the documented intentional stubs), `cargo test
+--workspace`, a fresh `cargo build --workspace` (so a stale
+binary cannot fake-pass), `HC_SOCKET=<missing> --check` failing
+nonzero with `check: failed` instead of passing on demo data, a
+labelled demo snapshot, self-review itself, and finally
+`cargo test --workspace --no-default-features` in a separate
+target dir (the no-QuickJS / Termux-prebuilt path). It needs no
+live hc, TTY, or network — which also means it proves nothing
+about live hc; that stays `UNVERIFIED:` until
+`scripts/test-real-hc.sh` is run. Neither script runs in CI yet;
+both are local/manual gates (see review-fix-plan.md P0). After
 the gate, do the critic pass (AGENTS.md): evidence per claim, an
 explicit `UNVERIFIED:` list for anything not run, and a
 self-critique naming what could still be nonsense.
@@ -49,13 +67,14 @@ self-critique naming what could still be nonsense.
 | Check | Nonsense it catches |
 |---|---|
 | `cli/version`, `cli/help`, `cli/unknown-flag` | binary disagrees with Cargo.toml; broken CLI surface |
-| `demo/labelled` | demo/fake data not labelled as demo |
+| `demo/snapshot`, `demo/labelled` | snapshot empty/fails; demo/fake data not labelled as demo |
 | `demo/try-page` | try page claims REAL but spawns `--demo` (or still demo data) |
 | `frame/truncation` | text cut mid-word against a border, no ellipsis |
 | `frame/blank-pane` | default frame mostly blank rows |
 | `frame/ps1-prompt` | input row placeholder instead of shell PS1 ($/#) |
+| `frame/real-tabs` | tab bar is labels only, not real switchable tabs (#97) |
 | `strip/non-blank` | one-line mod strip renders blank |
-| `check/exit`, `check/numbering` | `--check` fails; next-steps numbered 1,1,2,… |
+| `check/exit`, `check/numbering`, `check/bad-color` | `--check` fails; next-steps numbered 1,1,2,…; invalid `colors` value silently accepted instead of reported + nonzero exit |
 | `mods/snapshot` | any mod fails to snapshot or has a blank strip |
 | `docs/version-sync`, `docs/status[*]` | Cargo/npm/README/zh/guide version drift |
 | `docs/stale-claims` | "coming soon" after launch, old version/count claims |
@@ -80,13 +99,15 @@ The script cannot judge everything. Before ready-to-review:
 - **Cast review**: watch it; anything odd found while recording gets
   its own issue with cast link + timestamp.
 
-## Current known nonsense (first run, v0.2.7)
+## Current known nonsense
 
-Found by the script's first real run; fix or accept explicitly:
-
-- Sidebar terminal rows truncate mid-word against the border
-  (`t1 claude working (│`, `t3 shell idle (demo│`) — needs ellipsis.
-- Default demo frame is 19/26 blank interior rows — main pane mostly
-  empty at 100×30.
-- `--check` next-steps numbering is `1, 1, 2, 3, 4`.
-- README history line still says "grew to v0.2.0" (now v0.2.7).
+First run (v0.2.7) found: sidebar rows truncating mid-word,
+19/26 blank interior rows, `--check` numbering `1, 1, 2, 3, 4`,
+and a stale README "grew to v0.2.0" line. All four are fixed:
+re-run 2026-12-12, `python3 scripts/self-review.py --skip-mods`
+reports **19 pass, 0 warn, 0 fail** (truncation pass, 7/26
+blank rows, numbering `[1, 2, 3, 4, 5]`, README at v0.2.7).
+That is demo-frame evidence only — live hc, other platforms,
+and the full mod sweep (`--skip-mods` was used) remain
+`UNVERIFIED:` until run. New nonsense found by a human gets
+listed here with a check added, per the loop above.

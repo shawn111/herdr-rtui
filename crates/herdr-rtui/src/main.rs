@@ -96,6 +96,9 @@ USAGE:
   herdr-rtui [OPTIONS]              run the TUI
   herdr-rtui --check [OPTIONS]      diagnose, no TTY, exit
   herdr-rtui --snapshot [OPTIONS]   one 100x30 frame as text, exit
+  herdr-rtui --install-mod <path|name> [--force]
+                                    install a mod, exit
+  herdr-rtui --list-mods            list installed mods, exit
 
 RUN:
   --mod <path|name> mod.js to render, or a bundled/installed mod
@@ -114,6 +117,22 @@ RUN:
                     else hc on PATH; or "hc_path" in settings)
   --session <name>  hc session name (else $HC_SESSION, else default)
   --socket <path>   hc socket path (else $HC_SOCKET, else search)
+
+MODS:
+  --install-mod <path|name>
+                    install a mod directory (mod.js or
+                    main.js; mod.js wins if both), a single
+                    .js file, or a bundled mod name into
+                    ~/.config/herdr-rtui/mods/<name>/
+                    ($HERDR_RTUI_HOME/mods/<name>/ if set).
+                    Validates the mod loads first; refuses
+                    to overwrite unless --force. Then run
+                    herdr-rtui --mod <name>, or set
+                    "mod": "<name>" in settings.json
+  --force           with --install-mod: replace an existing
+                    install of the same name
+  --list-mods       list discovered mods (rtui + app homes)
+                    with their entry file, and exit
 
 CONFIG:
   --config <path>   settings.json override file (above both homes)
@@ -174,6 +193,8 @@ EXAMPLES:
   herdr-rtui --report-issue                     # bug-report diagnostics + URL
   herdr-rtui --mod mods/changelog/mod.js        # changelog viewer mod
   herdr-rtui --mod mods/files-diff/mod.js       # files + git diff of workdir
+  herdr-rtui --install-mod ./my-mod            # install, then --mod my-mod
+  herdr-rtui --list-mods                       # what is installed
   herdr-rtui --theme ink --session work
   convert-mod herdr-app-mod.js -o converted.js  # audit + convert
 
@@ -201,6 +222,9 @@ struct Args {
     check: bool,
     snapshot: bool,
     report_issue: bool,
+    install_mod: Option<PathBuf>,
+    list_mods: bool,
+    force: bool,
     overrides: config::Overrides,
     /// Resolved after config load.
     cfg: config::Config,
@@ -341,6 +365,9 @@ fn parse_args() -> Result<Option<Args>, String> {
         check: false,
         snapshot: false,
         report_issue: false,
+        install_mod: None,
+        list_mods: false,
+        force: false,
         overrides: config::Overrides::default(),
         cfg: config::Config::default(),
     };
@@ -366,6 +393,13 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--check" => a.check = true,
             "--snapshot" => a.snapshot = true,
             "--report-issue" => a.report_issue = true,
+            "--install-mod" => {
+                a.install_mod = Some(PathBuf::from(
+                    it.next().ok_or("--install-mod needs a path or mod name")?,
+                ));
+            }
+            "--list-mods" => a.list_mods = true,
+            "--force" => a.force = true,
             "--demo" => a.demo = true,
             "--mod" => {
                 a.mod_path = Some(PathBuf::from(it.next().ok_or("--mod needs a path")?));
@@ -421,6 +455,8 @@ fn herdr_data(snap: &hc::Snapshot, app: &App, args: &Args) -> HerdrData {
                 entry.address = e.address.clone();
                 entry.output = e.output.clone();
                 entry.cwd = e.cwd.clone();
+                entry.status = e.status.clone();
+                entry.machine = e.machine.clone();
                 entry
             })
             .collect()
@@ -452,6 +488,7 @@ fn herdr_data(snap: &hc::Snapshot, app: &App, args: &Args) -> HerdrData {
         terminals: entries(&snap.terminals),
         machines: entries(&snap.machines),
         selected: app.selected_address(snap),
+        selected_machine: app.selected_machine_key(snap),
         focused: app.focused(),
         workdir,
         workdir_source,
@@ -539,6 +576,14 @@ struct App {
     tabs: Vec<TabState>,
     active_tab: usize,
     selected: usize,
+    /// Sidebar-selected machine (#71), index into
+    /// `snap.machines`. None = terminal selection mode.
+    /// `m` cycles machines (then back to None), clicking a
+    /// machine row selects it, j/k then move the machine.
+    selected_machine: Option<usize>,
+    /// Filter the sidebar terminal list to the selected
+    /// machine (`f`, #71).
+    machine_filter: bool,
     focus_pane: FocusPane,
     split: Option<SplitPane>,
     /// Line being typed while the PTY pane is focused.
@@ -553,6 +598,8 @@ impl Default for App {
             tabs: vec![TabState::new("main")],
             active_tab: 0,
             selected: 0,
+            selected_machine: None,
+            machine_filter: false,
             focus_pane: FocusPane::Sidebar,
             split: None,
             input: String::new(),
@@ -572,11 +619,13 @@ impl App {
             self.selected = count - 1;
         }
     }
+    #[cfg(test)]
     fn select_next(&mut self, count: usize) {
         if count > 0 {
             self.selected = (self.selected + 1).min(count - 1);
         }
     }
+    #[cfg(test)]
     fn select_prev(&mut self) {
         self.selected = self.selected.saturating_sub(1);
     }
@@ -585,6 +634,103 @@ impl App {
             .get(self.selected)
             .map(|t| t.address.clone())
             .filter(|a| !a.is_empty())
+    }
+    /// Key identifying a machine for filter/copy/spawn:
+    /// its address, else its label's first word (#71).
+    fn machine_key(m: &hc::Entry) -> String {
+        if !m.address.is_empty() {
+            m.address.clone()
+        } else {
+            m.label.split_whitespace().next().unwrap_or("").to_string()
+        }
+    }
+    fn selected_machine_entry<'a>(&self, snap: &'a hc::Snapshot) -> Option<&'a hc::Entry> {
+        self.selected_machine.and_then(|i| snap.machines.get(i))
+    }
+    fn selected_machine_key(&self, snap: &hc::Snapshot) -> Option<String> {
+        self.selected_machine_entry(snap)
+            .map(Self::machine_key)
+            .filter(|k| !k.is_empty())
+    }
+    /// `m`: cycle machine selection None -> 0 -> 1 -> … -> None.
+    fn cycle_machine(&mut self, count: usize) {
+        self.selected_machine = match self.selected_machine {
+            None if count > 0 => Some(0),
+            Some(i) if i + 1 < count => Some(i + 1),
+            _ => None,
+        };
+        if self.selected_machine.is_none() {
+            self.machine_filter = false;
+        }
+    }
+    fn move_machine(&mut self, count: usize, forward: bool) {
+        if let Some(i) = self.selected_machine {
+            self.selected_machine = Some(if forward {
+                (i + 1).min(count.saturating_sub(1))
+            } else {
+                i.saturating_sub(1)
+            });
+        }
+    }
+    /// Terminal indices shown in the sidebar: all, or only
+    /// the selected machine's when the filter is on (#71).
+    /// A terminal belongs to a machine by its `machine`
+    /// field or its `machine/` address prefix.
+    fn visible_terminals(&self, snap: &hc::Snapshot) -> Vec<usize> {
+        let key = if self.machine_filter {
+            self.selected_machine_key(snap)
+        } else {
+            None
+        };
+        snap.terminals
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| match &key {
+                None => true,
+                Some(k) => {
+                    t.machine.as_deref() == Some(k.as_str())
+                        || t.address.starts_with(&format!("{k}/"))
+                }
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+    /// j/k over the visible (filtered) terminal list.
+    fn select_visible(&mut self, snap: &hc::Snapshot, forward: bool) {
+        let visible = self.visible_terminals(snap);
+        if visible.is_empty() {
+            return;
+        }
+        let pos = visible.iter().position(|&i| i == self.selected);
+        self.selected = match (pos, forward) {
+            (Some(p), true) => visible[(p + 1).min(visible.len() - 1)],
+            (Some(p), false) => visible[p.saturating_sub(1)],
+            (None, _) => visible[0],
+        };
+    }
+    /// One-line machine detail for the sidebar/status (#71):
+    /// key, status/detail, how many terminals it owns.
+    fn machine_detail(&self, snap: &hc::Snapshot) -> Option<String> {
+        let m = self.selected_machine_entry(snap)?;
+        let key = Self::machine_key(m);
+        let count = snap
+            .terminals
+            .iter()
+            .filter(|t| {
+                t.machine.as_deref() == Some(key.as_str())
+                    || t.address.starts_with(&format!("{key}/"))
+            })
+            .count();
+        let state = m.status.as_deref().unwrap_or(&m.detail);
+        Some(format!(
+            "machine {key}{} · {count} terminal{}",
+            if state.is_empty() {
+                String::new()
+            } else {
+                format!(" ({state})")
+            },
+            if count == 1 { "" } else { "s" }
+        ))
     }
     fn save_tab(&mut self, snap: &hc::Snapshot) {
         let addr = self.selected_address(snap);
@@ -985,26 +1131,19 @@ fn copy_selection(
 
 /// Open an https URL in the default browser (validated by
 /// ratatui-shell). `$HERDR_RTUI_OPEN_CMD` overrides the opener
-/// (tests / headless); never goes through a shell.
+/// (tests / headless); never goes through a shell — Windows
+/// uses rundll32/FileProtocolHandler, not `cmd /C start`
+/// (#87, see ratatui_shell::open_url_command).
 fn open_url(url: &str) -> Result<(), String> {
     ratatui_shell::validate_open_url(url)?;
-    let mut cmd = if let Ok(opener) = std::env::var("HERDR_RTUI_OPEN_CMD") {
-        let mut c = std::process::Command::new(opener);
-        c.arg(url);
-        c
-    } else if cfg!(target_os = "macos") {
-        let mut c = std::process::Command::new("open");
-        c.arg(url);
-        c
-    } else if cfg!(target_os = "windows") {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", "", url]);
-        c
-    } else {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(url);
-        c
-    };
+    let override_cmd = std::env::var("HERDR_RTUI_OPEN_CMD").ok();
+    let (prog, args) = ratatui_shell::open_url_command(
+        std::env::consts::OS,
+        url,
+        override_cmd.as_deref(),
+    );
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(args);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1081,6 +1220,9 @@ fn demo_new_terminal(snap: &mut hc::Snapshot) -> usize {
             "$ ".into(),
         ],
         cwd: None,
+        status: Some("idle".into()),
+        machine: None,
+        read_error: None,
     });
     snap.terminals.len() - 1
 }
@@ -1158,9 +1300,63 @@ fn refresh_split_output(snap: &mut hc::Snapshot, app: &App) {
     }
 }
 
-/// Fetch the selected terminal's output into the snapshot.
-/// Live: `terminal.read` polling (see hc.rs for why not attach).
-/// Errors land in the pane as a line, never a crash.
+/// True when `output` is a real screen worth keeping, not
+/// one of our own placeholder lines (#74).
+fn has_last_good(output: &[String]) -> bool {
+    output.iter().any(|l| {
+        !l.trim().is_empty() && !l.starts_with("(terminal.read")
+    })
+}
+
+/// Apply one `terminal.read` result (#74): a good read
+/// replaces the screen and clears the error; an empty
+/// (alt-screen) or failed read keeps the last good screen
+/// and records `read_error` for the pane title — never
+/// blank, never freeze. Only with no last good does the
+/// placeholder line show. Returns true if anything changed.
+fn apply_read_result(
+    term: &mut hc::Entry,
+    result: Result<Vec<String>, String>,
+) -> bool {
+    let before = (term.output.clone(), term.read_error.clone());
+    match result {
+        Ok(lines) if !lines.is_empty() => {
+            term.output = lines;
+            term.read_error = None;
+        }
+        Ok(_) => {
+            term.read_error =
+                Some("empty screen (alt-screen?)".into());
+            if !has_last_good(&term.output) {
+                term.output = vec![
+                    "(terminal.read: empty screen — agent TUI may be on the alt-screen; status is in the sidebar)".into(),
+                ];
+            }
+        }
+        Err(e) => {
+            if !has_last_good(&term.output) {
+                term.output = vec![format!("(terminal.read failed: {e})")];
+            }
+            term.read_error = Some(e);
+        }
+    }
+    (term.output.clone(), term.read_error.clone()) != before
+}
+
+/// Poll delay after `failures` consecutive read failures
+/// (#74): 1 s normally, doubling to an 8 s cap, so a hung
+/// agent TUI is not hammered and the UI stays responsive.
+fn read_poll_delay(failures: u32) -> Duration {
+    if failures == 0 {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs((1u64 << failures.min(3)).min(8))
+    }
+}
+
+/// Fetch one terminal's output into the snapshot (sync;
+/// one-shot paths: snapshot/check/selection change).
+/// Live polling in the TUI loop is off-thread (#74).
 /// Returns true if the output changed.
 fn refresh_output(snap: &mut hc::Snapshot, selected: usize) -> bool {
     if !snap.live {
@@ -1173,18 +1369,8 @@ fn refresh_output(snap: &mut hc::Snapshot, selected: usize) -> bool {
         return false;
     }
     let address = term.address.clone();
-    let lines = match hc::read_terminal(snap, &address) {
-        Ok(lines) if lines.is_empty() => vec!["(terminal.read: empty screen)".into()],
-        Ok(lines) => lines,
-        Err(e) => vec![format!("(terminal.read failed: {e})")],
-    };
-    let term = &mut snap.terminals[selected];
-    if term.output == lines {
-        false
-    } else {
-        term.output = lines;
-        true
-    }
+    let result = hc::read_terminal(snap, &address);
+    apply_read_result(&mut snap.terminals[selected], result)
 }
 
 /// Status-bar label for the live-updates feed.
@@ -1194,6 +1380,62 @@ fn events_label<'a>(snap: &hc::Snapshot, feed_state: Option<&'a str>) -> &'a str
     } else {
         feed_state.unwrap_or("events: connecting…")
     }
+}
+
+/// `--install-mod <path|name>` (#75): validate the mod loads,
+/// copy it into the rtui home, and say how to run it.
+fn install_mod_cmd(args: &Args, src: &std::path::Path) -> Result<(), String> {
+    let installed = config::install_mod(&args.cfg, src, args.force, &|entry| {
+        ModWatcher::new_with(entry.to_path_buf(), HerdrData::default()).map(|_| ())
+    })?;
+    print_text(&format!(
+        "installed mod {:?} -> {}\nrun it: herdr-rtui --mod {}\nmake it the default: \"mod\": {:?} in {}/settings.json\nlist installed: herdr-rtui --list-mods",
+        installed.name,
+        installed.entry.display(),
+        installed.name,
+        installed.name,
+        args.cfg.rtui_home.display(),
+    ));
+    Ok(())
+}
+
+/// `--list-mods` (#75): discovered mods in both homes, with
+/// the entry file that will actually load (mod.js wins).
+fn list_mods_cmd(args: &Args) -> Result<(), String> {
+    let mut out = format!(
+        "mods discovered ({}): rtui home {}, app home {}\n",
+        args.cfg.mods.len(),
+        args.cfg.rtui_home.display(),
+        args.cfg.app_home.display(),
+    );
+    if args.cfg.mods.is_empty() {
+        out.push_str(&format!(
+            "  (none — install one: herdr-rtui --install-mod <path|name>, into {}/mods/<name>/)\n",
+            args.cfg.rtui_home.display()
+        ));
+    }
+    for m in &args.cfg.mods {
+        out.push_str(&format!(
+            "  {} entry={} dir={}{}{}\n",
+            m.name,
+            m.main
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "- (no mod.js/main.js)".into()),
+            m.dir.display(),
+            m.place
+                .as_deref()
+                .map(|p| format!(" place={p}"))
+                .unwrap_or_default(),
+            m.manifest_error
+                .as_ref()
+                .map(|e| format!(" error: {e}"))
+                .unwrap_or_default(),
+        ));
+    }
+    print_text(out.trim_end());
+    Ok(())
 }
 
 fn check(args: &Args) -> Result<(), String> {
@@ -1219,19 +1461,29 @@ fn check(args: &Args) -> Result<(), String> {
         "auto-launch: {} (TUI startup only; --check/--snapshot/--demo never launch)",
         if args.cfg.auto_launch_hc { "enabled" } else { "disabled" }
     );
-    if args.cfg.auto_launch_hc {
-        match hc::find_hc_binary(args.cfg.hc_path.as_deref()) {
-            Some(bin) => {
-                let _ = writeln!(out, "auto-launch hc binary: {}", bin.display());
-            }
-            None => {
-                let _ = writeln!(
-                    out,
-                    "auto-launch hc binary: not found (checked hc_path, $HC_BIN, PATH) — install hc or set hc_path"
-                );
-            }
+    // #90: report the hc binary even when auto-launch is off
+    // — "no shell / can't type" is usually exactly this.
+    let hc_binary = hc::find_hc_binary(args.cfg.hc_path.as_deref());
+    match &hc_binary {
+        Some(bin) => {
+            let _ = writeln!(out, "hc binary: {}", bin.display());
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "hc binary: not found (checked hc_path, $HC_BIN, PATH) — install hc (herdr-core), or set \"hc_path\" in settings.json / $HC_BIN to the hc binary"
+            );
         }
     }
+    let _ = writeln!(
+        out,
+        "shell: {}",
+        if snap.live {
+            "real terminal via hc — typing + Enter runs commands"
+        } else {
+            "none (demo data) — typing in the TUI only echoes, no command runs"
+        }
+    );
     let _ = writeln!(out, "hc socket candidates tried:");
     for d in &snap.diagnostic {
         let _ = writeln!(out, "  - {d}");
@@ -1241,6 +1493,15 @@ fn check(args: &Args) -> Result<(), String> {
         let mut step = 1;
         if args.demo {
             let _ = writeln!(out, "  {step}. You passed --demo; re-run without it: herdr-rtui --check");
+            step += 1;
+        }
+        if hc_binary.is_none() {
+            // #90: running the TUI again cannot fix a missing
+            // hc binary — say that first, not last.
+            let _ = writeln!(out, "  {step}. Install hc (herdr-core) so `hc` is on PATH,");
+            let _ = writeln!(out, "     or set \"hc_path\": \"/path/to/hc\" in settings.json");
+            let _ = writeln!(out, "     (or $HC_BIN, or --hc-path <path>). Without hc there");
+            let _ = writeln!(out, "     is no real shell: the TUI can only show demo data.");
             step += 1;
         }
         let _ = writeln!(out, "  {step}. Just run the TUI: herdr-rtui");
@@ -1695,16 +1956,60 @@ fn resize_hit(geo: &Geometry, cfg: &config::Config, x: u16, y: u16) -> Option<Re
     None
 }
 
+/// One sidebar row (#71): terminals (filtered), then the
+/// machines header, selectable machine rows, and the
+/// selected machine's detail/action hints. Draw and click
+/// hit-testing share this list so rows never drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarRow {
+    FilterHeader,
+    Terminal(usize),
+    EmptyFilter,
+    MachineHeader,
+    Machine(usize),
+    MachineDetail,
+    MachineActions,
+}
+
+fn sidebar_rows(snap: &hc::Snapshot, app: &App) -> Vec<SidebarRow> {
+    let mut rows = Vec::new();
+    if app.machine_filter && app.selected_machine.is_some() {
+        rows.push(SidebarRow::FilterHeader);
+    }
+    let visible = app.visible_terminals(snap);
+    if visible.is_empty() && app.machine_filter {
+        rows.push(SidebarRow::EmptyFilter);
+    }
+    rows.extend(visible.into_iter().map(SidebarRow::Terminal));
+    if !snap.machines.is_empty() {
+        rows.push(SidebarRow::MachineHeader);
+        rows.extend((0..snap.machines.len()).map(SidebarRow::Machine));
+        if app.selected_machine.is_some() {
+            rows.push(SidebarRow::MachineDetail);
+            rows.push(SidebarRow::MachineActions);
+        }
+    }
+    rows
+}
+
+/// What a sidebar click selected (#71).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarHit {
+    Terminal(usize),
+    Machine(usize),
+}
+
 /// Which pane a click focuses, and (sidebar only) which
-/// terminal row it selects. Output pane -> PTY focus, mod
-/// area -> mod focus, sidebar -> sidebar focus + selection.
+/// row it selects. Output pane -> PTY focus, mod area ->
+/// mod focus, sidebar terminal row -> select + PTY focus,
+/// machine row -> select machine + sidebar focus (#71).
 fn pane_at(
     geo: &Geometry,
     cfg: &config::Config,
     x: u16,
     y: u16,
-    terminal_count: usize,
-) -> Option<(FocusPane, Option<usize>)> {
+    rows: &[SidebarRow],
+) -> Option<(FocusPane, Option<SidebarHit>)> {
     let inside = |r: ratatui::layout::Rect| {
         x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
     };
@@ -1720,15 +2025,23 @@ fn pane_at(
         return Some((FocusPane::Mod, None));
     }
     if cfg.sidebar_visible && geo.sidebar.width > 0 && inside(geo.sidebar) {
-        // First terminal row sits below the top border.
+        // First sidebar row sits below the top border.
+        // Padding shifts rows in draw; clicks use the same
+        // inner offset (border + vertical padding is 0).
         let row = y.saturating_sub(geo.sidebar.y + 1) as usize;
         // Clicking a terminal row selects it AND focuses its
         // terminal pane, so typing works immediately (#68).
-        // Clicking elsewhere in the sidebar keeps sidebar focus.
-        if row < terminal_count {
-            return Some((FocusPane::Pane, Some(row)));
-        }
-        return Some((FocusPane::Sidebar, None));
+        // Clicking a machine row selects the machine (#71).
+        // Clicking elsewhere keeps sidebar focus.
+        return Some(match rows.get(row) {
+            Some(SidebarRow::Terminal(i)) => {
+                (FocusPane::Pane, Some(SidebarHit::Terminal(*i)))
+            }
+            Some(SidebarRow::Machine(i)) => {
+                (FocusPane::Sidebar, Some(SidebarHit::Machine(*i)))
+            }
+            _ => (FocusPane::Sidebar, None),
+        });
     }
     if inside(geo.main) {
         return Some((FocusPane::Mod, None));
@@ -2110,13 +2423,26 @@ fn first_mod_text(node: &ratatui_shell::UiNode) -> Option<String> {
     node.children.iter().find_map(first_mod_text)
 }
 
+/// Short mod name for pane titles (#75): the mod directory
+/// name for `mods/<name>/mod.js|main.js`, else the file stem
+/// — never the full path (the path is in `--check`).
+fn mod_short_name(path: &std::path::Path) -> String {
+    let embedded = path.to_string_lossy().contains("(embedded)");
+    let name = path.parent()
+        .and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty() && n != "mods" && n != "." && n != "..")
+        .unwrap_or_else(|| path.file_stem()
+            .map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "mod".into()));
+    if embedded {
+        format!("{name} (embedded)")
+    } else {
+        name
+    }
+}
+
 /// One-line strip summary (#13): "▸ name: first line … } expand".
 fn strip_summary(watcher: &ModWatcher, width: usize) -> String {
-    let name = watcher.path.parent()
-        .and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned())
-        .filter(|n| !n.is_empty() && n != "mods")
-        .unwrap_or_else(|| watcher.path.file_stem()
-            .map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "mod".into()));
+    let name = mod_short_name(&watcher.path);
     let first = first_mod_text(&watcher.node).unwrap_or_else(|| "mod".into());
     let hint = "  (} expand)";
     let mut line = format!("\u{25b8} {name}: {first}");
@@ -2168,31 +2494,97 @@ fn draw(
 
     let sidebar_text_width = (cols[0].width as usize)
         .saturating_sub(if bordered { 2 } else { 0 } + 2 * cfg.padding.min(2) as usize);
-    let mut items: Vec<Line> = snap
-        .terminals
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let marker = if i == app.selected { ">" } else { " " };
-            let style = if i == app.selected {
-                Style::default()
-                    .fg(color(&cfg.palette.accent))
-                    .bg(color(&cfg.palette.selection))
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(color(&cfg.palette.foreground))
-            };
-            Line::from(Span::styled(ellipsize(&format!("{marker}{} {}", t.label, t.detail), sidebar_text_width), style))
+    // Sidebar rows (#71/#74): status badge first so
+    // ellipsizing a long label can never hide
+    // working/blocked/idle; machines selectable with
+    // detail + action hints under the selected one.
+    let sel_style = Style::default()
+        .fg(color(&cfg.palette.accent))
+        .bg(color(&cfg.palette.selection))
+        .add_modifier(Modifier::BOLD);
+    let dim_style = Style::default().fg(color(&cfg.palette.dim));
+    let items: Vec<Line> = sidebar_rows(snap, app)
+        .into_iter()
+        .map(|row| match row {
+            SidebarRow::FilterHeader => Line::from(Span::styled(
+                ellipsize(
+                    &format!(
+                        "— filter: {} (f clear) —",
+                        app.selected_machine_key(snap).unwrap_or_default()
+                    ),
+                    sidebar_text_width,
+                ),
+                dim_style,
+            )),
+            SidebarRow::EmptyFilter => Line::from(Span::styled(
+                ellipsize("(no terminals on this machine)", sidebar_text_width),
+                dim_style,
+            )),
+            SidebarRow::Terminal(i) => {
+                let t = &snap.terminals[i];
+                let marker = if i == app.selected { ">" } else { " " };
+                let badge = t
+                    .status
+                    .as_deref()
+                    .map(|st| format!("[{st}] "))
+                    .unwrap_or_default();
+                let detail = if t.detail.is_empty()
+                    || t.status.as_deref() == Some(t.detail.as_str())
+                {
+                    String::new()
+                } else {
+                    format!(" {}", t.detail)
+                };
+                let style = if i == app.selected {
+                    sel_style
+                } else {
+                    Style::default().fg(color(&cfg.palette.foreground))
+                };
+                Line::from(Span::styled(
+                    ellipsize(
+                        &format!("{marker}{badge}{}{detail}", t.label),
+                        sidebar_text_width,
+                    ),
+                    style,
+                ))
+            }
+            SidebarRow::MachineHeader => Line::from(Span::styled(
+                ellipsize("— machines (m/click) —", sidebar_text_width),
+                dim_style,
+            )),
+            SidebarRow::Machine(i) => {
+                let m = &snap.machines[i];
+                let selected = app.selected_machine == Some(i);
+                let marker = if selected { ">" } else { " " };
+                let style = if selected {
+                    sel_style
+                } else {
+                    Style::default().fg(color(&cfg.palette.foreground))
+                };
+                Line::from(Span::styled(
+                    ellipsize(
+                        &format!("{marker}{} {}", m.label, m.detail),
+                        sidebar_text_width,
+                    ),
+                    style,
+                ))
+            }
+            SidebarRow::MachineDetail => Line::from(Span::styled(
+                ellipsize(
+                    &format!("  {}", app.machine_detail(snap).unwrap_or_default()),
+                    sidebar_text_width,
+                ),
+                dim_style,
+            )),
+            SidebarRow::MachineActions => Line::from(Span::styled(
+                ellipsize(
+                    "  Enter new · y copy · f filter · i invite",
+                    sidebar_text_width,
+                ),
+                dim_style,
+            )),
         })
         .collect();
-    if !snap.machines.is_empty() {
-        items.push(Line::from("— machines —"));
-        items.extend(
-            snap.machines
-                .iter()
-                .map(|m| Line::from(ellipsize(&format!(" {} {}", m.label, m.detail), sidebar_text_width))),
-        );
-    }
     // Zellij-style panes: title embedded in the top border,
     // focused pane accent+bold, unfocused dim. The sidebar is
     // the active pane until Enter focuses the mod/PTY pane.
@@ -2228,7 +2620,7 @@ fn draw(
     // breaks the flush connection on the padded sides.
     let main_block = pane
         .block(
-            &format!("mod: {}", watcher.path.display()),
+            &format!("mod: {}", mod_short_name(&watcher.path)),
             app.focus_pane == FocusPane::Mod
                 || (app.focused() && geo.output.is_none()),
         )
@@ -2280,14 +2672,36 @@ fn draw(
         for (area, term_idx) in panes {
             let term = term_idx.and_then(|i| snap.terminals.get(i));
             let is_selected = term_idx == Some(app.selected);
+            // #90: demo must not look like a real shell —
+            // say so in the title, not only in the status bar.
+            // #74: agent status + read failure ride the title,
+            // so a stale-but-kept screen is labelled as such.
+            let status_suffix = term
+                .and_then(|t| t.status.as_deref())
+                .map(|st| format!(" [{st}]"))
+                .unwrap_or_default();
+            let read_suffix = if term.is_some_and(|t| t.read_error.is_some()) {
+                " [read failed \u{2014} last good shown]"
+            } else {
+                ""
+            };
+            // Narrow split panes drop the prefix so the
+            // status + hint still fit (#74).
+            let prefix = if area.width < 50 { "" } else { "terminal: " };
             let title = match term {
+                Some(t) if is_selected && app.focused() && !snap.live => {
+                    format!("{prefix}{}{status_suffix} [typing here \u{2014} demo, no shell]{read_suffix}", t.label)
+                }
                 Some(t) if is_selected && app.focused() => {
-                    format!("terminal: {} [typing here]", t.label)
+                    format!("{prefix}{}{status_suffix} [typing here]{read_suffix}", t.label)
+                }
+                Some(t) if is_selected && !snap.live => {
+                    format!("{prefix}{}{status_suffix} \u{2014} click to type (demo, no shell){read_suffix}", t.label)
                 }
                 Some(t) if is_selected => {
-                    format!("terminal: {} \u{2014} click to type here", t.label)
+                    format!("{prefix}{}{status_suffix} \u{2014} click to type here{read_suffix}", t.label)
                 }
-                Some(t) => format!("terminal: {} \u{2014} click to select", t.label),
+                Some(t) => format!("{prefix}{}{status_suffix} \u{2014} click to select{read_suffix}", t.label),
                 None => "terminal".to_string(),
             };
             let block = pane
@@ -2300,6 +2714,11 @@ fn draw(
             // shell prompt in the output becomes the input
             // row's PS1 (#96), not a duplicated line above it.
             let (prompt, output_len) = match term {
+                // #90: demo prompt is labelled, never a bare
+                // PS1 that implies a real shell is listening.
+                Some(t) if is_selected && !snap.live => {
+                    ("demo$ ".to_string(), shell_prompt(&t.output).1)
+                }
                 Some(t) if is_selected => shell_prompt(&t.output),
                 Some(t) => (String::new(), t.output.len()),
                 None => (shell_prompt(&[]).0, 0),
@@ -2339,9 +2758,13 @@ fn draw(
                 height: 1,
                 ..inner
             };
-            let prompt = snap.terminals.get(app.selected)
-                .map(|t| shell_prompt(&t.output).0)
-                .unwrap_or_else(|| shell_prompt(&[]).0);
+            let prompt = if snap.live {
+                snap.terminals.get(app.selected)
+                    .map(|t| shell_prompt(&t.output).0)
+                    .unwrap_or_else(|| shell_prompt(&[]).0)
+            } else {
+                "demo$ ".to_string()
+            };
             if let Some((cx, cy)) = draw_input_row(f, row, app, cfg, &prompt) {
                 f.set_cursor_position((cx, cy));
             }
@@ -2361,7 +2784,11 @@ fn draw(
             // the terminal pane (#58).
             (
                 "PANE ",
-                " Enter send · ←/→ edit · Tab/Esc back ".to_string(),
+                if snap.live {
+                    " Enter send · ←/→ edit · Tab/Esc back ".to_string()
+                } else {
+                    " Enter echo (demo, not sent) · ←/→ edit · Tab/Esc back ".to_string()
+                },
             )
         } else if app.focus_pane == FocusPane::Mod {
             (
@@ -2371,7 +2798,11 @@ fn draw(
         } else {
             (
                 "NORMAL ",
-                " Tab switch pane · j/k select · Enter terminal · q quit ".to_string(),
+                if app.selected_machine.is_some() {
+                    " j/k machine · Enter new · y copy · f filter · m next ".to_string()
+                } else {
+                    " Tab switch pane · j/k select · m machine · Enter terminal · q quit ".to_string()
+                },
             )
         };
         let timers = if watcher.timer_count() > 0 {
@@ -2385,7 +2816,7 @@ fn draw(
         let detail = format!(
             "│ {}{}{}{} · reloads {} · {}{}",
             if snap.hc_missing {
-                "demo: hc not found — start hc / set HC_SOCKET · "
+                "demo, no shell: install hc / set hc_path · "
             } else {
                 ""
             },
@@ -2643,6 +3074,15 @@ fn run_tui(mut args: Args) -> Result<(), String> {
     // terminal.send results arrive here (sent off-thread: hc may
     // wait seconds for a draft/quiet period before delivering).
     let (send_tx, send_rx) = std::sync::mpsc::channel::<String>();
+    // terminal.read poll results (#74): reads run off-thread
+    // (2 s deadline) so a busy agent TUI cannot freeze the
+    // UI; failures back off via read_poll_delay.
+    let (read_tx, read_rx) =
+        std::sync::mpsc::channel::<(String, Result<Vec<String>, String>)>();
+    let mut read_in_flight: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut read_failures: u32 = 0;
+    let mut next_read_poll = std::time::Instant::now();
     // Live updates: background events.subscribe thread (live
     // only; demo never subscribes). Feed is (re)spawned whenever
     // the snapshot's socket appears/changes, stopped on demo.
@@ -2686,14 +3126,16 @@ fn run_tui(mut args: Args) -> Result<(), String> {
         // Refresh snapshot + selected output + mod data together.
         macro_rules! refresh_all {
             () => {{
-                let demo_output: Vec<(String, Vec<String>)> = if snap.live {
-                    Vec::new()
-                } else {
+                // Keep last-good output across a re-snapshot
+                // (#74: live too — a fresh snapshot has empty
+                // output, and a failed read must not blank).
+                let kept_output: Vec<(String, Vec<String>, Option<String>)> =
                     snap.terminals
                         .iter()
-                        .map(|t| (t.address.clone(), t.output.clone()))
-                        .collect()
-                };
+                        .map(|t| {
+                            (t.address.clone(), t.output.clone(), t.read_error.clone())
+                        })
+                        .collect();
                 // Demo new panes (#78) exist only locally: keep
                 // them across a refresh (demo snapshot regenerates
                 // t1-t3 only).
@@ -2722,17 +3164,23 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                         app.selected = i;
                     }
                 }
-                // Keep demo echoes across a refresh.
-                for (address, output) in demo_output {
+                for (address, output, read_error) in kept_output {
                     if let Some(t) = snap
                         .terminals
                         .iter_mut()
                         .find(|t| t.address == address)
                     {
-                        t.output = output;
+                        if t.output.is_empty() {
+                            t.output = output;
+                            t.read_error = read_error;
+                        }
                     }
                 }
                 app.clamp(snap.terminals.len());
+                if app.selected_machine.is_some_and(|i| i >= snap.machines.len()) {
+                    app.selected_machine = None;
+                    app.machine_filter = false;
+                }
                 refresh_output(&mut snap, app.selected);
                 refresh_split_output(&mut snap, &app);
                 watcher.set_data(herdr_data(&snap, &app, &args));
@@ -2774,10 +3222,60 @@ fn run_tui(mut args: Args) -> Result<(), String> {
         loop {
             watcher.poll();
             tick += 1;
-            // Poll the selected terminal's output ~1x/s when live.
-            if snap.live && tick % 4 == 0 {
-                let changed = refresh_output(&mut snap, app.selected);
-                refresh_split_output(&mut snap, &app);
+            let _ = tick;
+            // Poll terminal output off-thread (#74): selected
+            // + split panes, 1 s cadence, backoff on failure.
+            // A slow/hung read never blocks input or drawing.
+            {
+                let mut changed = false;
+                while let Ok((address, result)) = read_rx.try_recv() {
+                    read_in_flight.remove(&address);
+                    let ok = matches!(&result, Ok(lines) if !lines.is_empty());
+                    if ok {
+                        read_failures = 0;
+                    } else {
+                        read_failures = read_failures.saturating_add(1);
+                    }
+                    next_read_poll =
+                        std::time::Instant::now() + read_poll_delay(read_failures);
+                    if let Some(term) =
+                        snap.terminals.iter_mut().find(|t| t.address == address)
+                    {
+                        changed |= apply_read_result(term, result);
+                    }
+                }
+                if snap.live
+                    && std::time::Instant::now() >= next_read_poll
+                {
+                    if let Some(socket) = snap.socket.clone() {
+                        let mut want: Vec<String> = Vec::new();
+                        if let Some(a) = app.selected_address(&snap) {
+                            want.push(a);
+                        }
+                        if let Some(split) = &app.split {
+                            for a in [&split.first, &split.second] {
+                                if !want.contains(a) {
+                                    want.push(a.clone());
+                                }
+                            }
+                        }
+                        for address in want {
+                            if read_in_flight.insert(address.clone()) {
+                                let tx = read_tx.clone();
+                                let socket = socket.clone();
+                                std::thread::spawn(move || {
+                                    let result =
+                                        hc::read_terminal_socket(&socket, &address);
+                                    let _ = tx.send((address, result));
+                                });
+                            }
+                        }
+                        // Next due time is set when a result
+                        // lands; until then don't respawn.
+                        next_read_poll = std::time::Instant::now()
+                            + read_poll_delay(read_failures);
+                    }
+                }
                 if changed {
                     watcher.set_data(herdr_data(&snap, &app, &args));
                 }
@@ -2941,16 +3439,14 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                 if !app.focused()
                                     && key.code == KeyCode::Char('y')
                                     && key.modifiers.is_empty()
+                                    && selection.is_some_and(|sel| sel.is_drag())
                                 {
-                                    if let Some(sel) =
-                                        selection.filter(|s| s.is_drag())
-                                    {
-                                        last_action = Some(copy_selection(
-                                            &mut terminal,
-                                            last_frame.as_ref(),
-                                            &sel,
-                                        ));
-                                    }
+                                    let sel = selection.unwrap();
+                                    last_action = Some(copy_selection(
+                                        &mut terminal,
+                                        last_frame.as_ref(),
+                                        &sel,
+                                    ));
                                     continue;
                                 }
                                 selection = None;
@@ -2963,12 +3459,12 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                 config::Action::Quit => quit = true,
                                 config::Action::Refresh => refresh_all!(),
                                 config::Action::SelectNext => {
-                                    app.select_next(snap.terminals.len());
+                                    app.select_visible(&snap, true);
                                     refresh_output(&mut snap, app.selected);
                                     watcher.set_data(herdr_data(&snap, &app, &args));
                                 }
                                 config::Action::SelectPrev => {
-                                    app.select_prev();
+                                    app.select_visible(&snap, false);
                                     refresh_output(&mut snap, app.selected);
                                     watcher.set_data(herdr_data(&snap, &app, &args));
                                 }
@@ -3336,14 +3832,143 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                 }
                                 KeyCode::Char('q') | KeyCode::Esc => break,
                                 KeyCode::Char('r') => refresh_all!(),
+                                // #71 machine selection: m cycles
+                                // machines (then none), j/k move
+                                // the machine while one is
+                                // selected, f filters terminals
+                                // to it, y copies its address,
+                                // i explains invite honestly.
+                                KeyCode::Char('m') => {
+                                    app.cycle_machine(snap.machines.len());
+                                    last_action = Some(match app.machine_detail(&snap) {
+                                        Some(d) => format!(
+                                            "{d} — Enter new terminal · y copy · f filter"
+                                        ),
+                                        None => "machine selection cleared".into(),
+                                    });
+                                    watcher.set_data(herdr_data(&snap, &app, &args));
+                                }
+                                KeyCode::Char('f')
+                                    if app.selected_machine.is_some() =>
+                                {
+                                    app.machine_filter = !app.machine_filter;
+                                    last_action = Some(if app.machine_filter {
+                                        format!(
+                                            "filter: {} terminal(s) on {}",
+                                            app.visible_terminals(&snap).len(),
+                                            app.selected_machine_key(&snap)
+                                                .unwrap_or_default()
+                                        )
+                                    } else {
+                                        "machine filter off".into()
+                                    });
+                                    watcher.set_data(herdr_data(&snap, &app, &args));
+                                }
+                                KeyCode::Char('y')
+                                    if app.selected_machine.is_some() =>
+                                {
+                                    if let Some(key) =
+                                        app.selected_machine_key(&snap)
+                                    {
+                                        last_action = execute_effects(
+                                            &mut terminal,
+                                            vec![ratatui_shell::HostEffect::CopyText(key.clone())],
+                                        )
+                                        .or(Some(format!("copied machine address {key} (OSC 52)")));
+                                    }
+                                }
+                                KeyCode::Char('i')
+                                    if app.selected_machine.is_some() =>
+                                {
+                                    // Short: status bar truncates;
+                                    // full reason is in the JS
+                                    // binding error (#71).
+                                    let _ = hc::UNVERIFIED_RPC_REASON;
+                                    last_action = Some(
+                                        "invite: network.invite.create unverified — not sent (#71)".into(),
+                                    );
+                                }
                                 KeyCode::Down | KeyCode::Char('j') => {
-                                    app.select_next(snap.terminals.len());
-                                    refresh_output(&mut snap, app.selected);
+                                    if app.selected_machine.is_some()
+                                        && app.focus_pane == FocusPane::Sidebar
+                                    {
+                                        app.move_machine(snap.machines.len(), true);
+                                        last_action = app.machine_detail(&snap);
+                                    } else {
+                                        app.select_visible(&snap, true);
+                                        refresh_output(&mut snap, app.selected);
+                                    }
                                     watcher.set_data(herdr_data(&snap, &app, &args));
                                 }
                                 KeyCode::Up | KeyCode::Char('k') => {
-                                    app.select_prev();
-                                    refresh_output(&mut snap, app.selected);
+                                    if app.selected_machine.is_some()
+                                        && app.focus_pane == FocusPane::Sidebar
+                                    {
+                                        app.move_machine(snap.machines.len(), false);
+                                        last_action = app.machine_detail(&snap);
+                                    } else {
+                                        app.select_visible(&snap, false);
+                                        refresh_output(&mut snap, app.selected);
+                                    }
+                                    watcher.set_data(herdr_data(&snap, &app, &args));
+                                }
+                                KeyCode::Enter
+                                    if app.selected_machine.is_some()
+                                        && app.focus_pane == FocusPane::Sidebar =>
+                                {
+                                    // #71: new terminal on the
+                                    // selected machine (live:
+                                    // hc run --on; demo: honest
+                                    // no-op message, nothing sent).
+                                    match (snap.live, app.selected_machine_key(&snap)) {
+                                        (true, Some(machine)) => {
+                                            let before: Vec<String> = snap
+                                                .terminals
+                                                .iter()
+                                                .map(|t| t.address.clone())
+                                                .collect();
+                                            let name = unique_terminal_name(&snap);
+                                            match hc::spawn_terminal_on(
+                                                args.cfg.hc_path.as_deref(),
+                                                args.cfg.socket.as_deref(),
+                                                args.cfg.session.as_deref(),
+                                                &name,
+                                                Some(&machine),
+                                            ) {
+                                                Ok(()) => {
+                                                    refresh_all!();
+                                                    match snap.terminals.iter().position(|t| {
+                                                        !before.contains(&t.address)
+                                                    }) {
+                                                        Some(idx) => {
+                                                            app.selected = idx;
+                                                            app.focus_pane = FocusPane::Pane;
+                                                            refresh_output(&mut snap, app.selected);
+                                                            last_action = Some(format!(
+                                                                "new terminal on {machine}: {} (typing here)",
+                                                                snap.terminals[idx].label
+                                                            ));
+                                                        }
+                                                        None => {
+                                                            last_action = Some(format!(
+                                                                "new terminal {name} on {machine} spawned, not listed yet — press r"
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    last_action = Some(format!(
+                                                        "new terminal on {machine} failed: {e}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            last_action = Some(
+                                                "new terminal on machine: demo (no live hc) — nothing sent".into(),
+                                            );
+                                        }
+                                    }
                                     watcher.set_data(herdr_data(&snap, &app, &args));
                                 }
                                 KeyCode::Enter => {
@@ -3437,17 +4062,24 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         app.focus_pane = FocusPane::Pane;
                                         refresh_output(&mut snap, app.selected);
                                         watcher.set_data(herdr_data(&snap, &app, &args));
-                                    } else if let Some((pane, selected)) = pane_at(
+                                    } else if let Some((pane, hit)) = pane_at(
                                         &geo,
                                         &args.cfg,
                                         mouse.column,
                                         mouse.row,
-                                        snap.terminals.len(),
+                                        &sidebar_rows(&snap, &app),
                                     ) {
                                         app.focus_pane = pane;
-                                        if let Some(i) = selected {
-                                            app.selected = i;
-                                            refresh_output(&mut snap, app.selected);
+                                        match hit {
+                                            Some(SidebarHit::Terminal(i)) => {
+                                                app.selected = i;
+                                                refresh_output(&mut snap, app.selected);
+                                            }
+                                            Some(SidebarHit::Machine(i)) => {
+                                                app.selected_machine = Some(i);
+                                                last_action = app.machine_detail(&snap);
+                                            }
+                                            None => {}
                                         }
                                         watcher.set_data(herdr_data(&snap, &app, &args));
                                     }
@@ -3533,17 +4165,24 @@ fn run_tui(mut args: Args) -> Result<(), String> {
                                         app.focus_pane = FocusPane::Pane;
                                         refresh_output(&mut snap, app.selected);
                                         watcher.set_data(herdr_data(&snap, &app, &args));
-                                    } else if let Some((pane, selected)) = pane_at(
+                                    } else if let Some((pane, hit)) = pane_at(
                                         &geo,
                                         &args.cfg,
                                         sel.anchor.0,
                                         sel.anchor.1,
-                                        snap.terminals.len(),
+                                        &sidebar_rows(&snap, &app),
                                     ) {
                                         app.focus_pane = pane;
-                                        if let Some(i) = selected {
-                                            app.selected = i;
-                                            refresh_output(&mut snap, app.selected);
+                                        match hit {
+                                            Some(SidebarHit::Terminal(i)) => {
+                                                app.selected = i;
+                                                refresh_output(&mut snap, app.selected);
+                                            }
+                                            Some(SidebarHit::Machine(i)) => {
+                                                app.selected_machine = Some(i);
+                                                last_action = app.machine_detail(&snap);
+                                            }
+                                            None => {}
                                         }
                                         watcher.set_data(herdr_data(&snap, &app, &args));
                                     }
@@ -3772,6 +4411,102 @@ mod tests {
         assert_eq!(color("#39ff14"), Color::Rgb(0x39, 0xff, 0x14));
     }
 
+    fn entry(label: &str, address: &str) -> hc::Entry {
+        hc::Entry {
+            label: label.into(),
+            detail: String::new(),
+            address: address.into(),
+            output: Vec::new(),
+            cwd: None,
+            status: None,
+            machine: None,
+            read_error: None,
+        }
+    }
+
+    #[test]
+    fn read_failure_keeps_last_good_74() {
+        let mut t = entry("t3 opencode", "t3");
+        assert!(apply_read_result(&mut t, Ok(vec!["agent screen".into()])));
+        assert_eq!(t.output, vec!["agent screen"]);
+        assert!(t.read_error.is_none());
+        // EAGAIN/timeout: screen kept, error surfaced.
+        assert!(apply_read_result(
+            &mut t,
+            Err("terminal.read: reply timed out".into())
+        ));
+        assert_eq!(t.output, vec!["agent screen"], "never blanked");
+        assert!(t.read_error.as_deref().unwrap().contains("timed out"));
+        // Empty alt-screen read: also kept.
+        assert!(apply_read_result(&mut t, Ok(vec![])));
+        assert_eq!(t.output, vec!["agent screen"]);
+        assert!(t.read_error.as_deref().unwrap().contains("alt-screen"));
+        // Recovery clears the error.
+        assert!(apply_read_result(&mut t, Ok(vec!["new screen".into()])));
+        assert_eq!(t.output, vec!["new screen"]);
+        assert!(t.read_error.is_none());
+        // No last good: placeholder, not blank.
+        let mut t = entry("t1", "t1");
+        apply_read_result(&mut t, Err("boom".into()));
+        assert!(t.output[0].contains("terminal.read failed: boom"));
+        let mut t = entry("t1", "t1");
+        apply_read_result(&mut t, Ok(vec![]));
+        assert!(t.output[0].contains("empty screen"));
+        // Backoff: 1s, then doubling capped at 8s.
+        assert_eq!(read_poll_delay(0), Duration::from_secs(1));
+        assert_eq!(read_poll_delay(1), Duration::from_secs(2));
+        assert_eq!(read_poll_delay(2), Duration::from_secs(4));
+        assert_eq!(read_poll_delay(9), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn machine_select_filter_detail_71() {
+        let mut remote = entry("box/t3 opencode", "box/t3");
+        remote.machine = Some("box".into());
+        remote.status = Some("working".into());
+        let mut boxm = entry("box", "box");
+        boxm.detail = "connected".into();
+        let snap = hc::Snapshot {
+            source: "hc connected (test)".into(),
+            live: true,
+            terminals: vec![entry("t1 shell", "t1"), remote],
+            machines: vec![boxm, entry("laptop", "laptop")],
+            socket: None,
+            diagnostic: Vec::new(),
+            hc_missing: false,
+        };
+        let mut app = App::default();
+        assert_eq!(app.visible_terminals(&snap), vec![0, 1]);
+        app.cycle_machine(2);
+        assert_eq!(app.selected_machine, Some(0));
+        assert_eq!(app.selected_machine_key(&snap).as_deref(), Some("box"));
+        assert_eq!(
+            app.machine_detail(&snap).as_deref(),
+            Some("machine box (connected) \u{b7} 1 terminal")
+        );
+        // Filter: only box's terminal; j/k stay inside it.
+        app.machine_filter = true;
+        assert_eq!(app.visible_terminals(&snap), vec![1]);
+        app.selected = 0;
+        app.select_visible(&snap, true);
+        assert_eq!(app.selected, 1);
+        app.select_visible(&snap, true);
+        assert_eq!(app.selected, 1, "clamps inside filter");
+        let rows = sidebar_rows(&snap, &app);
+        assert_eq!(rows[0], SidebarRow::FilterHeader);
+        assert!(rows.contains(&SidebarRow::Terminal(1)));
+        assert!(!rows.contains(&SidebarRow::Terminal(0)));
+        assert!(rows.contains(&SidebarRow::Machine(0)));
+        assert!(rows.contains(&SidebarRow::MachineDetail));
+        // m cycles through machines then clears + un-filters.
+        app.cycle_machine(2);
+        assert_eq!(app.selected_machine, Some(1));
+        app.cycle_machine(2);
+        assert_eq!(app.selected_machine, None);
+        assert!(!app.machine_filter);
+        assert_eq!(app.visible_terminals(&snap), vec![0, 1]);
+    }
+
     #[test]
     fn selection_and_focus_transitions() {
         let mut app = App::default();
@@ -3918,6 +4653,9 @@ mod tests {
             check: true,
             snapshot: false,
             report_issue: false,
+            install_mod: None,
+            list_mods: false,
+            force: false,
             overrides: config::Overrides::default(),
             cfg,
         };
@@ -3941,6 +4679,9 @@ mod tests {
             check: true,
             snapshot: false,
             report_issue: false,
+            install_mod: None,
+            list_mods: false,
+            force: false,
             overrides: config::Overrides { no_config: true, ..Default::default() },
             cfg: cfg.clone(),
         };
@@ -3962,6 +4703,9 @@ mod tests {
             check: true,
             snapshot: false,
             report_issue: false,
+            install_mod: None,
+            list_mods: false,
+            force: false,
             overrides: config::Overrides { no_config: true, ..Default::default() },
             cfg: config::Config::default(),
         };
@@ -4002,6 +4746,9 @@ mod tests {
             check: true,
             snapshot: false,
             report_issue: false,
+            install_mod: None,
+            list_mods: false,
+            force: false,
             overrides: config::Overrides { no_config: true, ..Default::default() },
             cfg,
         };
@@ -4018,6 +4765,9 @@ mod tests {
                 check: true,
                 snapshot: false,
                 report_issue: false,
+            install_mod: None,
+            list_mods: false,
+            force: false,
                 overrides: config::Overrides {
                     no_config: true,
                     ..Default::default()
@@ -4035,6 +4785,10 @@ mod tests {
         for needle in [
             "USAGE:",
             "RUN:",
+            "MODS:",
+            "--install-mod",
+            "--list-mods",
+            "--force",
             "CONFIG:",
             "DIAGNOSTICS:",
             "KEYS:",
@@ -4053,6 +4807,24 @@ mod tests {
         ] {
             assert!(help.contains(needle), "help missing {needle}:\n{help}");
         }
+    }
+
+    #[test]
+    fn mod_title_is_short_name_not_full_path() {
+        // #75: pane title was the full installed path.
+        assert_eq!(
+            mod_short_name(&PathBuf::from("/home/x/.config/herdr-rtui/mods/hello/mod.js")),
+            "hello"
+        );
+        assert_eq!(
+            mod_short_name(&PathBuf::from("mods/legacy/main.js")),
+            "legacy"
+        );
+        assert_eq!(mod_short_name(&PathBuf::from("solo.js")), "solo");
+        assert_eq!(
+            mod_short_name(&PathBuf::from("mods/example/mod.js (embedded)")),
+            "example (embedded)"
+        );
     }
 
     #[test]
@@ -4084,6 +4856,9 @@ mod tests {
             check: false,
             snapshot: false,
             report_issue: true,
+            install_mod: None,
+            list_mods: false,
+            force: false,
             overrides: config::Overrides { no_config: true, ..Default::default() },
             cfg: config::Config::default(),
         };
@@ -4096,6 +4871,9 @@ mod tests {
                 address: "t1".into(),
                 output: vec!["SECRET-TERMINAL-OUTPUT".into()],
                 cwd: None,
+                status: None,
+                machine: None,
+                read_error: None,
             }],
             machines: vec![],
             socket: None,
@@ -4197,6 +4975,9 @@ mod tests {
     fn open_url_validation() {
         assert!(open_url("http://example.com/").is_err());
         assert!(open_url("https://exa mple.com/").is_err());
+        // #87: shell-injection shapes never reach the opener.
+        assert!(open_url("https://example.com/&calc.exe").is_err());
+        assert!(open_url("https://example.com/?x=1^&calc.exe").is_err());
     }
 
     #[test]
@@ -4286,7 +5067,8 @@ mod tests {
         let text = draw_text(&cfg, &app);
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[29].starts_with("PANE"), "{text}");
-        assert!(lines[29].contains("Enter send"), "{}", lines[29]);
+        // #90: demo PANE hints say echo/not sent, not send.
+        assert!(lines[29].contains("Enter echo (demo, not sent)"), "{}", lines[29]);
         assert!(!lines[29].contains("$ ls"), "input not in status bar: {}", lines[29]);
         // One-line mod strip by default (#70): mod interior
         // is row 2 only, terminal title on the shared border
@@ -4295,8 +5077,10 @@ mod tests {
         assert!(!lines[2].contains("terminal:"), "mod strip is one interior line: {}", lines[2]);
         assert!(lines[2].contains("expand)"), "strip not blank, has hint: {}", lines[2]);
         assert!(lines[3].contains("terminal: t1"), "terminal title: {}", lines[3]);
+        // #90: demo title + prompt are labelled no-shell/echo.
+        assert!(lines[3].contains("demo, no shell"), "demo title: {}", lines[3]);
         assert!(lines[21].contains("not sent anywhere"), "last output: {}", lines[21]);
-        assert!(lines[22].contains("$ ls") || lines[22].contains("# ls"), "PS1 input under output: {}", lines[22]);
+        assert!(lines[22].contains("demo$ ls"), "labelled demo prompt under output: {}", lines[22]);
         assert!(!lines[27].contains("$ ls"), "not at pane bottom: {}", lines[27]);
         assert!(lines[28].contains('┴'), "pane bottom border: {}", lines[28]);
         // Empty input: normal shell PS1 + cursor, no
@@ -4381,31 +5165,41 @@ mod tests {
         let layout = LayoutState { sidebar_width: 28, main_split: 100 };
         let geo = pane_geometry(frame, &cfg, &layout);
         // Terminal row click selects + focuses terminal pane (#68).
-        assert_eq!(pane_at(&geo, &cfg, 5, geo.sidebar.y + 1, 3),
-                   Some((FocusPane::Pane, Some(0))));
-        assert_eq!(pane_at(&geo, &cfg, 5, geo.sidebar.y + 3, 3),
-                   Some((FocusPane::Pane, Some(2))));
-        assert_eq!(pane_at(&geo, &cfg, 5, geo.sidebar.y + 9, 3),
+        let rows = [
+            SidebarRow::Terminal(0),
+            SidebarRow::Terminal(1),
+            SidebarRow::Terminal(2),
+            SidebarRow::MachineHeader,
+            SidebarRow::Machine(0),
+        ];
+        assert_eq!(pane_at(&geo, &cfg, 5, geo.sidebar.y + 1, &rows),
+                   Some((FocusPane::Pane, Some(SidebarHit::Terminal(0)))));
+        assert_eq!(pane_at(&geo, &cfg, 5, geo.sidebar.y + 3, &rows),
+                   Some((FocusPane::Pane, Some(SidebarHit::Terminal(2)))));
+        // #71: machine row click selects the machine, sidebar focus.
+        assert_eq!(pane_at(&geo, &cfg, 5, geo.sidebar.y + 5, &rows),
+                   Some((FocusPane::Sidebar, Some(SidebarHit::Machine(0)))));
+        assert_eq!(pane_at(&geo, &cfg, 5, geo.sidebar.y + 9, &rows),
                    Some((FocusPane::Sidebar, None)));
-        assert_eq!(pane_at(&geo, &cfg, 60, 10, 3),
+        assert_eq!(pane_at(&geo, &cfg, 60, 10, &rows),
                    Some((FocusPane::Mod, None)));
-        assert_eq!(pane_at(&geo, &cfg, 60, 0, 3), None, "tab bar");
+        assert_eq!(pane_at(&geo, &cfg, 60, 0, &rows), None, "tab bar");
         // Split: output pane click focuses the terminal pane.
         let layout = LayoutState { sidebar_width: 28, main_split: 50 };
         let geo = pane_geometry(frame, &cfg, &layout);
         let out = geo.output.unwrap();
-        assert_eq!(pane_at(&geo, &cfg, 60, out.y + 2, 3),
+        assert_eq!(pane_at(&geo, &cfg, 60, out.y + 2, &rows),
                    Some((FocusPane::Pane, None)));
-        assert_eq!(pane_at(&geo, &cfg, 60, geo.main.y + 2, 3),
+        assert_eq!(pane_at(&geo, &cfg, 60, geo.main.y + 2, &rows),
                    Some((FocusPane::Mod, None)));
         // #59: shared border column/row focus the main side.
-        assert_eq!(pane_at(&geo, &cfg, geo.main.x, geo.main.y + 2, 3),
+        assert_eq!(pane_at(&geo, &cfg, geo.main.x, geo.main.y + 2, &rows),
                    Some((FocusPane::Mod, None)), "sidebar/mod border -> mod");
-        assert_eq!(pane_at(&geo, &cfg, geo.main.x, out.y + 2, 3),
+        assert_eq!(pane_at(&geo, &cfg, geo.main.x, out.y + 2, &rows),
                    Some((FocusPane::Pane, None)), "sidebar/output border -> pane");
-        assert_eq!(pane_at(&geo, &cfg, 60, out.y, 3),
+        assert_eq!(pane_at(&geo, &cfg, 60, out.y, &rows),
                    Some((FocusPane::Pane, None)), "split border -> pane");
-        assert_eq!(pane_at(&geo, &cfg, 5, out.y + 2, 3),
+        assert_eq!(pane_at(&geo, &cfg, 5, out.y + 2, &rows),
                    Some((FocusPane::Sidebar, None)), "sidebar body -> sidebar");
     }
 
@@ -4584,7 +5378,13 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let result = if args.snapshot {
+    let result = if args.force && args.install_mod.is_none() {
+        Err("--force only applies to --install-mod".to_string())
+    } else if let Some(src) = &args.install_mod {
+        install_mod_cmd(&args, src)
+    } else if args.list_mods {
+        list_mods_cmd(&args)
+    } else if args.snapshot {
         snapshot(&args)
     } else if args.report_issue {
         report_issue(&args)
