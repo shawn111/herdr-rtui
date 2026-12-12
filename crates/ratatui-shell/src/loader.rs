@@ -290,6 +290,7 @@ globalThis.__rtui_click_handlers = new Map();
 globalThis.__rtui_click_seq = 0;
 globalThis.__rtui_dirty = false;
 globalThis.__rtui_shared = new Map();
+globalThis.__rtui_effects = [];
 globalThis.platform = "rtui";
 // herdr-app mods use web-style localStorage for small UI state
 // (pins, folded groups, panel choices). In-memory per mod
@@ -882,6 +883,21 @@ globalThis.herdr = (() => {
       globalThis.__rtui_click_handlers.set(String(name), fn);
       return null;
     },
+    // Host effects: queued, executed by the host after the
+    // click/hotkey that requested them (https validated there).
+    copyText: (text) => {
+      globalThis.__rtui_effects.push(["copy", String(text ?? "")]);
+      return null;
+    },
+    openUrl: (url) => {
+      globalThis.__rtui_effects.push(["open", String(url ?? "")]);
+      return null;
+    },
+    // Host-computed diagnostics + prefilled issue URL.
+    reportIssue: () => ({
+      markdown: String(d.report_markdown ?? ""),
+      url: String(d.report_url ?? ""),
+    }),
     checking: () => false,
     props: () => ({}),
     agents: () => terminals().map((t, i) => ({
@@ -1180,6 +1196,9 @@ export const platform = () => h().platform();
 export const hotkey = (k, a) => h().hotkey(k, a);
 export const changelog = () => h().changelog();
 export const action = (n, fn) => h().action(n, fn);
+export const copyText = (t) => h().copyText(t);
+export const openUrl = (u) => h().openUrl(u);
+export const reportIssue = () => h().reportIssue();
 export const workdir = () => h().workdir();
 export const files = (dir) => h().files(dir);
 export const readFile = (path) => h().readFile(path);
@@ -1950,6 +1969,22 @@ impl ModSession {
         }
     }
 
+    /// Drain queued host effects, validating openUrl targets.
+    fn take_effects(&mut self) -> Vec<crate::HostEffect> {
+        let json = self.eval_string(
+            "JSON.stringify(globalThis.__rtui_effects.splice(0))")
+            .unwrap_or_else(|_| "[]".into());
+        let rows: Vec<(String, String)> =
+            serde_json::from_str(&json).unwrap_or_default();
+        rows.into_iter().filter_map(|(kind, value)| match kind.as_str() {
+            "copy" if value.len() <= 65536 =>
+                Some(crate::HostEffect::CopyText(value)),
+            "open" if crate::validate_open_url(&value).is_ok() =>
+                Some(crate::HostEffect::OpenUrl(value)),
+            _ => None,
+        }).collect()
+    }
+
     /// Swap the `herdr` snapshot and re-render, preserving module
     /// state and timers (render-function / pending mods only;
     /// static mods are re-evaluated by the watcher instead).
@@ -2130,6 +2165,15 @@ impl ModWatcher {
         }
         let _ = action;
         false
+    }
+
+    /// Drain host effects queued by the last click/hotkey/tick.
+    pub fn take_effects(&mut self) -> Vec<crate::HostEffect> {
+        #[cfg(feature = "quickjs")]
+        if let Some(session) = &mut self.session {
+            return session.take_effects();
+        }
+        Vec::new()
     }
 
     /// Hot-reload if a watched file changed, else tick timers
@@ -2336,6 +2380,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n.text.as_deref(), Some("hc connected"));
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn host_effects_copy_open_report() {
+        let dir = temp_dir("effects");
+        let p = dir.join("mod.js");
+        std::fs::write(&p, concat!(
+            "import { action, copyText, openUrl, reportIssue } from \"herdr\";\n",
+            "import { button } from \"ratatui-shell\";\n",
+            "action(\"go\", () => { const r = reportIssue();",
+            " copyText(r.url); openUrl(r.url);",
+            " openUrl(\"http://example.com/\");",
+            " openUrl(\"javascript:alert(1)\"); });\n",
+            "export default () => button(\"[ Report issue ]\", \"go\");\n",
+        )).unwrap();
+        let data = HerdrData {
+            report_markdown: "## Diagnostics".into(),
+            report_url: "https://github.com/shawn111/herdr-rtui/issues/new?title=x".into(),
+            ..Default::default()
+        };
+        let mut w = ModWatcher::new_with(p, data).unwrap();
+        assert!(w.take_effects().is_empty(), "snapshot/load queues nothing");
+        assert!(w.click("go"));
+        assert_eq!(w.take_effects(), vec![
+            crate::HostEffect::CopyText(
+                "https://github.com/shawn111/herdr-rtui/issues/new?title=x".into()),
+            crate::HostEffect::OpenUrl(
+                "https://github.com/shawn111/herdr-rtui/issues/new?title=x".into()),
+        ], "http/javascript URLs dropped");
+        assert!(crate::validate_open_url("https://example.com/x").is_ok());
+        assert!(crate::validate_open_url("https://exa mple.com/").is_err());
+        assert!(crate::validate_open_url("file:///etc/passwd").is_err());
     }
 
     #[cfg(feature = "quickjs")]
