@@ -128,6 +128,15 @@ pub enum Action {
     ReloadConfig,
     /// Copy prefilled report-issue URL + open it in browser.
     ReportIssue,
+    /// New terminal pane (legacy `prefix+c` new tab): spawn a
+    /// shell terminal, select + focus it (full terminal pane).
+    NewTerminal,
+    /// Split vertical (legacy `prefix+v`): new terminal beside
+    /// the current one, both visible, new one focused.
+    SplitVertical,
+    /// Split horizontal (legacy `prefix+minus`): new terminal
+    /// below the current one, both visible, new one focused.
+    SplitHorizontal,
     /// Mod-registered named action (`herdr.action(name, fn)`),
     /// dispatched to the mod like a button click. Only mod
     /// hotkeys produce this; an unhandled name is reported.
@@ -150,6 +159,9 @@ impl Action {
             Action::Help => "help".into(),
             Action::ReloadConfig => "reload_config".into(),
             Action::ReportIssue => "report_issue".into(),
+            Action::NewTerminal => "new_terminal".into(),
+            Action::SplitVertical => "split_vertical".into(),
+            Action::SplitHorizontal => "split_horizontal".into(),
             Action::Mod(s) => s.clone(),
             Action::Unsupported(s) => format!("unsupported:{s}"),
         }
@@ -175,6 +187,15 @@ pub fn action_for_command(cmd: &str) -> Action {
         "help" => Action::Help,
         "reload_config" | "reload" => Action::ReloadConfig,
         "report_issue" | "report.issue" => Action::ReportIssue,
+        "new_terminal" | "new_tab" | "tab.new" | "pane.new" | "terminal.new" => {
+            Action::NewTerminal
+        }
+        "split_vertical" | "split.vertical" | "pane.split_vertical" | "pane.split" => {
+            Action::SplitVertical
+        }
+        "split_horizontal" | "split.horizontal" | "pane.split_horizontal" => {
+            Action::SplitHorizontal
+        }
         // herdr-app commands with an rtui equivalent
         "window.close" | "app.quit" => Action::Quit,
         "agent.next" | "tab.next" | "space.next" => Action::SelectNext,
@@ -193,6 +214,37 @@ pub fn action_for_command(cmd: &str) -> Action {
         "layout.toggle" => Action::ToggleSidebar,
         "app.help" => Action::Help,
         _ => Action::Unsupported(cmd.into()),
+    }
+}
+
+/// Built-in new-pane prefix bindings (#78), used only when
+/// neither keys.json nor the loaded mod binds the chord — so
+/// `prefix+c`/`v`/`-` work with the default mod, while a mod
+/// binding (e.g. changelog's `prefix+c`) still wins. Returns
+/// None when hotkeys are disabled/remapped by config.
+pub fn builtin_prefix_action(
+    chord: &Chord,
+    hotkeys_enabled: bool,
+    remap: &std::collections::BTreeMap<String, String>,
+) -> Option<Action> {
+    if !chord.prefix || chord.ctrl || chord.alt || chord.cmd || !hotkeys_enabled {
+        return None;
+    }
+    let spec = chord.describe();
+    if let Some(v) = remap.get(&spec) {
+        if v.is_empty() {
+            return None;
+        }
+        return match action_for_command(v) {
+            Action::Unsupported(_) => None,
+            a => Some(a),
+        };
+    }
+    match chord.key.as_str() {
+        "c" if !chord.shift => Some(Action::NewTerminal),
+        "v" if !chord.shift => Some(Action::SplitVertical),
+        "-" => Some(Action::SplitHorizontal),
+        _ => None,
     }
 }
 
@@ -259,7 +311,7 @@ pub fn parse_chord(spec: &str) -> Result<Chord, String> {
             segs.pop();
             segs.push("-");
         }
-        parts.extend(segs.into_iter().filter(|s| !s.is_empty() || chunk == "-"));
+        parts.extend(segs.into_iter().filter(|s| !s.is_empty()));
     }
     if parts.is_empty() {
         return Err(format!("bad key spec: {spec}"));
@@ -1718,5 +1770,32 @@ mod tests {
             resolve("example"),
             Some(cwd.join("mods/example/mod.js"))
         );
+    }
+    #[test]
+    fn new_pane_actions_and_builtin_prefix() {
+        // #78: action names + built-in prefix fallback.
+        assert_eq!(action_for_command("new_terminal"), Action::NewTerminal);
+        assert_eq!(action_for_command("tab.new"), Action::NewTerminal);
+        assert_eq!(action_for_command("split_vertical"), Action::SplitVertical);
+        assert_eq!(action_for_command("pane.split_horizontal"), Action::SplitHorizontal);
+        let none = std::collections::BTreeMap::new();
+        for (spec, want) in [
+            ("prefix+c", Action::NewTerminal),
+            ("prefix+v", Action::SplitVertical),
+            ("prefix+minus", Action::SplitHorizontal),
+            ("prefix+-", Action::SplitHorizontal),
+        ] {
+            assert_eq!(
+                builtin_prefix_action(&parse_chord(spec).unwrap(), true, &none),
+                Some(want), "{spec}");
+        }
+        // Disabled hotkeys / remap-to-empty turn the built-in off;
+        // other chords are not built in.
+        assert_eq!(builtin_prefix_action(&parse_chord("prefix+c").unwrap(), false, &none), None);
+        let mut remap = std::collections::BTreeMap::new();
+        remap.insert("prefix+c".to_string(), String::new());
+        assert_eq!(builtin_prefix_action(&parse_chord("prefix+c").unwrap(), true, &remap), None);
+        assert_eq!(builtin_prefix_action(&parse_chord("prefix+q").unwrap(), true, &none), None);
+        assert_eq!(builtin_prefix_action(&parse_chord("c").unwrap(), true, &none), None);
     }
 }
