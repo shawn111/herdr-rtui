@@ -33,9 +33,14 @@ jobs:
       - name: Assemble site
         run: |
           mkdir -p _site/assets/gallery
-          cp docs/index.html docs/index.zh-TW.html docs/gallery.html _site/
+          cp docs/index.html docs/index.zh-TW.html docs/gallery.html docs/try.html _site/
           cp assets/logo.png assets/logo-icon.png assets/preview.gif assets/preview.png _site/assets/
           cp assets/gallery/*.png _site/assets/gallery/
+          # Same-origin aarch64-musl tarball for unkernel try page
+          # (GitHub release assets have no CORS for browser fetch).
+          mkdir -p _site/try
+          url=$(curl -s https://api.github.com/repos/shawn111/herdr-rtui/releases/latest | grep -o 'https://[^"]*aarch64-unknown-linux-musl.tar.gz' | head -1)
+          if [ -n "$url" ]; then curl -sL "$url" -o _site/try/herdr-rtui-aarch64-musl.tar.gz; ls -lh _site/try/; else echo "no aarch64-musl asset yet"; fi
 
       - uses: actions/configure-pages@v5
 

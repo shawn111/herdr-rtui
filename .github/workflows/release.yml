@@ -56,6 +56,14 @@ jobs:
           # Termux; it cannot run on the runner, so this leg is
           # build-only (no test/smoke). Native in-Termux build:
           # scripts/install-termux.sh.
+          # aarch64 musl (static): runs in Alpine / unkernel
+          # browser demo (docs/try.html). Cross via zig cc.
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+            musl: true
+            cross: true
+            zigbuild: true
           - os: ubuntu-latest
             target: aarch64-linux-android
             archive: tar.gz
@@ -74,10 +82,20 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Install musl tools
-        if: matrix.musl
+        if: matrix.musl && !matrix.zigbuild
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
+
+      - name: Set up zig (aarch64 musl cross)
+        if: matrix.zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild
+        if: matrix.zigbuild
+        run: pip install cargo-zigbuild
 
       - name: Test
         # musl test binaries would run on the same runner, but the
@@ -120,7 +138,9 @@ jobs:
       - name: Build release
         shell: bash
         run: |
-          if [ "${{ matrix.android }}" = "true" ]; then
+          if [ "${{ matrix.zigbuild }}" = "true" ]; then
+            cargo zigbuild --release --workspace --target ${{ matrix.target }}
+          elif [ "${{ matrix.android }}" = "true" ]; then
             cargo build --release --workspace --no-default-features --target ${{ matrix.target }} # prebuilt Termux = JSON mods; full JS via install-termux.sh
           else
             cargo build --release --workspace --target ${{ matrix.target }}
