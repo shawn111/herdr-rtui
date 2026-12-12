@@ -617,65 +617,72 @@ fn check(args: &Args) -> Result<(), String> {
     refresh_output(&mut snap, app.selected);
     let mod_path = args.mod_path();
     let watcher = ModWatcher::new_with(mod_path.clone(), herdr_data(&snap, &app, &args.cfg))?;
-    println!("herdr-rtui {VERSION} --check");
-    args.cfg.print_report();
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "herdr-rtui {VERSION} --check");
+    out.push_str(&args.cfg.report_text());
     let (hotkeys, notes) = args.cfg.resolve_mod_hotkeys(&watcher.hotkeys);
     for (chord, action) in &hotkeys {
-        println!("mod hotkey: {} -> {}", chord.describe(), action.name());
+        let _ = writeln!(out, "mod hotkey: {} -> {}", chord.describe(), action.name());
     }
     for n in &notes {
-        println!("mod hotkey ignored: {n}");
+        let _ = writeln!(out, "mod hotkey ignored: {n}");
     }
-    println!("hc: {}", snap.source);
+    let _ = writeln!(out, "hc: {}", snap.source);
     // --check reports auto-launch, it never launches.
-    println!(
+    let _ = writeln!(out, 
         "auto-launch: {} (TUI startup only; --check/--snapshot/--demo never launch)",
         if args.cfg.auto_launch_hc { "enabled" } else { "disabled" }
     );
     if args.cfg.auto_launch_hc {
         match hc::find_hc_binary(args.cfg.hc_path.as_deref()) {
-            Some(bin) => println!("auto-launch hc binary: {}", bin.display()),
-            None => println!(
-                "auto-launch hc binary: not found (checked hc_path, $HC_BIN, PATH) — install hc or set hc_path"
-            ),
+            Some(bin) => {
+                let _ = writeln!(out, "auto-launch hc binary: {}", bin.display());
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "auto-launch hc binary: not found (checked hc_path, $HC_BIN, PATH) — install hc or set hc_path"
+                );
+            }
         }
     }
-    println!("hc socket candidates tried:");
+    let _ = writeln!(out, "hc socket candidates tried:");
     for d in &snap.diagnostic {
-        println!("  - {d}");
+        let _ = writeln!(out, "  - {d}");
     }
     if !snap.live {
-        println!("next steps for a real terminal (not demo):");
+        let _ = writeln!(out, "next steps for a real terminal (not demo):");
         if args.demo {
-            println!("  1. You passed --demo; re-run without it: herdr-rtui --check");
+            let _ = writeln!(out, "  1. You passed --demo; re-run without it: herdr-rtui --check");
         }
-        println!("  1. Just run the TUI: herdr-rtui");
+        let _ = writeln!(out, "  1. Just run the TUI: herdr-rtui");
         if args.cfg.auto_launch_hc {
-            println!("     Auto-launch runs 'hc run --bg --name shell $SHELL' once");
-            println!("     if no socket answers, then connects to the real terminal.");
+            let _ = writeln!(out, "     Auto-launch runs 'hc run --bg --name shell $SHELL' once");
+            let _ = writeln!(out, "     if no socket answers, then connects to the real terminal.");
         } else {
-            println!("     Auto-launch is disabled (auto_launch_hc/--no-auto-launch);");
-            println!("     remove that, or start hc yourself (step 2).");
+            let _ = writeln!(out, "     Auto-launch is disabled (auto_launch_hc/--no-auto-launch);");
+            let _ = writeln!(out, "     remove that, or start hc yourself (step 2).");
         }
-        println!("  2. Check/start the core manually:");
-        println!("       hc server status");
-        println!("       hc run --bg --name shell sh");
-        println!("       hc ls");
-        println!("  3. Socket elsewhere? Point rtui at it:");
-        println!("       HC_SOCKET=/path/to/herdr-core/default.sock herdr-rtui --check");
-        println!("     (or --socket <path>, or --session <name> if the session differs)");
-        println!("  4. When --check says 'hc connected', run: herdr-rtui");
-        println!("     Tab switches pane, Enter focuses the terminal, Esc goes back.");
+        let _ = writeln!(out, "  2. Check/start the core manually:");
+        let _ = writeln!(out, "       hc server status");
+        let _ = writeln!(out, "       hc run --bg --name shell sh");
+        let _ = writeln!(out, "       hc ls");
+        let _ = writeln!(out, "  3. Socket elsewhere? Point rtui at it:");
+        let _ = writeln!(out, "       HC_SOCKET=/path/to/herdr-core/default.sock herdr-rtui --check");
+        let _ = writeln!(out, "     (or --socket <path>, or --session <name> if the session differs)");
+        let _ = writeln!(out, "  4. When --check says 'hc connected', run: herdr-rtui");
+        let _ = writeln!(out, "     Tab switches pane, Enter focuses the terminal, Esc goes back.");
     }
     {
         let data = herdr_data(&snap, &app, &args.cfg);
-        println!(
+        let _ = writeln!(out, 
             "workdir: {} ({})",
             data.workdir.as_deref().unwrap_or("demo-workspace"),
             data.workdir_source
         );
     }
-    println!(
+    let _ = writeln!(out, 
         "events: {}",
         if snap.live {
             "events.subscribe held by the TUI (not in --check)"
@@ -683,15 +690,15 @@ fn check(args: &Args) -> Result<(), String> {
             "demo (no subscription; TUI subscribes when live)"
         }
     );
-    println!("terminals ({}):", snap.terminals.len());
+    let _ = writeln!(out, "terminals ({}):", snap.terminals.len());
     for t in &snap.terminals {
-        println!("  {} — {} ({} output lines)", t.label, t.detail, t.output.len());
+        let _ = writeln!(out, "  {} — {} ({} output lines)", t.label, t.detail, t.output.len());
     }
-    println!("machines ({}):", snap.machines.len());
+    let _ = writeln!(out, "machines ({}):", snap.machines.len());
     for m in &snap.machines {
-        println!("  {} — {}", m.label, m.detail);
+        let _ = writeln!(out, "  {} — {}", m.label, m.detail);
     }
-    println!(
+    let _ = writeln!(out, 
         "mod: {} ({} nodes, root={}, kind={:?}, timers={})",
         mod_path.display(),
         watcher.node.count(),
@@ -700,14 +707,28 @@ fn check(args: &Args) -> Result<(), String> {
         watcher.timer_count()
     );
     if watcher.timer_count() > 0 {
-        println!("mod timers: not waited on in --check (first render only)");
+        let _ = writeln!(out, "mod timers: not waited on in --check (first render only)");
     }
-    println!(
+    let _ = writeln!(out, 
         "{}",
         serde_json::to_string_pretty(&watcher.node).map_err(|e| e.to_string())?
     );
-    println!("check: ok");
-    Ok(())
+    // Config errors fail --check (#36): scripts/CI must be able
+    // to detect a broken config from the exit code alone. The
+    // TUI itself stays lenient (falls back, never crashes).
+    let errors = &args.cfg.report.errors;
+    if errors.is_empty() {
+        let _ = writeln!(out, "check: ok");
+        print_text(&out);
+        Ok(())
+    } else {
+        let _ = writeln!(out, "check: failed ({} config error(s))", errors.len());
+        print_text(&out);
+        Err(format!(
+            "{} config error(s); see 'config error:' lines above",
+            errors.len()
+        ))
+    }
 }
 
 /// New-issue page the report points at (issue #38).
@@ -1333,13 +1354,16 @@ fn snapshot(args: &Args) -> Result<(), String> {
         .draw(|f| draw(f, &snap, &watcher, &mut hitboxes, None, &app, events_label(&snap, None), &args.cfg, None, &LayoutState::from_cfg(&args.cfg)))
         .map_err(|e| e.to_string())?;
     let buffer = terminal.backend().buffer().clone();
+    let mut out = String::new();
     for y in 0..buffer.area.height {
         let mut line = String::new();
         for x in 0..buffer.area.width {
             line.push_str(buffer[(x, y)].symbol());
         }
-        println!("{}", line.trim_end());
+        out.push_str(line.trim_end());
+        out.push('\n');
     }
+    print_text(&out);
     Ok(())
 }
 
@@ -2045,6 +2069,24 @@ mod tests {
         assert!(output.iter().any(|l| l.contains("demo")), "{output:?}");
         // Other terminals untouched.
         assert!(!snap.terminals[1].output.iter().any(|l| l.contains("echo hi")));
+    }
+
+    #[test]
+    fn check_fails_on_config_errors() {
+        // #36: --check exits nonzero when config has errors.
+        let mut cfg = config::Config::default();
+        cfg.report.errors.push("theme \"nope\" not found".into());
+        let args = Args {
+            mod_path: Some(PathBuf::from("../../mods/example-json/mod.js")),
+            demo: true,
+            check: true,
+            snapshot: false,
+            report_issue: false,
+            overrides: config::Overrides::default(),
+            cfg,
+        };
+        let err = check(&args).unwrap_err();
+        assert!(err.contains("config error"), "{err}");
     }
 
     #[cfg(feature = "quickjs")]
