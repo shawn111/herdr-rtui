@@ -21,6 +21,10 @@
   human says ready. npm no longer auto-publishes on release.
 
 ### Fixed
+- Dev musl artifact build no longer fails its own test step:
+  the version stamp (`HERDR_RTUI_BUILD_VERSION`) is scoped to
+  the release build step only, and the changelog test checks
+  the base version, not the stamped dev version.
 - No-QuickJS build no longer exits when the default mod on
   disk uses import syntax (e.g. `--check --demo` from a repo
   checkout, which broke dev CI smoke): it falls back to the
