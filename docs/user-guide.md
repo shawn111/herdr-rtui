@@ -119,6 +119,23 @@ cd herdr-rtui-<tag>-x86_64-unknown-linux-musl
 ./herdr-rtui --demo
 ```
 
+### Dev build (rolling prerelease)
+
+Every merge to `main` auto-builds a Linux x86_64 musl-only dev
+build and publishes it to the rolling `dev` prerelease (fixed
+tag and asset name, replaced each merge; version-stamped like
+`0.2.7-12121607`). It is a prerelease, never the stable
+"Latest" release, and npm is not published from it. Download
+with plain `wget`, no GitHub login needed:
+
+```sh
+wget https://github.com/shawn111/herdr-rtui/releases/download/dev/herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz
+wget https://github.com/shawn111/herdr-rtui/releases/download/dev/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt
+tar xzf herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz
+./herdr-rtui-v*/herdr-rtui --version
+```
+
 Platform notes, honestly:
 
 - **macOS** talks to `hc` over the same Unix socket as Linux.
@@ -919,6 +936,22 @@ needs a VT emulator — future work.
 
 **Where do agents learn this?** `herdr-rtui --skill` prints the agent
 skill; the same text lives in `skills/herdr-rtui/SKILL.md`.
+
+## Credits / inspiration
+
+- [Zellij](https://zellij.dev/) — pane border style inspiration.
+- [herdr-app / herdr-core](https://herdr.dev/) — the app/core this
+  client complements; source of the config/mod formats.
+- [Ratatui](https://ratatui.rs/) — the character-cell UI library.
+- [Gemini](https://gemini.google.com/) (Google) — the project
+  idea was shaped in conversation with Gemini / Google AI Mode,
+  and Gemini later suggested the Critic → Evidence → Fix loop
+  behind the self-review / `verify-real.sh` gate (see
+  [self-review.md](self-review.md)). Thank you.
+- [pairmux](https://github.com/treeleaves30760/pairmux) — persistent
+  terminals for AI coding agents with human takeover/hand-back,
+  by a colleague and good friend; a design we learn from, see
+  [pairmux-learning.md](pairmux-learning.md).
 
 ## Feature tour, step by step
 

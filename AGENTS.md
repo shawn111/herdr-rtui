@@ -82,7 +82,7 @@ cargo run -p herdr-rtui -- --skill   # agent skill text (skills/herdr-rtui/SKILL
 - User-configurable where possible (e.g. `border_style`, `padding`); CLI flags mirror settings keys in kebab-case.
 - Converter/report tools must list what is **not supported** with line numbers; nothing silently dropped.
 - Keep public writing generic: no private, company, or machine-specific details in README, docs, commits, issues, or release notes. Say "headless / no-GPU machines".
-- Borders: Zellij-style rounded panes by default, title in border, tight padding. Credit inspirations (herdr, Zellij, Ratatui) in README.
+- Borders: Zellij-style rounded panes by default, title in border, tight padding. Credit inspirations (herdr, Zellij, Ratatui, pairmux, Gemini — idea shaped with Gemini / Google AI Mode, and Gemini suggested the Critic → Evidence → Fix self-review / verify-real loop) in README.
 
 ## Releases (dev musl vs full, issue #94)
 
@@ -91,11 +91,15 @@ cargo run -p herdr-rtui -- --skill   # agent skill text (skills/herdr-rtui/SKILL
   all functions/code stay in tree. Every push to `main` (merged
   PR) auto-runs `release` as a dev build: musl tarball only,
   version-stamped `<base>-<MMDDHHMM>` (Asia/Taipei, e.g.
-  `0.2.7-12121607`), uploaded as workflow artifact
-  `herdr-rtui-<version>-musl-dev` (14-day retention) to download
-  and test — no GitHub Release, no npm, so "latest" never moves
-  on a dev build. Manual `release` run `full=false` rebuilds one
-  on demand. Never build all platforms for dev.
+  `0.2.7-12121607`), published to the rolling **`dev`
+  prerelease** (fixed tag + asset name, replaced each merge,
+  `scripts/publish-dev-release.sh`) so anyone can download it
+  without a GitHub login — Actions artifacts 404 for `wget`:
+  `wget https://github.com/shawn111/herdr-rtui/releases/download/dev/herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz`
+  It is a prerelease, never "Latest", and npm is untouched, so
+  "latest" never moves on a dev build. Manual `release` run
+  `full=false` rebuilds/republishes one on demand. Never build
+  all platforms for dev.
 - **Full (human-ready only):** rebuild all platforms only when a
   human says ready — manual `test` run with `full=true` for the
   macOS/Windows/Android matrix, then manual `release` run with

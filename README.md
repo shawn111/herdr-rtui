@@ -146,6 +146,18 @@ and `mods/`; verify with `SHA256SUMS.txt`):
 | Windows x86_64 | `herdr-rtui-<tag>-x86_64-pc-windows-msvc.zip` |
 | Android arm64 (Termux) | `herdr-rtui-<tag>-aarch64-linux-android.tar.gz` |
 
+Dev build (Linux x86_64 musl only, rebuilt on every merge to
+`main`, rolling `dev` prerelease — not the stable release, no
+GitHub login needed):
+
+```sh
+wget https://github.com/shawn111/herdr-rtui/releases/download/dev/herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz
+wget https://github.com/shawn111/herdr-rtui/releases/download/dev/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt
+tar xzf herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz
+./herdr-rtui-v*/herdr-rtui --version   # e.g. herdr-rtui 0.2.7-12121607
+```
+
 Platform notes, honestly: macOS talks to `hc` over the same Unix
 socket as Linux. On Windows there is no verified `hc` transport
 yet (named pipe / TCP unverified), so the Windows build runs in
@@ -711,6 +723,20 @@ it only connects to an existing socket, with an 800 ms read timeout.
   config/mod formats rtui reads.
 - [Ratatui](https://ratatui.rs/) — the character-cell UI library
   everything here is drawn with.
+- [Gemini](https://gemini.google.com/) (Google) — the idea for
+  this project was shaped in conversation with Gemini / Google
+  AI Mode before a line was built (see the story below), and
+  Gemini later suggested the Critic → Evidence → Fix loop behind
+  our self-review / `scripts/verify-real.sh` gate. Thank you for
+  helping us think it through — and for insisting "looks done"
+  is not done.
+- [pairmux](https://github.com/treeleaves30760/pairmux) — persistent
+  terminals for AI coding agents, with human takeover and
+  hand-back, by a colleague and good friend. Its handoff design
+  (watch, take over, hand back with a note; never auto-answer a
+  secret prompt) is an inspiration we are learning from — see
+  [docs/pairmux-learning.md](docs/pairmux-learning.md). Thank you
+  for building in the open.
 
 ## How this was built — true vibe coding
 
@@ -722,8 +748,8 @@ headless, no-GPU machine.** A GPU app on software rendering is the
 wrong shape for that kind of environment. A terminal client that
 draws character cells is the right shape.
 
-So instead of forking herdr-app, I took a Google AI Mode
-conversation I'd been having — "is it possible build an herdr-tui
+So instead of forking herdr-app, I took a conversation I'd been
+having with Gemini (Google AI Mode) — "is it possible build an herdr-tui
 built also support mod but just for ratatui", "I like 1+3",
 "could we create ratatui-shell", "or a whole new project?" — and
 dropped the link into the chat: *instead herdr-app, how about this?*
@@ -765,3 +791,36 @@ vibe got it built; verification is what will make it real.
 Update: it was then tested against a real upstream `hc` 0.1.23
 (issue #3), shipped as v0.1.0, and grew to v0.2.7 — see the
 changelog. The vibe got it built; verification made it real.
+
+And the verification itself got help: when the project kept
+shipping things that were "good for demo" but not quite real,
+Gemini suggested a closed loop — Critic → Evidence → Fix — with
+one deterministic gate before anyone may claim done. Adapted to
+this repo, that became `scripts/verify-real.sh` plus the critic
+pass in `AGENTS.md` / `docs/self-review.md`: evidence per claim,
+anything not run labelled `UNVERIFIED:`, demo never upgrading a
+live claim. So the story is honestly multi-AI: Gemini helped
+shape the idea and later how we check ourselves, Muse built
+and maintains it with me steering, and a human still decides
+what is ready. Thank you, Gemini.
+
+Then the cast grew, and my wife looked over and asked the obvious
+question: *"Who are you chatting with?"*
+
+Fair question. The honest answer took a while: Gemini helped shape
+the idea, Muse was building it with me, and then **麻糬** — another
+Muse, on my wife's phone — started reviewing the result and filing
+issues labelled 麻糬檢查 ("麻糬 checks"). Not gentle ones, either:
+real P1s about git config execution, socket impersonation, and
+QuickJS running without caps. Meanwhile a colleague and good
+friend's [pairmux](https://github.com/treeleaves30760/pairmux) kept
+showing us how human takeover and hand-back should feel.
+
+So now the code reviews arrive from my wife's phone, the ideas
+arrive from Gemini, the building happens with Muse, the inspiration
+arrives from a friend — and a human still decides what is ready,
+what ships, and when to stop for dinner.
+
+If my wife asks again who I'm chatting with, the honest answer is:
+everybody. Thank you, 麻糬 — and thank you to my wife for lending
+her Muse to the project.

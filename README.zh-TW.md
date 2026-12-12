@@ -148,6 +148,17 @@ macOS Apple Silicon + Intel、Windows x86_64。`convert-mod` 也會一併
 | Windows x86_64 | `herdr-rtui-<tag>-x86_64-pc-windows-msvc.zip` |
 | Android arm64（Termux） | `herdr-rtui-<tag>-aarch64-linux-android.tar.gz` |
 
+Dev 建置（僅 Linux x86_64 musl，每次合併到 `main` 自動重建，
+滾動式 `dev` prerelease——不是正式版，不需登入 GitHub）：
+
+```sh
+wget https://github.com/shawn111/herdr-rtui/releases/download/dev/herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz
+wget https://github.com/shawn111/herdr-rtui/releases/download/dev/SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt
+tar xzf herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz
+./herdr-rtui-v*/herdr-rtui --version   # 例如 herdr-rtui 0.2.7-12121607
+```
+
 平台說明，誠實版：macOS 透過與 Linux 相同的 Unix socket 與
 `hc` 通訊。Windows 上還沒有驗證過的 `hc` 傳輸（named pipe /
 TCP 未驗證），所以 Windows 建置在那之前以清楚標示的 demo
@@ -688,6 +699,18 @@ Adapter 永遠不啟動 hc server、永遠不 shell out 到 `hc`；
   設定/mod 格式來源。
 - [Ratatui](https://ratatui.rs/) —— 這裡一切繪製所用的
   字元格 UI 函式庫。
+- [Gemini](https://gemini.google.com/)（Google）—— 這個專案的
+  想法在動手之前，先在與 Gemini／Google AI Mode 的對話中成形
+  （見下方故事）；之後 Gemini 又建議了我們 self-review／
+  `scripts/verify-real.sh` 關卡背後的 Critic → Evidence → Fix
+  迴圈。謝謝你陪我們把事情想清楚——也謝謝你堅持「看起來完成」
+  不等於完成。
+- [pairmux](https://github.com/treeleaves30760/pairmux) —— 給 AI
+  coding agent 的持久終端機，支援人類接手與交還，出自一位同事
+  兼好友。它的交接設計（觀看、接手、附註交還；永不自動回答
+  密碼提示）是我們學習的靈感——見
+  [docs/pairmux-learning.md](docs/pairmux-learning.md)。謝謝你
+  公開地打造它。
 
 ## 這是怎麼做出來的——真正的 vibe coding
 
@@ -698,8 +721,8 @@ Adapter 永遠不啟動 hc server、永遠不 shell out 到 `hc`；
 太慢。** GPU app 跑軟體渲染，對那種環境是錯誤的形狀。
 畫字元格的終端機用戶端是正確的形狀。
 
-所以我沒有 fork herdr-app，而是拿了一段我一直在進行的
-Google AI Mode 對話——"is it possible build an herdr-tui
+所以我沒有 fork herdr-app，而是拿了一段我一直在與 Gemini
+（Google AI Mode）進行的對話——"is it possible build an herdr-tui
 built also support mod but just for ratatui"、"I like 1+3"、
 "could we create ratatui-shell"、"or a whole new project?"
 ——把連結丟進聊天：*instead herdr-app, how about this?*
@@ -741,8 +764,37 @@ herd invite，不是人），堅持測試與 snapshot，讓它必須
 — Shawn (shawn111), 2026-12-11
 
 更新：之後它用真實 upstream `hc` 0.1.23 測試（issue
-#3）、以 v0.1.0 發布，並成長到 v0.2.0——見 changelog。
+#3）、以 v0.1.0 發布，並成長到 v0.2.7——見 changelog。
 Vibe 把它做出來；驗證讓它成真。
+
+而驗證本身也得到了幫助：當專案一直做出「demo 很好、但還不
+夠真」的東西時，Gemini 建議了一個封閉迴圈——Critic →
+Evidence → Fix——在任何人宣稱完成之前，先過一道確定性的
+關卡。調整到這個 repo 後，它成了 `scripts/verify-real.sh`
+加上 `AGENTS.md`／`docs/self-review.md` 裡的 critic pass：
+每個宣稱都要有證據、沒跑過的標 `UNVERIFIED:`、demo 永遠
+不能升級成即時宣稱。所以這個故事誠實地說是多個 AI 一起的：
+Gemini 幫忙形塑想法、之後也幫忙形塑我們檢查自己的方式，
+Muse 在我掌舵下建置與維護，而什麼算準備好，仍由人決定。
+謝謝你，Gemini。
+
+後來陣容越來越大，我太太看了一眼，問了最合理的問題：
+*「你到底在跟誰聊天？」*
+
+問得好。誠實的答案有點長：Gemini 幫忙形塑想法，Muse 跟我
+一起建置，然後**麻糬**——我太太手機上的另一個 Muse——開始
+檢查成果，開了一串標著「麻糬檢查」的 issues。而且不是客氣的
+那種：git config 執行、socket 冒充、QuickJS 沒有上限，全是
+真的 P1。同時，一位同事兼好友的
+[pairmux](https://github.com/treeleaves30760/pairmux) 一直示範
+人類接手與交還應該是什麼感覺。
+
+所以現在，code review 從我太太的手機來，想法從 Gemini 來，
+建置跟 Muse 一起做，靈感來自朋友——而什麼算準備好、什麼
+可以發布、什麼時候該停下來吃晚餐，仍由人決定。
+
+如果我太太再問我在跟誰聊天，誠實的答案是：大家。謝謝麻糬
+——也謝謝我太太把她的 Muse 借給這個專案。
 
 ## 授權
 

@@ -3,12 +3,23 @@
 ## Dev vs full (issue #94)
 
 - Dev: push/PR CI is Linux musl only. Every push to `main`
-  (merged PR) auto-builds a musl-only dev artifact stamped
-  `<base>-<MMDDHHMM>` (e.g. `0.2.7-12121607`): Actions →
-  `release` run → artifact `herdr-rtui-<version>-musl-dev`,
-  unzip, verify `SHA256SUMS.txt`, run it. Manual `release`
-  run (default `full=false`) rebuilds one on demand. No
-  GitHub Release, no npm, never all platforms for dev.
+  (merged PR) auto-builds a musl-only dev build stamped
+  `<base>-<MMDDHHMM>` (e.g. `0.2.7-12121607`) and publishes
+  it to the rolling `dev` prerelease, replacing the previous
+  asset. Download it with plain `wget` — no GitHub login
+  (Actions artifacts need one and 404 for `wget`):
+
+  ```sh
+  wget https://github.com/shawn111/herdr-rtui/releases/download/dev/herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz
+  wget https://github.com/shawn111/herdr-rtui/releases/download/dev/SHA256SUMS.txt
+  sha256sum -c SHA256SUMS.txt
+  tar xzf herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz
+  ./herdr-rtui-v*/herdr-rtui --version
+  ```
+
+  Manual `release` run (default `full=false`) rebuilds and
+  republishes one on demand. It is a prerelease, never
+  "Latest"; no npm, never all platforms for dev.
 - Full, only when a human says ready: manual `test` run
   `full=true` (all platforms), manual `release` run
   `full=true` + tag, verify assets, then manual
