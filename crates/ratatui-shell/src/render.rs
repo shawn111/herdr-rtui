@@ -425,7 +425,7 @@ pub fn render_styled(
     hitboxes: &mut Vec<Hitbox>,
     pane: &PaneStyle,
 ) {
-    render_node(frame, area, node, hitboxes, pane, Flush::default(), area);
+    render_node(frame, area, node, hitboxes, pane, Flush::default(), area, 0);
     merge_border_junctions(frame.buffer_mut(), area);
 }
 
@@ -445,7 +445,7 @@ pub fn render_styled_in_frame(
     hitboxes: &mut Vec<Hitbox>,
     pane: &PaneStyle,
 ) {
-    render_node(frame, inner, node, hitboxes, pane, Flush::ALL, frame_area);
+    render_node(frame, inner, node, hitboxes, pane, Flush::ALL, frame_area, 0);
     merge_border_junctions(frame.buffer_mut(), frame_area);
 }
 
@@ -457,13 +457,24 @@ fn render_node(
     pane: &PaneStyle,
     flush: Flush,
     limit: Rect,
+    depth: usize,
 ) {
+    // Defence in depth (#82): trees are validated at entry,
+    // but a programmatically built deep tree must not
+    // stack-overflow render either.
+    if depth > crate::MAX_TREE_DEPTH {
+        frame.render_widget(
+            Paragraph::new("<mod tree too deep>"),
+            area,
+        );
+        return;
+    }
     if area.width == 0 || area.height == 0 {
         return;
     }
     match node.kind.as_str() {
-        "v_flex" => flex(frame, area, node, Direction::Vertical, hitboxes, pane, flush, limit),
-        "h_flex" => flex(frame, area, node, Direction::Horizontal, hitboxes, pane, flush, limit),
+        "v_flex" => flex(frame, area, node, Direction::Vertical, hitboxes, pane, flush, limit, depth),
+        "h_flex" => flex(frame, area, node, Direction::Horizontal, hitboxes, pane, flush, limit, depth),
         "div" => {
             let (inner, child_flush) = if node.title.is_some() || node.padding > 0 {
                 let bordered = is_bordered(node, pane);
@@ -503,7 +514,7 @@ fn render_node(
                 }
                 (area, flush)
             };
-            flex(frame, inner, node, Direction::Vertical, hitboxes, pane, child_flush, limit);
+            flex(frame, inner, node, Direction::Vertical, hitboxes, pane, child_flush, limit, depth);
         }
         "text" | "paragraph" => {
             frame.render_widget(
@@ -627,6 +638,7 @@ fn flex(
     pane: &PaneStyle,
     flush: Flush,
     limit: Rect,
+    depth: usize,
 ) {
     if node.children.is_empty() {
         if let Some(t) = &node.text {
@@ -691,7 +703,7 @@ fn flex(
                 right: flush.right && i == last,
             },
         };
-        render_node(frame, chunk, child, hitboxes, pane, child_flush, limit);
+        render_node(frame, chunk, child, hitboxes, pane, child_flush, limit, depth + 1);
     }
 }
 

@@ -100,6 +100,30 @@ pub struct UiNode {
     pub underline: bool,
 }
 
+/// Resource caps for mod-supplied UI trees (#82). Generous vs
+/// shipped mods (tens of nodes) and terminal size, far below
+/// host OOM / stack-overflow territory.
+pub const MAX_TREE_NODES: usize = 10_000;
+pub const MAX_TREE_DEPTH: usize = 64;
+pub const MAX_TREE_STRING: usize = 64 * 1024;
+pub const MAX_TREE_STRING_TOTAL: usize = 2 * 1024 * 1024;
+pub const MAX_TREE_ROWS: usize = 2_000;
+pub const MAX_TREE_COLS: usize = 64;
+
+/// Iterative drop (#82): the derived recursive drop of a deeply
+/// nested tree (however constructed) would overflow the host
+/// stack. Drain descendants into a worklist, leaving each node
+/// childless before it drops.
+impl Drop for UiNode {
+    fn drop(&mut self) {
+        let mut stack: Vec<UiNode> = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
+            // `node` now has no children: its own drop is shallow.
+        }
+    }
+}
+
 fn is_zero(n: &u16) -> bool { *n == 0 }
 fn is_false(b: &bool) -> bool { !*b }
 
@@ -251,8 +275,88 @@ impl UiNode {
         self
     }
     /// Total node count, for --check output and tests.
+    /// Iterative: a hostile/deep tree must not overflow the
+    /// host stack just by being counted (#82).
     pub fn count(&self) -> usize {
-        1 + self.children.iter().map(UiNode::count).sum::<usize>()
+        let mut n = 0usize;
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            n += 1;
+            stack.extend(node.children.iter());
+        }
+        n
+    }
+
+    /// Validate a mod-supplied tree against resource caps
+    /// (#82), iteratively. Called at tree entry (JS extract and
+    /// JSON-tree parse) before the tree is cloned/rendered, so
+    /// count/depth/string bombs are rejected with an error
+    /// instead of OOMing or stack-overflowing the host.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut nodes = 0usize;
+        let mut strings = 0usize;
+        let mut stack: Vec<(&UiNode, usize)> = vec![(self, 1)];
+        while let Some((node, depth)) = stack.pop() {
+            if depth > MAX_TREE_DEPTH {
+                return Err(format!(
+                    "mod: UI tree deeper than {MAX_TREE_DEPTH} levels (rejected, #82)"
+                ));
+            }
+            nodes += 1;
+            if nodes > MAX_TREE_NODES {
+                return Err(format!(
+                    "mod: UI tree over {MAX_TREE_NODES} nodes (rejected, #82)"
+                ));
+            }
+            let mut check = |s: &str| -> Result<(), String> {
+                if s.len() > MAX_TREE_STRING {
+                    return Err(format!(
+                        "mod: UI string over {MAX_TREE_STRING} bytes (rejected, #82)"
+                    ));
+                }
+                strings += s.len();
+                if strings > MAX_TREE_STRING_TOTAL {
+                    return Err(format!(
+                        "mod: UI strings over {MAX_TREE_STRING_TOTAL} bytes total (rejected, #82)"
+                    ));
+                }
+                Ok(())
+            };
+            check(&node.kind)?;
+            for s in [&node.text, &node.title, &node.on_click, &node.terminal, &node.fg, &node.bg]
+                .into_iter()
+                .flatten()
+            {
+                check(s)?;
+            }
+            for s in node.items.iter().chain(node.lines.iter()) {
+                check(s)?;
+            }
+            if node.items.len() > MAX_TREE_ROWS || node.lines.len() > MAX_TREE_ROWS {
+                return Err(format!(
+                    "mod: UI list/lines over {MAX_TREE_ROWS} rows (rejected, #82)"
+                ));
+            }
+            if node.rows.len() > MAX_TREE_ROWS {
+                return Err(format!(
+                    "mod: UI table over {MAX_TREE_ROWS} rows (rejected, #82)"
+                ));
+            }
+            for row in &node.rows {
+                if row.len() > MAX_TREE_COLS {
+                    return Err(format!(
+                        "mod: UI table over {MAX_TREE_COLS} columns (rejected, #82)"
+                    ));
+                }
+                for s in row {
+                    check(s)?;
+                }
+            }
+            for child in &node.children {
+                stack.push((child, depth + 1));
+            }
+        }
+        Ok(())
     }
 }
 

@@ -187,6 +187,11 @@ fn load_session_tracked(
     data: &HerdrData,
     entry: Option<&Path>,
 ) -> Result<LoadedMod, String> {
+    if src.len() > MAX_MOD_SOURCE {
+        return Err(format!(
+            "mod: source over {MAX_MOD_SOURCE} bytes (rejected, #82)"
+        ));
+    }
     #[cfg(feature = "quickjs")]
     match ModSession::load(src, data, entry) {
         Ok(loaded) => return Ok(loaded),
@@ -265,8 +270,10 @@ fn parse_json_tree(src: &str) -> Result<UiNode, String> {
     if end <= start {
         return Err("mod: malformed object".into());
     }
-    serde_json::from_str(&src[start..=end])
-        .map_err(|e| format!("mod: invalid tree JSON: {e}"))
+    let node: UiNode = serde_json::from_str(&src[start..=end])
+        .map_err(|e| format!("mod: invalid tree JSON: {e}"))?;
+    node.validate()?;
+    Ok(node)
 }
 
 /// Builder + `herdr` globals and the gpui-shell compatibility
@@ -1522,6 +1529,8 @@ impl rquickjs::loader::Resolver for ModResolver {
 struct ModLoader {
     /// Files read from disk, shared with the caller for hot reload.
     loaded: std::rc::Rc<std::cell::RefCell<Vec<PathBuf>>>,
+    /// Import budget spent so far (count, total bytes) (#82).
+    import_budget: std::rc::Rc<std::cell::Cell<(usize, usize)>>,
 }
 
 #[cfg(feature = "quickjs")]
@@ -1537,6 +1546,24 @@ impl rquickjs::loader::Loader for ModLoader {
             n if NODE_MODULES.contains(&n) => NODE_STUB_MODULE,
             path => {
                 // Resolved relative import: name is a canonical path.
+                // Cap count/total bytes before reading (#82):
+                // metadata size first so a huge file is never
+                // slurped into host memory.
+                let (count, total) = self.import_budget.get();
+                let size = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+                if count + 1 > MAX_IMPORT_COUNT
+                    || total.saturating_add(size) > MAX_IMPORT_TOTAL
+                    || size > MAX_MOD_SOURCE
+                {
+                    return Err(rquickjs::Error::new_loading_message(
+                        name,
+                        format!(
+                            "import budget exceeded (max {MAX_IMPORT_COUNT} files / \
+                             {MAX_IMPORT_TOTAL} bytes total, #82)"
+                        ),
+                    ));
+                }
+                self.import_budget.set((count + 1, total + size));
                 let src = std::fs::read_to_string(path).map_err(|e| {
                     rquickjs::Error::new_loading_message(name, format!("cannot read: {e}"))
                 })?;
@@ -1557,6 +1584,24 @@ const TICK_BUDGET: Duration = Duration::from_millis(250);
 /// Promise jobs pumped per tick/load before yielding to the host.
 #[cfg(feature = "quickjs")]
 const MAX_JOBS: usize = 1000;
+/// QuickJS heap cap (#82): a mod allocating multi-GB strings/
+/// ArrayBuffers inside the time budget must hit a JS OOM error,
+/// not host OOM. 64 MiB is far above shipped/gallery mods.
+#[cfg(feature = "quickjs")]
+const JS_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+/// QuickJS stack cap (#82): JS recursion errors out instead of
+/// overflowing the host thread stack.
+#[cfg(feature = "quickjs")]
+const JS_STACK_LIMIT: usize = 1024 * 1024;
+/// Mod entry source cap; imports share a total budget (#82).
+const MAX_MOD_SOURCE: usize = 1024 * 1024;
+#[cfg(feature = "quickjs")]
+const MAX_IMPORT_COUNT: usize = 64;
+#[cfg(feature = "quickjs")]
+const MAX_IMPORT_TOTAL: usize = 4 * 1024 * 1024;
+/// Extracted tree JSON cap, checked before parsing (#82).
+#[cfg(feature = "quickjs")]
+const MAX_EXTRACT_JSON: usize = 4 * 1024 * 1024;
 
 #[cfg(feature = "quickjs")]
 #[derive(serde::Deserialize)]
@@ -1632,6 +1677,8 @@ impl ModSession {
 
         let runtime =
             rquickjs::Runtime::new().map_err(|e| format!("mod: quickjs: {e}"))?;
+        runtime.set_memory_limit(JS_MEMORY_LIMIT);
+        runtime.set_max_stack_size(JS_STACK_LIMIT);
         let deadline = std::rc::Rc::new(std::cell::Cell::new(None));
         let handler_deadline = deadline.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || {
@@ -1643,7 +1690,10 @@ impl ModSession {
         let loaded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         runtime.set_loader(
             ModResolver,
-            ModLoader { loaded: loaded.clone() },
+            ModLoader {
+                loaded: loaded.clone(),
+                import_budget: std::rc::Rc::new(std::cell::Cell::new((0, 0))),
+            },
         );
         let context =
             rquickjs::Context::full(&runtime).map_err(|e| format!("mod: quickjs: {e}"))?;
@@ -1691,12 +1741,25 @@ impl ModSession {
         // JS wrapper in HERDR_GLOBAL parses/throws.
         {
             let workspace = session.workspace.clone();
+            let host_deadline = session.deadline.clone();
             session.context.with(|ctx| -> Result<(), String> {
                 use rquickjs::CatchResultExt;
                 let fail = |e: rquickjs::CaughtError| format!("mod: JS error: {e}");
                 let func = rquickjs::Function::new(
                     ctx.clone(),
                     move |op: String, arg: Option<String>| -> String {
+                        // Native calls are not interruptible
+                        // (#82): refuse to start one after the
+                        // entry deadline, so a tick cannot stack
+                        // several budgets of git/file work.
+                        if host_deadline
+                            .get()
+                            .map(|d| Instant::now() >= d)
+                            .unwrap_or(false)
+                        {
+                            return "{\"ok\":false,\"error\":\"mod deadline exceeded before host call (#82)\"}"
+                                .to_string();
+                        }
                         crate::workspace::host_call(
                             &workspace.borrow(),
                             &op,
@@ -1786,6 +1849,29 @@ impl ModSession {
         self.deadline.set(Some(Instant::now() + budget));
     }
 
+    /// Poison the session on interrupt / OOM / stack overflow
+    /// (#82): the runtime state is untrusted after any of
+    /// these, so no further JS entry until hot reload. Returns
+    /// true if poisoned.
+    fn poison_if_fatal(&mut self, e: &str) -> bool {
+        let lower = e.to_lowercase();
+        let fatal = self
+            .deadline
+            .get()
+            .map(|d| Instant::now() >= d)
+            .unwrap_or(false)
+            || lower.contains("out of memory")
+            || lower.contains("interrupted")
+            || lower.contains("stack overflow")
+            || lower.contains("maximum call stack");
+        if fatal && self.poisoned.is_none() {
+            self.poisoned = Some(e.to_string());
+            self.timers = 0;
+            self.next_due_ms = None;
+        }
+        fatal
+    }
+
     fn eval_unit(&self, code: &str) -> Result<(), String> {
         use rquickjs::CatchResultExt;
         self.context.with(|ctx| {
@@ -1807,7 +1893,9 @@ impl ModSession {
     /// Pump the QuickJS job queue (promise/microtask jobs),
     /// bounded. Returns (jobs run, first error).
     fn pump_jobs(&self) -> (usize, Option<String>) {
-        self.set_deadline(TICK_BUDGET);
+        // No deadline reset (#82): the host entry that called
+        // us (load/tick/click/set_data) owns one absolute
+        // deadline for all its sub-steps.
         let mut ran = 0;
         while ran < MAX_JOBS {
             match self.runtime.execute_pending_job() {
@@ -1840,7 +1928,7 @@ impl ModSession {
     /// Extract the current tree. `(None, kind, true)` means the
     /// mod/render is still pending on a timer or promise.
     fn extract(&self) -> Result<(Option<UiNode>, ModKind, bool), String> {
-        self.set_deadline(TICK_BUDGET);
+        // No deadline reset (#82): see pump_jobs.
         let json = self.eval_string("globalThis.__rtui_extract()")?;
         let env: ExtractEnvelope =
             serde_json::from_str(&json).map_err(|e| format!("mod: extract: {e}"))?;
@@ -1858,8 +1946,14 @@ impl ModSession {
         let tree = env
             .tree
             .ok_or_else(|| "mod: JS error: mod produced no tree".to_string())?;
+        if tree.len() > MAX_EXTRACT_JSON {
+            return Err(format!(
+                "mod: extracted tree over {MAX_EXTRACT_JSON} bytes (rejected, #82)"
+            ));
+        }
         let node: UiNode = serde_json::from_str(&tree)
             .map_err(|e| format!("mod: JS tree is not a UiNode: {e}"))?;
+        node.validate()?;
         Ok((Some(node), kind, false))
     }
 
@@ -1902,6 +1996,7 @@ impl ModSession {
             return (None, Some(format!("mod: JS error: {e}")));
         }
         if let Some(e) = job_error {
+            self.poison_if_fatal(&e);
             return (None, Some(e));
         }
         let status = match self.status() {
@@ -1927,7 +2022,10 @@ impl ModSession {
                 self.refresh_status_cache();
                 (node, None)
             }
-            Err(e) => (None, Some(e)),
+            Err(e) => {
+                self.poison_if_fatal(&e);
+                (None, Some(e))
+            }
         }
     }
 
@@ -1947,7 +2045,10 @@ impl ModSession {
         let arg = serde_json::to_string(action).unwrap_or_else(|_| "\"\"".into());
         let json = match self.eval_string(&format!("globalThis.__rtui_click({arg})")) {
             Ok(j) => j,
-            Err(e) => return (false, None, Some(e)),
+            Err(e) => {
+                self.poison_if_fatal(&e);
+                return (false, None, Some(e));
+            }
         };
         let env: ClickEnvelope = match serde_json::from_str(&json) {
             Ok(e) => e,
@@ -1965,7 +2066,10 @@ impl ModSession {
                 self.refresh_status_cache();
                 (true, node, env.error.map(|e| format!("mod: JS error: {e}")))
             }
-            Err(e) => (true, None, Some(e)),
+            Err(e) => {
+                self.poison_if_fatal(&e);
+                (true, None, Some(e))
+            }
         }
     }
 
@@ -2005,7 +2109,13 @@ impl ModSession {
             self.refresh_status_cache();
             return Ok(None);
         }
-        let (node, kind, _pending) = self.extract()?;
+        let (node, kind, _pending) = match self.extract() {
+            Ok(v) => v,
+            Err(e) => {
+                self.poison_if_fatal(&e);
+                return Err(e);
+            }
+        };
         if kind != ModKind::Pending {
             self.kind = kind;
         }
@@ -3089,6 +3199,113 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("callback"), "{e}");
+    }
+
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn hostile_mod_memory_bomb_is_capped() {
+        // Multi-GB allocation attempt inside the time budget
+        // must hit the QuickJS heap cap (#82), not host OOM.
+        let err = parse_mod_source(
+            "const a = []; while (true) { a.push(new ArrayBuffer(1024*1024)); }\n\
+             export default text('never');",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_lowercase().contains("out of memory") || err.contains("JS error"),
+            "{err}"
+        );
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn hostile_mod_recursion_is_capped() {
+        let err = parse_mod_source(
+            "function f() { return f() + 1; } f(); export default text('never');",
+        )
+        .unwrap_err();
+        assert!(err.contains("JS error"), "{err}");
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn hostile_mod_deep_and_wide_trees_rejected() {
+        // Deep tree: built iteratively in JS, rejected at
+        // extract validation (depth cap), host stays alive.
+        let err = parse_mod_source(
+            "let n = text('leaf'); for (let i = 0; i < 500; i++) n = div([n]);\
+             export default n;",
+        )
+        .unwrap_err();
+        // Rejected either by JS stack cap during extract
+        // stringify or by host depth validation — never a crash.
+        assert!(
+            err.contains("deeper")
+                || err.to_lowercase().contains("stack")
+                || err.to_lowercase().contains("interrupted"),
+            "{err}"
+        );
+        // Wide tree over node cap.
+        let err = parse_mod_source(
+            "export default v_flex(Array.from({length: 20000}, () => text('x')));",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("nodes")
+                || err.contains("bytes")
+                || err.to_lowercase().contains("interrupted"),
+            "{err}"
+        );
+        // Giant string over per-string cap.
+        let err = parse_mod_source(
+            "export default text('x'.repeat(200000));",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("string") || err.to_lowercase().contains("interrupted"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn hostile_oversize_source_rejected() {
+        let src = format!("//{}\nexport default text('x');", "x".repeat(MAX_MOD_SOURCE));
+        let err = parse_mod_source(&src).unwrap_err();
+        assert!(err.contains("source over"), "{err}");
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn hostile_import_budget_rejected() {
+        let dir = temp_dir("import-budget");
+        // One import over the per-file source cap.
+        std::fs::write(
+            dir.join("big.js"),
+            format!("//{}\nexport const x = 1;", "x".repeat(MAX_MOD_SOURCE)),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("mod.js"),
+            "import { x } from './big.js'; export default text(String(x));",
+        )
+        .unwrap();
+        let err = load_mod(&dir.join("mod.js")).unwrap_err();
+        assert!(err.contains("import budget"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn deep_tree_count_validate_drop_iterative() {
+        // Programmatically built 100k-deep tree: count,
+        // validate and drop must not recurse (#82).
+        let mut n = crate::text("leaf");
+        for _ in 0..100_000 {
+            n = crate::div(vec![n]);
+        }
+        assert_eq!(n.count(), 100_001);
+        assert!(n.validate().unwrap_err().contains("deeper"));
+        drop(n); // iterative Drop: no stack overflow
     }
 
     #[cfg(feature = "quickjs")]
