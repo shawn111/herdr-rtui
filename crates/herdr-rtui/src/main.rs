@@ -279,7 +279,28 @@ impl Args {
 
     fn watcher(&self, data: HerdrData) -> Result<ModWatcher, String> {
         match self.mod_source() {
-            ModSource::File(p) => ModWatcher::new_with(p, data),
+            ModSource::File(p) => match ModWatcher::new_with(p, data.clone()) {
+                Ok(w) => Ok(w),
+                // No-QuickJS build + default (not explicitly
+                // requested) import-syntax mod found on disk —
+                // e.g. running --check from a repo checkout, or
+                // the prebuilt Termux archive next to shipped
+                // mods/. The embedded JSON-tree example keeps
+                // the binary usable instead of exiting; an
+                // explicit --mod still errors clearly.
+                Err(e)
+                    if cfg!(not(feature = "quickjs"))
+                        && self.mod_path.is_none()
+                        && e.contains("import syntax needs the quickjs feature") =>
+                {
+                    ModWatcher::new_embedded(
+                        PathBuf::from("mods/example/mod.js (embedded)"),
+                        EMBEDDED_EXAMPLE_MOD,
+                        data,
+                    )
+                }
+                Err(e) => Err(e),
+            },
             ModSource::Embedded => ModWatcher::new_embedded(
                 PathBuf::from("mods/example/mod.js (embedded)"),
                 EMBEDDED_EXAMPLE_MOD,
@@ -3551,6 +3572,50 @@ mod tests {
         assert!(w.watched_files().is_empty());
         assert!(w.set_data(HerdrData::default()));
         assert!(w.last_error.is_none(), "{:?}", w.last_error);
+    }
+
+    #[cfg(not(feature = "quickjs"))]
+    #[test]
+    fn no_quickjs_default_import_mod_falls_back_embedded() {
+        // CI smoke regression: --check --demo from a checkout
+        // finds mods/example/mod.js (import syntax) on disk;
+        // the no-QuickJS build must fall back to the embedded
+        // JSON-tree example, not exit 1. Explicit --mod errors.
+        let example = PathBuf::from("../../mods/example/mod.js");
+        assert!(example.exists(), "{example:?}");
+        let mut cfg = config::Config::default();
+        cfg.default_mod = Some(example.clone());
+        let args = Args {
+            mod_path: None,
+            demo: true,
+            check: true,
+            snapshot: false,
+            report_issue: false,
+            overrides: config::Overrides { no_config: true, ..Default::default() },
+            cfg,
+        };
+        let w = args.watcher(HerdrData::default()).unwrap();
+        assert!(w.node.count() > 1, "{}", w.node.kind);
+        assert!(w.watched_files().is_empty(), "embedded fallback");
+        check(&args).unwrap();
+
+        let explicit = Args {
+            mod_path: Some(example),
+            ..Args {
+                mod_path: None,
+                demo: true,
+                check: true,
+                snapshot: false,
+                report_issue: false,
+                overrides: config::Overrides {
+                    no_config: true,
+                    ..Default::default()
+                },
+                cfg: config::Config::default(),
+            }
+        };
+        let err = explicit.watcher(HerdrData::default()).err().unwrap();
+        assert!(err.contains("import syntax needs the quickjs"), "{err}");
     }
 
     #[test]
