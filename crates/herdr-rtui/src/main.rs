@@ -55,9 +55,10 @@ use std::time::Duration;
 /// Build version: dev musl builds stamp `<base>-<MMDDHHMM>`
 /// (e.g. 0.2.7-12121607, issue #94) via HERDR_RTUI_BUILD_VERSION;
 /// normal builds report the workspace version.
+const BASE_VERSION: &str = env!("CARGO_PKG_VERSION");
 const VERSION: &str = match option_env!("HERDR_RTUI_BUILD_VERSION") {
     Some(v) => v,
-    None => env!("CARGO_PKG_VERSION"),
+    None => BASE_VERSION,
 };
 
 /// Agent skill text, embedded so `--skill` works from a release
@@ -3650,14 +3651,16 @@ mod tests {
         // broken-pipe safe like --help/--skill).
         let md = ratatui_shell::changelog::CHANGELOG_MD;
         assert!(md.starts_with("# Changelog"));
-                assert!(md.contains(&format!("## {VERSION}")));
+        // Changelog tracks the base release, not a dev stamp
+        // (VERSION may be 0.2.7-12121646 in dev musl builds).
+        assert!(md.contains(&format!("## {BASE_VERSION}")));
         let entries = ratatui_shell::changelog::entries();
         // Unreleased may precede the current release entry.
         assert!(
-            entries[0].version == VERSION || entries[0].version == "Unreleased",
+            entries[0].version == BASE_VERSION || entries[0].version == "Unreleased",
             "{entries:?}"
         );
-        assert!(entries.iter().any(|e| e.current && e.version == VERSION));
+        assert!(entries.iter().any(|e| e.current && e.version == BASE_VERSION));
     }
 
     #[test]
