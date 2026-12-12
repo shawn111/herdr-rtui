@@ -763,5 +763,5 @@ vibe got it built; verification is what will make it real.
 — Shawn (shawn111), 2026-12-11
 
 Update: it was then tested against a real upstream `hc` 0.1.23
-(issue #3), shipped as v0.1.0, and grew to v0.2.0 — see the
+(issue #3), shipped as v0.1.0, and grew to v0.2.7 — see the
 changelog. The vibe got it built; verification made it real.
