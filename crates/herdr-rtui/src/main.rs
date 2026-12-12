@@ -52,7 +52,13 @@ use std::io::{Stdout, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Build version: dev musl builds stamp `<base>-<MMDDHHMM>`
+/// (e.g. 0.2.7-12121607, issue #94) via HERDR_RTUI_BUILD_VERSION;
+/// normal builds report the workspace version.
+const VERSION: &str = match option_env!("HERDR_RTUI_BUILD_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 /// Agent skill text, embedded so `--skill` works from a release
 /// tarball with no repo checkout. Source of truth is the file.
@@ -1051,25 +1057,30 @@ fn check(args: &Args) -> Result<(), String> {
     }
     if !snap.live {
         let _ = writeln!(out, "next steps for a real terminal (not demo):");
+        let mut step = 1;
         if args.demo {
-            let _ = writeln!(out, "  1. You passed --demo; re-run without it: herdr-rtui --check");
+            let _ = writeln!(out, "  {step}. You passed --demo; re-run without it: herdr-rtui --check");
+            step += 1;
         }
-        let _ = writeln!(out, "  1. Just run the TUI: herdr-rtui");
+        let _ = writeln!(out, "  {step}. Just run the TUI: herdr-rtui");
         if args.cfg.auto_launch_hc {
             let _ = writeln!(out, "     Auto-launch runs 'hc run --bg --name shell $SHELL' once");
             let _ = writeln!(out, "     if no socket answers, then connects to the real terminal.");
         } else {
             let _ = writeln!(out, "     Auto-launch is disabled (auto_launch_hc/--no-auto-launch);");
-            let _ = writeln!(out, "     remove that, or start hc yourself (step 2).");
+            let _ = writeln!(out, "     remove that, or start hc yourself (next step).");
         }
-        let _ = writeln!(out, "  2. Check/start the core manually:");
+        step += 1;
+        let _ = writeln!(out, "  {step}. Check/start the core manually:");
         let _ = writeln!(out, "       hc server status");
         let _ = writeln!(out, "       hc run --bg --name shell sh");
         let _ = writeln!(out, "       hc ls");
-        let _ = writeln!(out, "  3. Socket elsewhere? Point rtui at it:");
+        step += 1;
+        let _ = writeln!(out, "  {step}. Socket elsewhere? Point rtui at it:");
         let _ = writeln!(out, "       HC_SOCKET=/path/to/herdr-core/default.sock herdr-rtui --check");
         let _ = writeln!(out, "     (or --socket <path>, or --session <name> if the session differs)");
-        let _ = writeln!(out, "  4. When --check says 'hc connected', run: herdr-rtui");
+        step += 1;
+        let _ = writeln!(out, "  {step}. When --check says 'hc connected', run: herdr-rtui");
         let _ = writeln!(out, "     Tab switches pane, Enter focuses the terminal, Esc goes back.");
     }
     {
@@ -1775,6 +1786,18 @@ fn strip_summary(watcher: &ModWatcher, width: usize) -> String {
     line + hint
 }
 
+/// Truncate to `width` cells with a trailing ellipsis, so text
+/// never jams mid-word against a border (self-review nonsense).
+fn ellipsize(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    text.chars().take(width - 1).collect::<String>() + "\u{2026}"
+}
+
 fn draw(
     f: &mut Frame,
     snap: &hc::Snapshot,
@@ -1802,6 +1825,8 @@ fn draw(
     let bordered = cfg.border_style.border_type().is_some();
     let mod_area = geo.main;
 
+    let sidebar_text_width = (cols[0].width as usize)
+        .saturating_sub(if bordered { 2 } else { 0 } + 2 * cfg.padding.min(2) as usize);
     let mut items: Vec<Line> = snap
         .terminals
         .iter()
@@ -1816,7 +1841,7 @@ fn draw(
             } else {
                 Style::default().fg(color(&cfg.palette.foreground))
             };
-            Line::from(Span::styled(format!("{marker}{} {}", t.label, t.detail), style))
+            Line::from(Span::styled(ellipsize(&format!("{marker}{} {}", t.label, t.detail), sidebar_text_width), style))
         })
         .collect();
     if !snap.machines.is_empty() {
@@ -1824,7 +1849,7 @@ fn draw(
         items.extend(
             snap.machines
                 .iter()
-                .map(|m| Line::from(format!(" {} {}", m.label, m.detail))),
+                .map(|m| Line::from(ellipsize(&format!(" {} {}", m.label, m.detail), sidebar_text_width))),
         );
     }
     // Zellij-style panes: title embedded in the top border,
@@ -3445,12 +3470,12 @@ mod tests {
         // One-line mod strip by default (#70): mod interior
         // is row 2 only, terminal title on the shared border
         // row 3, terminal pane gets the rest. Input directly
-        // under the 4 demo output lines, no blank gap (#58).
+        // under the demo output lines, no blank gap (#58).
         assert!(!lines[2].contains("terminal:"), "mod strip is one interior line: {}", lines[2]);
         assert!(lines[2].contains("expand)"), "strip not blank, has hint: {}", lines[2]);
         assert!(lines[3].contains("terminal: t1"), "terminal title: {}", lines[3]);
-        assert!(lines[7].contains("working"), "last output: {}", lines[7]);
-        assert!(lines[8].contains("> ls"), "input under output: {}", lines[8]);
+        assert!(lines[21].contains("not sent anywhere"), "last output: {}", lines[21]);
+        assert!(lines[22].contains("> ls"), "input under output: {}", lines[22]);
         assert!(!lines[27].contains("> ls"), "not at pane bottom: {}", lines[27]);
         assert!(lines[28].contains('┴'), "pane bottom border: {}", lines[28]);
         // Empty input shows a visible placeholder in-pane.
@@ -3458,8 +3483,8 @@ mod tests {
         let text = draw_text(&cfg, &app);
         let lines: Vec<&str> = text.lines().collect();
         assert!(
-            lines[8].contains("> type command, Enter send"),
-            "placeholder under output: {}", lines[8]
+            lines[22].contains("> type command, Enter send"),
+            "placeholder under output: {}", lines[22]
         );
         assert!(!lines[29].contains("type command"), "not in status bar: {}", lines[29]);
         // Bars off: frame fills the height, no chrome rows.
