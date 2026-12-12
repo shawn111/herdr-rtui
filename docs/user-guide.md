@@ -58,42 +58,6 @@ Current release: **v0.2.0** (`herdr-rtui --version`). 24 mods ship in
 
 ## Install
 
-### npm (easiest)
-
-Requires Node.js 18+. The npm package downloads the prebuilt
-binary for your platform from GitHub Releases and verifies its
-SHA-256 against the release's `SHA256SUMS.txt` before installing.
-
-1. Install globally:
-
-   ```sh
-   npm install -g herdr-rtui
-   ```
-
-2. Try it with demo data (no `hc` needed):
-
-   ```sh
-   herdr-rtui --demo
-   ```
-
-3. Or run it without installing: `npx herdr-rtui --demo`.
-
-4. Update later: `npm update -g herdr-rtui`.
-   Uninstall: `npm uninstall -g herdr-rtui`.
-
-`convert-mod` is installed alongside `herdr-rtui`. Supported via
-npm: Linux x86_64 (glibc), macOS Apple Silicon + Intel, Windows
-x86_64. On musl/Alpine or old-glibc Linux, force the static build:
-
-```sh
-HERDR_RTUI_TARGET=x86_64-unknown-linux-musl npm install -g herdr-rtui
-```
-
-Other platforms (Linux arm64, Termux/Android) are not supported
-via npm — use a release archive or build from source below;
-Termux uses `scripts/install-termux.sh`. If the download was
-skipped or failed, `npm rebuild herdr-rtui` re-runs it.
-
 ### Release archives
 
 Prebuilt archives are on the
@@ -129,6 +93,46 @@ Platform notes, honestly:
   `hc` Unix socket work as on Linux. See the Termux section below.
 - Binaries are not code-signed/notarized yet, so macOS Gatekeeper and
   Windows SmartScreen may warn on first run.
+
+### npm (coming soon — not yet published)
+
+**Not yet published:** the `herdr-rtui` package is built and
+tested in this repo (`npm/`), but it is not on the npm registry
+yet, so `npm install -g herdr-rtui` will not work today — use a
+release archive above. Once published, it will require
+Node.js 18+ and download the prebuilt
+binary for your platform from GitHub Releases and verifies its
+SHA-256 against the release's `SHA256SUMS.txt` before installing.
+
+1. Install globally:
+
+   ```sh
+   npm install -g herdr-rtui
+   ```
+
+2. Try it with demo data (no `hc` needed):
+
+   ```sh
+   herdr-rtui --demo
+   ```
+
+3. Or run it without installing: `npx herdr-rtui --demo`.
+
+4. Update later: `npm update -g herdr-rtui`.
+   Uninstall: `npm uninstall -g herdr-rtui`.
+
+`convert-mod` is installed alongside `herdr-rtui`. Supported via
+npm: Linux x86_64 (glibc), macOS Apple Silicon + Intel, Windows
+x86_64. On musl/Alpine or old-glibc Linux, force the static build:
+
+```sh
+HERDR_RTUI_TARGET=x86_64-unknown-linux-musl npm install -g herdr-rtui
+```
+
+Other platforms (Linux arm64, Termux/Android) are not supported
+via npm — use a release archive or build from source below;
+Termux uses `scripts/install-termux.sh`. If the download was
+skipped or failed, `npm rebuild herdr-rtui` re-runs it.
 
 ### Build from source
 
