@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+### Fixed
+- Why default demo (#112): fresh installs landed in demo
+  because (a) every install quick-start told users to run
+  `herdr-rtui --demo`, and (b) without `hc` on PATH there is
+  no real shell to auto-launch, yet the remedy only said
+  "install hc" with no download. Install docs (README,
+  README.zh-TW, user guide, project pages, npm README) now
+  lead with downloading herdr-core from https://herdr.dev/
+  and running plain `herdr-rtui` (auto-launch); `--demo` is
+  labelled preview-only. The no-hc pane and `--check` name
+  the download URL + release manifest, and auto-launch also
+  finds `hc` beside the herdr-rtui binary or in
+  `~/.local/bin` when PATH misses it (never `./hc` in cwd;
+  both `hc` and the tarball's `herdr-core` name accepted).
+  Default layout/mod also read as demo: the default was the
+  `example` tour mod in a one-line marketing strip, even
+  when live. Default is now the functional `herdr`
+  dashboard mod (live status/counts/table/key hints,
+  embedded fallback included); `example` stays a tour.
+
+### Changed
+- Dev version names now carry the merged PR number and use
+  the next patch as base: `<next-patch>-pr<PR>-<MMDDHHMM>`
+  (e.g. last release `0.2.7` -> `0.2.8-pr111-12122229` for
+  PR #111), so `--version`, the dev prerelease title,
+  tarball directory and try page all name the PR a dev
+  build came from. Next patch because semver sorts a
+  prerelease before its release: `0.2.7-pr...` would sort
+  before the already-released `0.2.7`, while `0.2.8-pr...`
+  sorts after `0.2.7` and before `0.2.8`. `Cargo.toml` /
+  npm / status lines stay at the last released version and
+  sync after each formal release. The number is read from
+  the squash-merge subject (`(#111)`) or merge commit,
+  `pr0` when no PR is identifiable, and a manual `release`
+  run can override it with the `pr_number` input. Formal
+  releases and npm are unchanged.
+- Unkernel try page now runs the rolling **dev** build, not
+  formal latest: the dev prerelease also publishes an
+  aarch64-musl asset (`herdr-rtui-dev-aarch64-unknown-linux-musl.tar.gz`,
+  zigbuild cross leg in the dev matrix), Pages fetches it
+  same-origin (redeploying after each dev release; formal
+  latest only as a labelled bootstrap fallback), and
+  try.html shows the bundled version. Formal `v*` releases
+  and npm are untouched — dev stays a prerelease, never
+  Latest.
+
 ### Added
 - Hide/show the left spaces/machines sidebar: `Ctrl+B b`
   (`prefix+b`, built-in so it works with the default mod,
@@ -126,8 +172,8 @@
 ### Changed
 - Dev builds are Linux musl only (#94): push/PR CI tests the
   musl target, every push to `main` (merged PR) auto-builds
-  a musl-only dev build stamped `<base>-<MMDDHHMM>`
-  (e.g. `0.2.7-12121607`), and the full multi-platform
+  a musl-only dev build stamped `<next-patch>-pr<PR>-<MMDDHHMM>`
+  (e.g. `0.2.8-pr111-12122229`), and the full multi-platform
   matrix/release plus npm publish run only manually when a
   human says ready. npm no longer auto-publishes on release.
 - Dev build download (#94): the dev build now publishes to a

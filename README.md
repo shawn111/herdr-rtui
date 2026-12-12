@@ -116,10 +116,17 @@ cargo test
 
 ### Install via npm (easiest)
 
+Real terminals need **herdr-core (`hc`)** — herdr-rtui is only
+the view. Download `hc` from <https://herdr.dev/> and put it on
+`PATH` (or beside `herdr-rtui`, or in `~/.local/bin`), then just
+run herdr-rtui: it auto-launches `hc` + a shell. No `--demo` —
+that flag forces fake demo data.
+
 ```sh
 npm install -g herdr-rtui   # downloads + SHA-256-verifies the binary for your platform
-herdr-rtui --demo
-# or run without installing:
+herdr-rtui                  # real: auto-launches hc (install hc first, above)
+herdr-rtui --check          # diagnose: hc found? socket? next steps?
+# preview only, no hc needed (fake data, labelled demo):
 npx herdr-rtui --demo
 ```
 
@@ -155,7 +162,7 @@ wget https://github.com/shawn111/herdr-rtui/releases/download/dev/herdr-rtui-dev
 wget https://github.com/shawn111/herdr-rtui/releases/download/dev/SHA256SUMS.txt
 sha256sum -c SHA256SUMS.txt
 tar xzf herdr-rtui-dev-x86_64-unknown-linux-musl.tar.gz
-./herdr-rtui-v*/herdr-rtui --version   # e.g. herdr-rtui 0.2.7-12121607
+./herdr-rtui-v*/herdr-rtui --version   # e.g. herdr-rtui 0.2.8-pr111-12122229
 ```
 
 Platform notes, honestly: macOS talks to `hc` over the same Unix

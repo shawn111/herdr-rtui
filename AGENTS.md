@@ -89,9 +89,16 @@ cargo run -p herdr-rtui -- --skill   # agent skill text (skills/herdr-rtui/SKILL
 - **Dev (default): Linux musl only, auto-built.** Push/PR CI
   (`test`, `snapshot`) builds/tests the x86_64 musl target only;
   all functions/code stay in tree. Every push to `main` (merged
-  PR) auto-runs `release` as a dev build: musl tarball only,
-  version-stamped `<base>-<MMDDHHMM>` (Asia/Taipei, e.g.
-  `0.2.7-12121607`), published to the rolling **`dev`
+  PR) auto-runs `release` as a dev build: musl tarballs only
+  (x86_64 for wget testing + aarch64, which the unkernel try
+  page runs via Pages — try tracks dev, not formal latest),
+  version-stamped `<next-patch>-pr<PR>-<MMDDHHMM>` (Asia/Taipei,
+  e.g. last release `0.2.7` in `Cargo.toml` -> dev
+  `0.2.8-pr111-12122229`; semver: `0.2.7-pr...` would sort
+  before released `0.2.7`, `0.2.8-pr...` sorts after it and
+  before `0.2.8`. PR from the squash-merge
+  subject, `pr0` when none, `pr_number` input overrides on
+  manual runs), published to the rolling **`dev`
   prerelease** (fixed tag + asset name, replaced each merge,
   `scripts/publish-dev-release.sh`) so anyone can download it
   without a GitHub login — Actions artifacts 404 for `wget`:
@@ -109,5 +116,9 @@ cargo run -p herdr-rtui -- --skill   # agent skill text (skills/herdr-rtui/SKILL
 - **npm publish is manual + human-ready only** (`npm-publish`
   workflow_dispatch); a GitHub Release never auto-publishes npm.
   Run it by hand after the full release assets are verified.
-- Update `CHANGELOG.md`, bump the workspace version, verify every
-  asset + `SHA256SUMS.txt` on the release page.
+- Update `CHANGELOG.md`, verify every asset + `SHA256SUMS.txt`
+  on the release page. `Cargo.toml` / npm / status lines hold
+  the last *released* version (dev stamps its next patch, see
+  above) — sync them to the new release after it ships, so dev
+  rolls to the following patch; do not bump them ahead of the
+  formal tag or dev would skip a patch.
