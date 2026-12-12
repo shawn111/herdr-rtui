@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.3 — 2026-12-12
+
+### Fixed
+- Input in pane, visibly (#58 follow-up): input row sits directly
+  under the last terminal output line (no blank gap), empty input
+  shows `> type command, Enter send`, focused row is accent-tinted.
+- Default mod path from npm installs (#62): the example mod now
+  resolves from the cwd, `mods/` next to the binary (npm
+  `vendor/<target>/mods/` and release-archive layout),
+  `<exe_dir>/../mods/`, then the config homes — running from any
+  directory no longer errors on a missing `mods/example/mod.js`.
+  If no mod file exists anywhere, an embedded copy of the
+  example mod is used. Named mods (`--mod report-issue`, config
+  `"mod": "report-issue"`) resolve through the same search.
+
 ## 0.2.2 — 2026-12-12
 
 ### Fixed
